@@ -1,8 +1,103 @@
+![Screen Recorder recording from the Steam Deck Quick Access menu](docs/screenshot.png)
+
 # Screen Recorder
 
-![빠른 메뉴에서 녹화 중인 Screen Recorder](docs/screenshot.png)
+[English](#screen-recorder) · [한국어](#한국어)
 
-SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 녹화하는 Decky Loader 플러그인입니다. 게임뿐 아니라 Steam UI와 빠른 메뉴, MangoHud와 알림까지 녹화할 수 있습니다.
+A Decky Loader plugin that records the SteamOS Game Mode screen from the Quick Access menu (`…` button). Besides games, it can record the Steam UI, the Quick Access menu, MangoHud, and notifications. The panel follows your Steam language: Korean, or English for every other language.
+
+## Requirements
+
+- A SteamOS device in Game Mode (tested on Steam Deck)
+- [Decky Loader](https://decky.xyz/)
+
+## Install
+
+1. Download `decky-screen-recorder-<version>.zip` from the [releases page](https://github.com/gomburger/decky-screen-recorder/releases/latest) to your Steam Deck.
+2. Turn on Developer Mode in Decky's settings.
+3. In Decky's **Developer** menu, choose **Install Plugin from ZIP File** and pick the downloaded file.
+
+Install updates the same way. Your settings are kept.
+
+## Quick Start
+
+1. Open **Decky → Screen Recorder** in the Quick Access menu.
+2. Press **Start Recording**. The recording card shows the elapsed time.
+3. Open the Quick Access menu again and press **Stop and Save**.
+4. Recordings are saved to `~/Videos/ScreenRecorder` as `Recording_<date-time>_<method>.mp4`.
+
+## Capture Methods
+
+Choose one from the **Capture Method** dropdown. The default is PipeWire.
+
+| Method | What it records | Notes |
+|---|---|---|
+| **PipeWire** | Game, Steam UI, Quick Access menu, and notifications | In rare cases gamescope may crash when a recording ends. This has not happened in real-world testing. |
+| **KMS** | Everything on screen, including the mouse cursor and overlays | Turns on gamescope's forced composition while recording. |
+
+## Settings
+
+**Record Original Colors** (KMS, on by default): Only while recording, sets mura correction, color vibrancy, color temperature, and night mode back to neutral so the game records in its original colors, then restores them. Color vibrancy is matched to the color gamut of the connected display. The screen may look different while recording. If a display does not support it, the option is hidden.
+
+**Quality** (High by default): Uses the same presets as Steam's game recording (Ultra, High, Medium, Low). With **Custom**, you pick a bit rate from 2–50 Mbps for every resolution.
+
+**Frame Rate** (60 FPS by default): 30 FPS lowers the load while recording. The resolution follows the screen.
+
+**Record Microphone** (off by default): Also records the default input device.
+
+- **Record in Mono** (on by default): Combines the microphone channels into one, heard equally on both sides.
+- **Save as Separate Track** (off by default): Saves the microphone as a second audio track instead of mixing it into the game audio.
+
+**Change Save Folder**: Pick another folder, such as one on a microSD card. **Use Default Folder** goes back to `~/Videos/ScreenRecorder`.
+
+**Last recording**: Press it to play the most recent recording right away.
+
+**Recordings**: Shows the recordings in the save folder as an album with thumbnails and durations. Thumbnails are made and saved when you open the list. Choose a recording to play it, and delete it with the X or the player's **Delete** button. A microphone saved as a separate track is not played.
+
+## HDR
+
+PipeWire records the screen as gamescope has already converted it to SDR. When you record an HDR game with KMS, the plugin converts it to SDR itself, easing off bright parts instead of clipping them so highlights keep their detail and color.
+
+- **HDR Peak Brightness**: Set it to the game's own HDR peak brightness. The default is the connected display's peak brightness.
+- **Keep HDR Highlights**: When on, everything records a little darker, but bright parts lose less detail.
+- **HDR left on for an external monitor**: Non-HDR games and the Steam UI are also sent as an HDR signal, but they record with normal brightness and color, as if HDR were off.
+- **Built-in HDR screens on other devices**: The plugin reads the screen's HDR mode from gamescope's settings and converts to match. Not tested on devices other than Steam Deck OLED.
+
+## Troubleshooting
+
+| Symptom | What to try |
+|---|---|
+| "KMS capture got no picture from this display" | Switch **Capture Method** to **PipeWire**. |
+| "Can't save to that folder", or recording does not start | Check that the microSD card is inserted, or press **Use Default Folder**. |
+| The game and Steam close when a PipeWire recording ends | Switch **Capture Method** to **KMS**. |
+| MangoHud is missing from PipeWire recordings | PipeWire does not record MangoHud. Use **KMS**. |
+| The mouse cursor is missing from PipeWire recordings | PipeWire only records a cursor the game draws itself. Use **KMS** to record the cursor. |
+| KMS recording colors differ from what you saw on screen | **Record Original Colors** records the game's original colors without your display settings (color vibrancy, color temperature, night mode, and so on), so it may look different from your panel. Turn the option off to record your display settings too. |
+| "10-bit HDR capture did not start on this device, so HDR games record in 8-bit" | Meanwhile HDR games record in 8-bit. Debanding smooths stepped bands in skies and dark gradients, but some may remain. Press **Retry 10-bit** to try again on the next HDR recording. |
+| "Recording stopped unexpectedly" | Capture was cut off partway, for example because gamescope restarted. The part recorded so far was saved. |
+| The plugin or Decky closed while recording | The next time the plugin starts, it restores your display settings and saves what was left of the recording as `Recording_<date-time>_recovered.mp4`. |
+
+## Known Limitations
+
+- HDR recording with KMS uses RADV's experimental Vulkan H.264 encoder. SteamOS updates may change how it behaves.
+- Tested on Steam Deck OLED (SteamOS 3.9) and a few external monitors. Other devices and displays may behave differently.
+- While recording with KMS, gamescope's forced composition may lower performance slightly.
+
+## How It Works and Privacy
+
+The plugin records with the ffmpeg and GStreamer included in SteamOS. Video and audio are recorded by separate processes and then joined into one MP4. KMS capture needs root, so the plugin runs as root; audio and microphone recording, PipeWire capture, and joining the files run as the regular user.
+
+Recordings are saved only to the save folder on this device and are never sent anywhere. When you play one from the Recordings list, only that recording file is sent to the Steam UI, through an address reachable only from this device (127.0.0.1).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+---
+
+# 한국어
+
+SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 녹화하는 Decky Loader 플러그인입니다. 게임뿐 아니라 Steam UI와 빠른 메뉴, MangoHud와 알림까지 녹화할 수 있습니다. 화면 언어는 Steam 언어를 따릅니다(한국어, 그 외 언어는 영어).
 
 ## 필요한 것
 
