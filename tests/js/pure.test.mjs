@@ -1,0 +1,102 @@
+// The calculations in src/pure.ts, run from the source.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import "./support/src-hooks.mjs";
+
+const pure = await import("../../src/pure.ts");
+const { STRINGS } = await import("../../src/strings.ts");
+
+test("protobuf varints are read across bytes", () => {
+    assert.deepEqual(pure.readVarint(Uint8Array.of(0x05), 0), [5, 1]);
+    assert.deepEqual(pure.readVarint(Uint8Array.of(0xff, 0xac, 0x02), 1), [300, 3]);
+});
+
+test("top-level varint fields are read, other wire types skipped", () => {
+    const message = Uint8Array.of(
+        0x08, 0x96, 0x01,             // field 1, varint 150
+        0x11, 0, 0, 0, 0, 0, 0, 0, 0, // field 2, 64 bits
+        0x1d, 0, 0, 0, 0,             // field 3, 32 bits
+        0x22, 0x02, 0x08, 0x01,       // field 4, bytes
+        0xb0, 0x02, 0x02,             // field 38, varint 2
+    );
+    const expected = { 1: 150, 38: 2 };
+    assert.deepEqual(pure.readVarintFields(message), expected);
+    assert.deepEqual(pure.readVarintFields(message.buffer), expected);
+    assert.deepEqual(pure.readVarintFields(Buffer.from(message).toString("base64")), expected);
+    // An unknown wire type ends the reading, keeping what was read.
+    assert.deepEqual(pure.readVarintFields(Uint8Array.of(0x08, 0x01, 0x0b, 0x10, 0x01)), { 1: 1 });
+});
+
+test("slider values on their way win over the backend's", () => {
+    const state = { prefs: { custom_mbps: 10, quality: "custom" }, preview_kbps: { 800: 1, 1080: 2 } };
+    assert.equal(pure.withPendingPrefs(state, {}), state);
+    assert.equal(pure.withPendingPrefs(null, { custom_mbps: 20 }), null);
+    const merged = pure.withPendingPrefs(state, { custom_mbps: 20 });
+    assert.equal(merged.prefs.custom_mbps, 20);
+    assert.deepEqual(merged.preview_kbps, { 800: 20000, 1080: 20000 });
+    assert.equal(state.prefs.custom_mbps, 10);
+    // Another quality keeps the preview the backend computed.
+    const preset = { ...state, prefs: { custom_mbps: 10, quality: "preset_low" } };
+    assert.deepEqual(pure.withPendingPrefs(preset, { custom_mbps: 20 }).preview_kbps, { 800: 1, 1080: 2 });
+});
+
+test("text comes in the language, else English, else as its key", () => {
+    assert.equal(pure.pickLang("koreana"), "ko");
+    assert.equal(pure.pickLang("ko-KR"), "ko");
+    assert.equal(pure.pickLang("ja"), "en");
+    const strings = { en: { a: "A {n}", b: "B" }, ko: { a: "가 {n}" } };
+    assert.equal(pure.translate(strings, "ko", "a", { n: 2 }), "가 2");
+    assert.equal(pure.translate(strings, "ko", "b"), "B");
+    assert.equal(pure.translate(strings, "ko", "c"), "c");
+});
+
+test("both languages have the same texts", () => {
+    assert.deepEqual(Object.keys(STRINGS.ko).sort(), Object.keys(STRINGS.en).sort());
+});
+
+test("the list has three columns on Deck and more on wide screens", () => {
+    assert.equal(pure.albumColumns(573), 3);
+    assert.equal(pure.albumColumns(100), 3);
+    assert.equal(pure.albumColumns(756), 4);
+    assert.equal(pure.albumColumns(1044), 5);
+});
+
+test("the video box and the dialog take what the screen leaves", () => {
+    assert.equal(pure.playerBoxMax(763, 12, 153), 586);
+    // 586 px tall at 1500x844 is 1041.4 wide, plus the dialog's sides.
+    assert.equal(pure.playerDialogWidth(586, 1500, 844, 87, 2000), 1128);
+    assert.equal(pure.playerDialogWidth(586, 1500, 844, 87, 900), 900);
+});
+
+test("a full-screen video the size of the screen is drawn one pixel to one", () => {
+    // Deck: Steam's page is 854x534 at 1.5 for 1280x800, one pixel over.
+    assert.deepEqual(pure.pixelExactBox(1280, 800, 854, 534, 1.5),
+        { left: 0, top: 0, width: 1280 / 1.5, height: 800 / 1.5 });
+    // 1920x1080 at 1.28 (1500x844).
+    assert.deepEqual(pure.pixelExactBox(1920, 1080, 1500, 844, 1.28),
+        { left: 0, top: 0, width: 1920 / 1.28, height: 1080 / 1.28 });
+    // Smaller than the screen: scaled to fill it, not left with a border.
+    assert.equal(pure.pixelExactBox(1280, 800, 1500, 844, 1.28), null);
+    // Larger than the screen, or no size yet: scaled to fit as before.
+    assert.equal(pure.pixelExactBox(2560, 1440, 854, 534, 1.5), null);
+    assert.equal(pure.pixelExactBox(0, 0, 854, 534, 1.5), null);
+});
+
+test("times, rates, sizes and names are written as shown", () => {
+    assert.equal(pure.formatTime(65), "01:05");
+    assert.equal(pure.formatTime(3665), "1:01:05");
+    assert.equal(pure.videoLabel({ duration: 7.84, width: 2560, height: 1440, fps: 59.94 }), "2560×1440 · 60 FPS");
+    assert.equal(pure.videoLabel({ duration: 2, fps: 30 }), "30 FPS");
+    assert.equal(pure.videoLabel({ duration: 2 }), "");
+    assert.equal(pure.videoLabel(null), "");
+    assert.equal(pure.durationLabel(0), "");
+    assert.equal(pure.durationLabel(65.4), "1:05");
+    assert.equal(pure.durationLabel(3600), "1:00:00");
+    assert.equal(pure.mbps(12345), "12.3");
+    assert.equal(pure.sizeLabel(3 * 1024 ** 2), "3.0 MB");
+    assert.equal(pure.sizeLabel(1.5 * 1024 ** 3), "1.5 GB");
+    assert.equal(pure.basename("/home/deck/Videos/a.mp4"), "a.mp4");
+    assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_kms.mp4" }), "2026-11-19 04:20:29 · KMS");
+    assert.equal(pure.recordingLabel({ name: "other.mp4" }), "other.mp4");
+});

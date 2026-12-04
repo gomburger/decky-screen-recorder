@@ -6,6 +6,12 @@
 
 A Decky Loader plugin that records the SteamOS Game Mode screen from the Quick Access menu (`…` button). Besides games, it can record the Steam UI, the Quick Access menu, MangoHud, and notifications. The panel follows your Steam language: Korean, or English for every other language.
 
+## Features
+
+1. **Records the whole screen as it is**: UI, overlays and the cursor, everything on screen, on the device itself without a capture card.
+2. **HDR games keep their look**: Recorded as SDR video with their highlights and colors preserved.
+3. **From recording to playback inside Steam**: Record from the Quick Access menu, and play recordings right away from the Recordings list with the controller.
+
 ## Requirements
 
 - A SteamOS device in Game Mode (tested on Steam Deck)
@@ -28,14 +34,16 @@ Install updates the same way. Your settings are kept.
 
 ## Capture Methods
 
-Choose one from the **Capture Method** dropdown. The default is PipeWire.
+Choose one from the **Capture Method** dropdown. The default is KMS.
 
 | Method | What it records | Notes |
 |---|---|---|
-| **PipeWire** | Game, Steam UI, Quick Access menu, and notifications | In rare cases gamescope may crash when a recording ends. This has not happened in real-world testing. |
 | **KMS** | Everything on screen, including the mouse cursor and overlays | Turns on gamescope's forced composition while recording. |
+| **PipeWire** | Game, Steam UI, Quick Access menu, and notifications | In rare cases gamescope may crash when a recording ends. This has not happened in real-world testing. |
 
 ## Settings
+
+**Close Menu on Start** (off by default): Closes the Quick Access menu as soon as recording starts.
 
 **Record Original Colors** (KMS, on by default): Only while recording, sets mura correction, color vibrancy, color temperature, and night mode back to neutral so the game records in its original colors, then restores them. Color vibrancy is matched to the color gamut of the connected display. The screen may look different while recording. If a display does not support it, the option is hidden.
 
@@ -56,11 +64,11 @@ Choose one from the **Capture Method** dropdown. The default is PipeWire.
 
 ## HDR
 
-PipeWire records the screen as gamescope has already converted it to SDR. When you record an HDR game with KMS, the plugin converts it to SDR itself, easing off bright parts instead of clipping them so highlights keep their detail and color.
+When you record an HDR game with KMS, the plugin converts it to SDR itself, easing off bright parts instead of clipping them so highlights keep their detail and color. PipeWire records the screen as gamescope has already converted it to SDR.
 
 - **HDR Peak Brightness**: Set it to the game's own HDR peak brightness. The default is the connected display's peak brightness.
 - **Keep HDR Highlights**: When on, everything records a little darker, but bright parts lose less detail.
-- **HDR left on for an external monitor**: Non-HDR games and the Steam UI are also sent as an HDR signal, but they record with normal brightness and color, as if HDR were off.
+- **HDR left on for an external monitor**: Non-HDR games and the Steam UI are also sent as an HDR signal, but they record with normal brightness and color, as if HDR were off. On a monitor gamescope does not treat as wide gamut, their colors differ from the original instead; the panel then shows a warning and an **Open HDR Settings** button.
 - **Built-in HDR screens on other devices**: The plugin reads the screen's HDR mode from gamescope's settings and converts to match. Not tested on devices other than Steam Deck OLED.
 
 ## Troubleshooting
@@ -91,13 +99,19 @@ Recordings are saved only to the save folder on this device and are never sent a
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). `dist/index.js` bundles [@decky/api](https://github.com/SteamDeckHomebrew/loader-api) (LGPL-2.1); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ---
 
 # 한국어
 
 SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 녹화하는 Decky Loader 플러그인입니다. 게임뿐 아니라 Steam UI와 빠른 메뉴, MangoHud와 알림까지 녹화할 수 있습니다. 화면 언어는 Steam 언어를 따릅니다(한국어, 그 외 언어는 영어).
+
+## 특징과 장점
+
+1. **화면 전체를 그대로 녹화**: UI, 오버레이, 커서까지 화면에 보이는 모든 것을 캡처카드 없이 기기 하나로 녹화합니다.
+2. **HDR 게임도 원래 느낌 그대로**: 밝은 부분과 색을 살려 SDR 영상으로 녹화합니다.
+3. **Steam 안에서 녹화부터 재생까지**: 빠른 메뉴에서 녹화하고, 녹화 목록에서 게임패드로 바로 재생합니다.
 
 ## 필요한 것
 
@@ -121,14 +135,16 @@ SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 
 
 ## 캡처 방식
 
-**캡처 방식** 드롭다운에서 고릅니다. 기본은 PipeWire입니다.
+**캡처 방식** 드롭다운에서 고릅니다. 기본은 KMS입니다.
 
 | 방식 | 녹화 범위 | 참고 |
 |---|---|---|
-| **PipeWire** | 게임, Steam UI, 빠른 메뉴, 알림 | 녹화를 끝낼 때 드물게 gamescope가 충돌할 수 있습니다. 실제 사용 테스트에서는 발생하지 않았습니다. |
 | **KMS** | 화면 전체 (마우스 커서, 오버레이 포함) | 녹화하는 동안 gamescope 강제 합성을 켭니다. |
+| **PipeWire** | 게임, Steam UI, 빠른 메뉴, 알림 | 녹화를 끝낼 때 드물게 gamescope가 충돌할 수 있습니다. 실제 사용 테스트에서는 발생하지 않았습니다. |
 
 ## 설정
+
+**녹화 시작 시 메뉴 닫기** (기본 꺼짐): 녹화를 시작할 때 빠른 메뉴를 바로 닫습니다.
 
 **원본 색으로 녹화** (KMS, 기본 켜짐): 녹화하는 동안만 무라 보정, 채도, 색온도, 야간 모드를 원래대로 돌려 게임의 원래 색으로 녹화하고, 끝나면 되돌립니다. 채도는 연결된 화면의 색역에 맞춰 바꿉니다. 녹화하는 동안 화면 색이 달라 보일 수 있습니다. 화면에 따라 적용할 수 없으면 옵션이 보이지 않습니다.
 
@@ -149,11 +165,11 @@ SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 
 
 ## HDR
 
-PipeWire는 gamescope가 SDR로 바꾼 화면을 그대로 녹화합니다. KMS로 HDR 게임을 녹화하면 플러그인이 SDR로 변환하며, 밝은 부분을 잘라 내지 않고 부드럽게 줄여 하이라이트의 단계와 색을 살립니다.
+KMS로 HDR 게임을 녹화하면 플러그인이 SDR로 변환하며, 밝은 부분을 잘라 내지 않고 부드럽게 줄여 하이라이트의 단계와 색을 살립니다. PipeWire는 gamescope가 SDR로 바꾼 화면을 그대로 녹화합니다.
 
 - **HDR 최대 밝기**: 게임의 HDR 최대 밝기 설정과 같게 맞춥니다. 기본값은 연결된 화면의 최대 밝기입니다.
 - **HDR 하이라이트 보존**: 켜면 전체가 조금 어두워지는 대신 밝은 부분이 덜 뭉개집니다.
-- **외부 모니터에서 HDR을 켜 둔 경우**: HDR이 아닌 게임과 Steam 화면도 HDR 신호로 나가지만, HDR을 끈 것처럼 정상적인 밝기와 색으로 녹화합니다.
+- **외부 모니터에서 HDR을 켜 둔 경우**: HDR이 아닌 게임과 Steam 화면도 HDR 신호로 나가지만, HDR을 끈 것처럼 정상적인 밝기와 색으로 녹화합니다. 다만 gamescope가 광색역으로 보지 않는 모니터에서는 원본과 다른 색으로 녹화되며, 이때 패널에 경고와 **HDR 설정 열기** 버튼이 나옵니다.
 - **다른 기기의 내부 HDR 화면**: gamescope 설정에서 화면의 HDR 방식을 읽어 맞게 변환합니다. Steam Deck OLED 외의 기기에서는 확인하지 못했습니다.
 
 ## 문제 해결
@@ -184,4 +200,4 @@ SteamOS에 포함된 ffmpeg와 GStreamer로 녹화합니다. 영상과 소리는
 
 ## 라이선스
 
-MIT. [LICENSE](LICENSE)를 참고하세요.
+MIT. [LICENSE](LICENSE)를 참고하세요. `dist/index.js`에 묶인 [@decky/api](https://github.com/SteamDeckHomebrew/loader-api)(LGPL-2.1)는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 있습니다.

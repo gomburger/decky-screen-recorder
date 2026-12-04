@@ -21,7 +21,15 @@ import signal
 import struct
 import time
 
+try:
+    import decky  # Decky's own module, there only as Decky runs the plugin
+except ImportError:
+    decky = None
+
 log = logging.getLogger("screen-recorder")
+
+# The event that tells the frontend the state changed (src/backend.ts has the same name).
+STATE_EVENT = "state_changed"
 
 SETTINGS_DIR = os.environ.get("DECKY_PLUGIN_SETTINGS_DIR", "/tmp/screen-recorder-decky")
 USER_HOME = os.environ.get("DECKY_USER_HOME", os.path.expanduser("~"))
@@ -31,6 +39,9 @@ PREFS_FILE = os.path.join(SETTINGS_DIR, "prefs.json")
 RESTORE_FILE = os.path.join(SETTINGS_DIR, "restore.json")
 OUTPUT_DIR = os.path.join(USER_HOME, "Videos", "ScreenRecorder")
 
+# The devices of the GPU driving the lit display (display_devices); these when
+# none is found, as on Steam Deck, which has one GPU.
+DEV_DRI_DIR = "/dev/dri"
 KMS_DEVICE = "/dev/dri/card0"
 VAAPI_DEVICE = "/dev/dri/renderD128"
 FALLBACK_SIZE = (1280, 800)
@@ -422,9 +433,53 @@ def frames_done(work_dir):
 KMS_ENCODE_ARGS = ["-bf", "0", "-async_depth", "1"]
 
 
+def display_devices():
+    """(KMS device, render node) of the GPU whose output is lit, looked up at each
+    capture so it follows the display in use: card1 and renderD129 where a second
+    GPU drives it. The fixed paths when nothing lit is found or its device file is
+    missing; the render node alone falls back when that GPU lists none. The
+    Vulkan device of the HDR path is not chosen here (FFmpeg's first)."""
+    card = None
+    try:
+        names = sorted(os.listdir(DRM_CLASS_DIR))
+    except OSError:
+        names = []
+    for name in names:
+        if not name.startswith("card") or "-" not in name or "Writeback" in name:
+            continue
+        try:
+            with open(os.path.join(DRM_CLASS_DIR, name, "enabled"), encoding="utf-8") as file:
+                if file.read().strip() == "enabled":
+                    card = name.split("-", 1)[0]
+                    break
+        except OSError:
+            continue
+    kms = os.path.join(DEV_DRI_DIR, card) if card else ""
+    if not kms or not os.path.exists(kms):
+        return KMS_DEVICE, VAAPI_DEVICE
+    try:
+        renders = sorted(name for name in os.listdir(os.path.join(DRM_CLASS_DIR, card, "device", "drm"))
+                         if name.startswith("renderD"))
+    except OSError:
+        renders = []
+    render = os.path.join(DEV_DRI_DIR, renders[0]) if renders else ""
+    return kms, render if render and os.path.exists(render) else VAAPI_DEVICE
+
+
+def vulkan_device_args():
+    """FFmpeg's Vulkan device for the HDR path, derived from the render node of the
+    GPU driving the display (display_devices), so the tone mapping and encoding run
+    there. A plain "vulkan=vk" took FFmpeg's first device, another GPU where the
+    display hangs off one that is not the boot default. FFmpeg matches it by DRM
+    node numbers and fails to start when none matches; recording then falls back
+    as for any HDR start failure."""
+    return ["-init_hw_device", f"drm=dr:{display_devices()[1]}", "-init_hw_device", "vulkan=vk@dr",
+            "-filter_hw_device", "vk"]
+
+
 def kms_cmd(output, kbps, fps=FRAMERATE):
     return ffmpeg_base() + progress_args(output) + [
-        "-device", KMS_DEVICE, "-f", "kmsgrab", "-framerate", str(fps), "-i", "-",
+        "-device", display_devices()[0], "-f", "kmsgrab", "-framerate", str(fps), "-i", "-",
         "-vf", f"hwmap=derive_device=vaapi,{KMS_COLOR_FILTER}",
     ] + encode_args(kbps, fps) + KMS_ENCODE_ARGS + FLUSH_ARGS + [output]
 
@@ -462,8 +517,8 @@ def kms_hdr_cmd(output, kbps, fps=FRAMERATE, mode="deck", rgb10=False):
     if rgb10 and mode in HDR_SHADER_MODES:
         download, input_filter = HDR_RGB10_DOWNLOAD_FILTER, rgb_input(input_filter)
     return ffmpeg_base() + progress_args(output) + [
-        "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk",
-        "-device", KMS_DEVICE, "-f", "kmsgrab", "-framerate", str(fps), "-i", "-",
+        *vulkan_device_args(),
+        "-device", display_devices()[0], "-f", "kmsgrab", "-framerate", str(fps), "-i", "-",
         "-vf", (f"hwmap=derive_device=vaapi,{download},hwupload,"
                 f"{input_filter},{tonemap_filter}"),
     ] + vulkan_encode_args(kbps, fps) + FLUSH_ARGS + [output]
@@ -481,7 +536,7 @@ def pw_source_cmd(width, height, fps=FRAMERATE):
 
 def pw_encode_cmd(output, width, height, kbps, fps=FRAMERATE):
     return ffmpeg_base() + [
-        "-vaapi_device", VAAPI_DEVICE, "-f", "rawvideo", "-pixel_format", "nv12",
+        "-vaapi_device", display_devices()[1], "-f", "rawvideo", "-pixel_format", "nv12",
         "-video_size", f"{width}x{height}", "-framerate", str(fps), "-i", "pipe:0",
         "-vf", f"{PW_COLOR_FILTER},format=nv12,hwupload",
     ] + encode_args(kbps, fps) + FLUSH_ARGS + [output]
@@ -660,6 +715,14 @@ THUMB_POSITION = 0.2
 THUMB_JOBS = 2
 THUMB_TIMEOUT_SEC = 20
 thumb_lock = None
+# One request at a time per recording: a card's thumbnail and the player's meta for
+# the same file had two ffmpeg writing one JPEG. [lock, requests using it] by JPEG
+# path; dropped when the last one is done.
+thumb_file_locks = {}
+# Bumped when the meta JSON gains fields; a cache of another version is probed
+# again (without a new thumbnail). 2: width, height, fps. A file without video
+# keeps version 2 without them, so it is not probed on every request.
+META_VERSION = 2
 
 
 def thumb_dir():
@@ -674,31 +737,101 @@ def thumb_paths(path):
     return base + ".jpg", base + ".json"
 
 
-async def probe_duration(path):
+def parse_probe(output):
+    """Length, size and frame rate from ffprobe's JSON. The frame rate is the one
+    the recording was set to (r_frame_rate, 60000/1001 on KMS), not the average:
+    KMS only gets a frame when the screen changes, so that sits lower (about 55)."""
+    try:
+        data = json.loads(output)
+    except ValueError:
+        data = {}
+    info = {}
+    try:
+        info["duration"] = round(float(data["format"]["duration"]), 2)
+    except (KeyError, TypeError, ValueError):
+        info["duration"] = 0.0
+    stream = (data.get("streams") or [{}])[0]
+    if isinstance(stream.get("width"), int) and isinstance(stream.get("height"), int):
+        info["width"], info["height"] = stream["width"], stream["height"]
+    try:
+        top, bottom = (int(part) for part in str(stream.get("r_frame_rate", "")).split("/"))
+        if top > 0 and bottom > 0:
+            info["fps"] = round(top / bottom, 2)
+    except ValueError:
+        pass
+    return info
+
+
+async def probe_info(path):
     process = await asyncio.create_subprocess_exec(
-        "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path,
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "format=duration:stream=width,height,r_frame_rate", "-of", "json", path,
         env=clean_env(), stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
         output, _ = await asyncio.wait_for(process.communicate(), THUMB_TIMEOUT_SEC)
-        return float(output.strip())
-    except (asyncio.TimeoutError, ValueError):
+        return parse_probe(output)
+    except asyncio.TimeoutError:
         if process.returncode is None:
             process.kill()
             await process.wait()
-        return 0.0
+        return {"duration": 0.0}
+
+
+def read_meta(meta):
+    try:
+        with open(meta, encoding="utf-8") as handle:
+            info = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def write_meta(meta, info):
+    """Write through a temporary file, so a reader never sees half of it."""
+    temp = meta + ".tmp"
+    with open(temp, "w", encoding="utf-8") as handle:
+        json.dump({**info, "version": META_VERSION}, handle)
+    os.replace(temp, meta)
 
 
 async def ensure_thumbnail(path):
-    """Make the thumbnail and length of a recording unless cached; return (jpeg, info)."""
+    """Make the thumbnail and the length, size and frame rate of a recording unless
+    cached; return (jpeg, info). A cache of another META_VERSION is probed again,
+    without a new thumbnail."""
+    jpeg, meta = thumb_paths(path)
+    entry = thumb_file_locks.setdefault(jpeg, [asyncio.Lock(), 0])
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            await make_thumbnail(path, jpeg, meta)
+    finally:
+        entry[1] -= 1
+        if not entry[1]:
+            thumb_file_locks.pop(jpeg, None)
+    return (jpeg if os.path.exists(jpeg) else None), read_meta(meta)
+
+
+async def make_thumbnail(path, jpeg, meta):
     global thumb_lock
     if thumb_lock is None:
         thumb_lock = asyncio.Semaphore(THUMB_JOBS)
-    jpeg, meta = thumb_paths(path)
     async with thumb_lock:
-        if not (os.path.exists(jpeg) and os.path.exists(meta)):
-            os.makedirs(thumb_dir(), exist_ok=True)
-            duration = await probe_duration(path)
+        cached = read_meta(meta) if os.path.exists(meta) else None
+        if cached is not None and cached.get("version") == META_VERSION:
+            # Done, or no video to take a frame from; a video whose frame is
+            # missing (a timeout) gets another try.
+            if os.path.exists(jpeg) or "width" not in cached:
+                return
+            info = cached
+        elif cached is not None and os.path.exists(jpeg):
+            write_meta(meta, await probe_info(path))
+            return
+        else:
+            info = await probe_info(path)
+        os.makedirs(thumb_dir(), exist_ok=True)
+        if "width" in info:
+            duration = info["duration"]
             position = f"{duration * THUMB_POSITION:.2f}" if duration > 0 else "0"
             process = await asyncio.create_subprocess_exec(
                 *ffmpeg_base(), "-ss", position, "-i", path, "-frames:v", "1",
@@ -710,14 +843,7 @@ async def ensure_thumbnail(path):
             except asyncio.TimeoutError:
                 process.kill()
                 await process.wait()
-            with open(meta, "w", encoding="utf-8") as handle:
-                json.dump({"duration": round(duration, 2)}, handle)
-    try:
-        with open(meta, encoding="utf-8") as handle:
-            info = json.load(handle)
-    except (OSError, ValueError):
-        info = {}
-    return (jpeg if os.path.exists(jpeg) else None), info
+        write_meta(meta, info)
 
 
 def prune_thumbnails(names):
@@ -973,7 +1099,7 @@ class State:
         self.finished = 0
         self.prefs = {
             # PipeWire by default: it needs no forced composition or display changes.
-            "method": "pw", "quality": DEFAULT_PRESET, "custom_mbps": DEFAULT_CUSTOM_MBPS,
+            "method": "kms", "quality": DEFAULT_PRESET, "custom_mbps": DEFAULT_CUSTOM_MBPS,
             "kms_original_color": True, "fps": FRAMERATE,
             # None: the display's own peak.
             # hdr_peak_top: the top of the range hdr_peak was chosen under.
@@ -981,6 +1107,8 @@ class State:
             # Mono by default: most headset and built-in microphones record one voice
             # into both channels anyway.
             "mic": False, "mic_mode": "mix", "mic_mono": True,
+            # Close the Quick Access menu when recording starts (the frontend does).
+            "close_on_start": False,
             # Where recordings go; empty means OUTPUT_DIR.
             "output_dir": "",
         }
@@ -990,6 +1118,12 @@ class State:
         # Steam's color vibrancy label set, reported by the frontend when it changes,
         # so it has to outlive each recording.
         self.color_labelset = None
+        # The "Record original colors" description, from refresh_original_note;
+        # None until it first runs.
+        self.original_note = None
+        # "hdr_narrow" when SDR content cannot record in its original colors at all
+        # (refresh_original_note), else "".
+        self.original_warning = ""
         self.reset_capture()
 
     def reset_capture(self):
@@ -1048,6 +1182,8 @@ def load_prefs():
         state.prefs["fps"] = saved["fps"]
     if isinstance(saved.get("mic_mono"), bool):
         state.prefs["mic_mono"] = saved["mic_mono"]
+    if isinstance(saved.get("close_on_start"), bool):
+        state.prefs["close_on_start"] = saved["close_on_start"]
     if isinstance(saved.get("output_dir"), str) and os.path.isabs(saved["output_dir"]):
         state.prefs["output_dir"] = saved["output_dir"]
 
@@ -1216,9 +1352,18 @@ def pq_output():
 
 # sRGB/BT.709 primaries (x, y) and the triangle area they span on the xy chart.
 SRGB_PRIMARIES = ((0.64, 0.33), (0.30, 0.60), (0.15, 0.06))
-# gamescope treats a display as wide when its gamut is wider than sRGB; then Native
-# is the top of the vibrancy range, otherwise the bottom (the top is "Boosted").
+# A gamut within 2% of sRGB's area: Native there changes nothing visible (the
+# description leaves out the color change).
 WIDE_GAMUT_RATIO = 1.02
+
+
+def is_wide_gamut(red):
+    """gamescope's test for a wide-gamut display (BIsWideGamut, color_helpers.cpp,
+    3.16.30.1): the red primary alone, not the area. Wide, Native is the top of the
+    vibrancy range (0 is BT.709); otherwise the bottom (the top is "Boosted").
+    A DCI-P3 EDID (red y 0.3203) or Adobe RGB (sRGB's red) is not wide here."""
+    x, y = red
+    return x > 0.650 and y < 0.320
 
 
 def gamut_area(primaries):
@@ -1263,17 +1408,92 @@ def active_gamut_ratio():
     return None
 
 
+def lit_display_edid():
+    """The lit display's EDID (not Writeback), or None if none is lit or readable."""
+    try:
+        names = sorted(os.listdir(DRM_CLASS_DIR))
+    except OSError:
+        return None
+    for name in names:
+        if not name.startswith("card") or "-" not in name or "Writeback" in name:
+            continue
+        folder = os.path.join(DRM_CLASS_DIR, name)
+        try:
+            with open(os.path.join(folder, "enabled"), encoding="utf-8") as file:
+                if file.read().strip() != "enabled":
+                    continue
+            with open(os.path.join(folder, "edid"), "rb") as file:
+                return file.read()
+        except OSError:
+            continue
+    return None
+
+
+@functools.lru_cache(maxsize=4)
+def colorimetry_profiles(dirs=GAMESCOPE_SCRIPT_DIRS):
+    """The display profiles: (vendors, products, models, score, wide) per file.
+    score is the highest a matches function returns: gamescope takes the matching
+    profile that scores highest (Deck OLED's 5100 over Deck LCD's 5000, which
+    lists the same model). wide is is_wide_gamut of the profile's red primary, or
+    None when it sets no colorimetry (or tables that disagree): then the EDID's.
+    Read from the Lua text like hdr_profiles. Cached: the panel polls every
+    second, and profiles change with updates."""
+    profiles = []
+    for top in dirs:
+        for folder, _, files in os.walk(top):
+            for name in sorted(files):
+                if not name.endswith(".lua"):
+                    continue
+                try:
+                    with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as handle:
+                        text = handle.read()
+                except OSError:
+                    continue
+                scores = [int(value) for value in re.findall(r"\breturn\s+(\d+)", text)]
+                if "matches" not in text or not scores:
+                    continue
+                reds = {is_wide_gamut((float(x), float(y))) for x, y in re.findall(
+                    r"\br\s*=\s*\{\s*x\s*=\s*([0-9.]+)\s*,\s*y\s*=\s*([0-9.]+)", text)}
+                wide = reds.pop() if re.search(r"\bcolorimetry\s*=", text) and len(reds) == 1 else None
+                products = {int(value, 0) for value in
+                            re.findall(r"product\s*==\s*(0x[0-9a-fA-F]+|\d+)", text)}
+                profiles.append((set(re.findall(r'vendor\s*==?\s*"([^"]+)"', text)), products,
+                                 set(re.findall(r'model\s*==?\s*"([^"]+)"', text)), max(scores), wide))
+    return tuple(profiles)
+
+
+def lit_display_wide(dirs=GAMESCOPE_SCRIPT_DIRS):
+    """Whether gamescope treats the lit display as wide gamut, or None if no display
+    is lit. Its colorimetry comes, as in gamescope's DRM backend, from a matching
+    display profile, else the EDID's primaries, else BT.709 (not wide)."""
+    edid = lit_display_edid()
+    if edid is None:
+        return None
+    identity = edid_identity(edid)
+    if identity:
+        vendor, product, model = identity
+        matching = [(score, wide) for vendors, products, models, score, wide in colorimetry_profiles(tuple(dirs))
+                    if vendor in vendors and (product in products or model in models)]
+        if matching:
+            wide = max(matching, key=lambda found: found[0])[1]
+            if wide is not None:
+                return wide
+    primaries = edid_primaries(edid)
+    return is_wide_gamut(primaries[0]) if primaries else False
+
+
 def native_wideness():
     """Where Native sits on the vibrancy range for the lit display, or None.
 
-    Read from that display's EDID, so it follows a switch to another screen; the
-    label set Steam reported (or the Deck model) is the fallback. On an external
-    monitor with an sRGB EDID the internal panel's 1.0 meant "Boosted" there and
-    raised a 75% red from 191 to 212 (2026-11-19).
+    Decided like gamescope (lit_display_wide), so it follows a switch to another
+    screen; the label set Steam reported (or the Deck model) is the fallback. On an
+    external monitor with an sRGB EDID the internal panel's 1.0 meant "Boosted"
+    there and raised a 75% red from 191 to 212 (2026-11-19); a wide external
+    monitor records its original colors at 1.0, a narrow one at 0 (2026-12-04).
     """
-    ratio = active_gamut_ratio()
-    if ratio is not None:
-        return 1.0 if ratio > WIDE_GAMUT_RATIO else 0.0
+    wide = lit_display_wide()
+    if wide is not None:
+        return 1.0 if wide else 0.0
     labelset = color_labelset()
     return NATIVE_WIDENESS[labelset] if labelset is not None else None
 
@@ -1301,18 +1521,69 @@ def original_color_props(output_hdr=False):
     return props
 
 
-def original_color_note():
-    """Which description fits: the screen turns paler or more vivid, with or without mura."""
-    props = original_color_props()
+def bits_float(value):
+    """A 32-bit root property value as the float it holds, or None."""
+    try:
+        return struct.unpack("f", struct.pack("I", int(value)))[0]
+    except (TypeError, ValueError, struct.error):
+        return None
+
+
+def original_color_note(output_hdr=False, wideness=None):
+    """Which description fits what recording changes, as the screen is now.
+
+    output_hdr: an external display takes HDR (vibrancy goes to 0, not Native).
+    wideness: the vibrancy property now (its bits), if read. When it already
+    holds the value recording sets, the screen does not turn paler or more vivid.
+    Keys: "oled" and "oled.plain" (built-in OLED, with mura), "pale", "vivid",
+    "plain", "hdr" and "hdr.plain"; "" when nothing applies. "pale" and "plain"
+    end in ".srgb" when Steam labels the value recording sets "sRGB", not
+    "Native": an sRGB monitor whose slider reads sRGB..Native (label set 1) still
+    takes 0 (native_wideness), its sRGB end.
+    """
+    props = original_color_props(output_hdr)
     if not props:
         return ""
+    target = bits_float(props.get(GAMUT_WIDENESS_PROP))
+    current = bits_float(wideness)
+    changed = target is not None and (current is None or abs(current - target) > 0.001)
+    if output_hdr:
+        return "hdr" if changed else "hdr.plain"
     if MURA_DISABLED_PROP in props:
-        return "oled"
+        # Native is the top of the range on Deck OLED.
+        return "oled" if changed else "oled.plain"
+    srgb = ".srgb" if target == 0.0 and color_labelset() == 1 else ""
     ratio = active_gamut_ratio()
-    if ratio is not None and abs(ratio - 1) <= WIDE_GAMUT_RATIO - 1:
-        # An sRGB display: Native changes nothing visible.
-        return "plain"
-    return "vivid" if props.get(GAMUT_WIDENESS_PROP) == float_bits(1.0) else "pale"
+    if not changed or (ratio is not None and abs(ratio - 1) <= WIDE_GAMUT_RATIO - 1):
+        # Already there, or an sRGB display: Native changes nothing visible.
+        return "plain" + srgb
+    if current is not None:
+        return "vivid" if target > current else "pale" + srgb
+    return "vivid" if target == 1.0 else "pale" + srgb
+
+
+async def refresh_original_note():
+    """Pick the description again while idle on KMS: the display, its HDR mode
+    and the vibrancy Steam has set can each change. While recording, the
+    properties hold what recording set, so the note picked before stays."""
+    if state.status != "idle" or state.prefs["method"] != "kms":
+        return
+    output_hdr = external_display() and await read_root_prop(HDR_OUTPUT_PROP) == "1"
+    wideness = await read_root_prop(GAMUT_WIDENESS_PROP)
+    state.original_note = original_color_note(output_hdr, wideness)
+    state.original_warning = original_color_warning(output_hdr)
+
+
+def original_color_warning(output_hdr):
+    """"hdr_narrow" on an HDR output that gamescope treats as narrow gamut, else "".
+
+    There no vibrancy is BT.709: 0 takes the display's EDID primaries, 0.5-1 a
+    generic wide gamut, and colors over 70% saturation are blended toward their
+    unconverted values, which in the BT.2020 output pushes them toward its
+    primaries (buildSDRColorimetry, gamescope 3.16.30.1). Both 0 and 1 recorded
+    off colors on such a monitor (2026-12-04), so the panel suggests turning HDR off.
+    """
+    return "hdr_narrow" if output_hdr and lit_display_wide() is False else ""
 
 
 def free_gb():
@@ -1323,11 +1594,72 @@ def free_gb():
         return None
 
 
-def snapshot():
+def is_capturing():
     # The video is already being written while the start check runs.
-    capturing = state.status in ("starting", "recording") and state.started_at > 0
+    return state.status in ("starting", "recording") and state.started_at > 0
+
+
+_last_seq = 0
+
+
+def next_seq():
+    """A number that only grows, also across a restart of the backend, so the
+    frontend can drop a state older than one it has seen."""
+    global _last_seq
+    _last_seq = max(_last_seq + 1, time.monotonic_ns() // 1000)
+    return _last_seq
+
+
+def events_sent():
+    """Whether state changes are sent as events: only with Decky's emit."""
+    return getattr(decky, "emit", None) is not None
+
+
+def watch_state():
+    """What the frontend's watch and list icon read: the event's content."""
+    return {
+        "seq": next_seq(),
+        "status": state.status,
+        "capturing": is_capturing(),
+        "finished": state.finished,
+        "last_file": state.last_file,
+        "error": state.error,
+        "error_count": state.error_count,
+        "compare_step": state.compare_step,
+    }
+
+
+_publishing = set()  # emit tasks still running, so they are not collected
+
+
+def published(task):
+    _publishing.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        log.warning("could not send the state event: %s", task.exception())
+
+
+def publish():
+    """Send the state as it is now, without waiting. Called on the event loop
+    wherever it changes; a failure never reaches the recording."""
+    if not events_sent():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(decky.emit(STATE_EVENT, watch_state()))
+    except Exception as error:
+        log.warning("could not send the state event: %s", error)
+        return
+    _publishing.add(task)
+    task.add_done_callback(published)
+
+
+def snapshot():
+    capturing = is_capturing()
     preset = state.prefs["quality"]
     return {
+        "seq": next_seq(),
+        # False: no events, so the frontend asks as often as before.
+        "events": events_sent(),
         "status": state.status,
         "error": state.error,
         "error_detail": state.error_detail,
@@ -1348,7 +1680,8 @@ def snapshot():
         "capturing": capturing,
         "elapsed": round(time.monotonic() - state.started_at, 2) if capturing else 0,
         "free_gb": free_gb(),
-        "original_color": original_color_note(),
+        "original_color": original_color_note() if state.original_note is None else state.original_note,
+        "original_color_warning": state.original_warning,
         "hdr_settings": hdr_settings_apply(),
         "hdr_peak_range": list(hdr_peak_range()),
         "hdr_peak": hdr_peak(),
@@ -1365,6 +1698,7 @@ def fail(code, detail=""):
     state.error_detail = detail
     state.error_count += 1
     log.error("%s: %s", code, detail)
+    publish()
 
 
 async def display_size():
@@ -1456,7 +1790,7 @@ async def write_hdr_shader(hdr, swap_rb=False):
 def rgb10_check_cmd():
     """A red frame uploaded as x2rgb10 and read back through libplacebo."""
     return ffmpeg_base() + [
-        "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk",
+        *vulkan_device_args(),
         "-f", "lavfi", "-i", "color=c=red:s=16x16:d=0.04", "-frames:v", "1", "-vf",
         "format=x2rgb10le,hwupload,setparams=color_primaries=bt709:color_trc=bt709:colorspace=gbr:range=pc,"
         "libplacebo=format=rgba:color_primaries=bt709:color_trc=bt709:range=pc,hwdownload,format=rgba",
@@ -1608,6 +1942,7 @@ async def start_capture(method, work_dir, sink, source, kbps, size, mic_mono=Fal
             pass
         # The file starts here (a retry rewrites it), so the timer does too.
         state.started_at = time.monotonic()
+        publish()
         video, feeder = await start_video(method, os.path.join(work_dir, "video.mkv"),
                                           log_path, kbps, size, hdr, fps)
         await asyncio.sleep(START_CHECK_SEC)
@@ -1631,6 +1966,7 @@ async def start_capture(method, work_dir, sink, source, kbps, size, mic_mono=Fal
         if not stalled and video.returncode is None and (feeder is None or feeder.returncode is None):
             return video, feeder, audio, mic
         state.started_at = 0.0
+        publish()
         await stop_process(feeder)
         await stop_process(video)
         await stop_process(audio)
@@ -1655,6 +1991,7 @@ async def start_recording(method=None):
         state.started_at = 0.0
         state.error = ""
         state.error_detail = ""
+        publish()
         method = method or state.prefs["method"]
         forced_composite = False
         panel_saved = None
@@ -1750,6 +2087,7 @@ async def start_recording(method=None):
             else:
                 fail("start_failed", str(error))
             state.status = "idle"
+            publish()
             return
         state.video, state.feeder, state.audio, state.mic = video, feeder, audio, mic
         state.mic_mode = state.prefs["mic_mode"]
@@ -1764,6 +2102,7 @@ async def start_recording(method=None):
                 log.exception("could not mark the capture as full range")
         state.status = "recording"
         state.monitor = asyncio.create_task(monitor_capture())
+        publish()
         if state.prefs["mic"] and mic is None:
             fail("mic_missing")
         log.info("recording: %s %sx%s %s fps %s kbps%s", method, size[0], size[1], fps, kbps, f" {hdr}" if hdr else "")
@@ -1806,6 +2145,7 @@ async def finish_recording(error=""):
         if state.status != "recording":
             return
         state.status = "saving"
+        publish()
         work_dir, method = state.work_dir, state.method
         detail = last_line(os.path.join(work_dir, "capture.log")) if error else ""
         try:
@@ -1825,6 +2165,7 @@ async def finish_recording(error=""):
         state.reset_capture()
         refresh_latest()
         state.status = "idle"
+        publish()
 
 
 async def mux_recording(work_dir, method, mic_mode="mix", stamp=None):
@@ -1858,6 +2199,7 @@ async def run_comparison(seconds=COMPARE_SECONDS):
             if state.compare_cancel:
                 break
             state.compare_step = method
+            publish()
             await start_recording(method)
             if state.status != "recording":
                 break
@@ -1872,6 +2214,7 @@ async def run_comparison(seconds=COMPARE_SECONDS):
     finally:
         state.compare_step = ""
         state.compare_cancel = False
+        publish()
 
 
 async def recover_leftovers():
@@ -1890,6 +2233,7 @@ async def recover_leftovers():
         if state.status != "idle":
             return
         state.status = "saving"
+        publish()
         try:
             for name, folder in found:
                 work_dir = os.path.join(folder, name)
@@ -1907,6 +2251,7 @@ async def recover_leftovers():
         finally:
             refresh_latest()
             state.status = "idle"
+            publish()
 
 
 class Plugin:
@@ -1926,6 +2271,7 @@ class Plugin:
             await finish_recording()
 
     async def get_state(self):
+        await refresh_original_note()
         return snapshot()
 
     async def list_recordings(self):
@@ -1993,6 +2339,12 @@ class Plugin:
             save_prefs()
         return snapshot()
 
+    async def set_close_on_start(self, enabled):
+        if state.status == "idle":
+            state.prefs["close_on_start"] = enabled is True
+            save_prefs()
+        return snapshot()
+
     async def set_mic_mode(self, mode):
         if mode in MIC_MODES and state.status == "idle":
             state.prefs["mic_mode"] = mode
@@ -2056,5 +2408,6 @@ class Plugin:
     async def compare(self):
         if state.status == "idle" and not state.compare_step:
             state.compare_step = COMPARE_METHODS[0]
+            publish()
             asyncio.create_task(run_comparison())
         return snapshot()

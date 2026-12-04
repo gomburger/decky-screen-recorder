@@ -1,6 +1,6 @@
 {
   "name": "decky-screen-recorder",
-  "version": "0.10.3",
+  "version": "0.11.0",
   "description": "Record SteamOS game mode with KMS or PipeWire capture from the Quick Access menu",
   "author": "gomburger",
   "homepage": "https://github.com/gomburger/decky-screen-recorder#readme",
@@ -12,5 +12,21 @@
     "url": "https://github.com/gomburger/decky-screen-recorder/issues"
   },
   "type": "module",
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "@decky/rollup": "1.0.2",
+    "@decky/ui": "4.16.5",
+    "@types/react": "19.1.17",
+    "@types/react-dom": "19.1.1",
+    "rollup": "4.68.3",
+    "tslib": "2.9.1",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "build": "rollup -c",
+    "check": "tsc -p ."
+  },
+  "dependencies": {
+    "@decky/api": "1.1.3"
+  }
 }

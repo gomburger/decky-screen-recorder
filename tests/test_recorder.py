@@ -62,8 +62,8 @@ def panel_edid(vendor, product, model="", hdr=True):
 
 
 class Builders(unittest.TestCase):
-    def test_pipewire_is_default(self):
-        self.assertEqual(main.State().prefs["method"], "pw")
+    def test_kms_is_default(self):
+        self.assertEqual(main.State().prefs["method"], "kms")
 
     def test_custom_bitrate(self):
         self.assertEqual(main.bitrate_for("custom", 800, 40), 40000)
@@ -148,6 +148,15 @@ class Builders(unittest.TestCase):
             main.OUTPUT_DIR = output
             temp.cleanup()
 
+    def test_probe_reads_size_and_set_rate(self):
+        """The set frame rate (r_frame_rate), not KMS's lower average; missing parts are left out."""
+        output = json.dumps({"streams": [{"width": 2560, "height": 1440, "r_frame_rate": "60000/1001",
+                                          "avg_frame_rate": "433000/7841"}],
+                             "format": {"duration": "7.84"}})
+        self.assertEqual(main.parse_probe(output), {"duration": 7.84, "width": 2560, "height": 1440, "fps": 59.94})
+        self.assertEqual(main.parse_probe(b""), {"duration": 0.0})
+        self.assertEqual(main.parse_probe(json.dumps({"streams": [{"r_frame_rate": "0/0"}]})), {"duration": 0.0})
+
     def test_thumbnails_and_delete(self):
         """A thumbnail and length are made on request, cached, pruned and deleted with the file."""
         temp = tempfile.TemporaryDirectory()
@@ -166,10 +175,49 @@ class Builders(unittest.TestCase):
             jpeg, info = asyncio.run(main.ensure_thumbnail(path))
             self.assertTrue(os.path.getsize(jpeg) > 0)
             self.assertAlmostEqual(info["duration"], 2.0, delta=0.2)
+            self.assertEqual((info["width"], info["height"], info["fps"]), (640, 400, 30))
             # Cached: same file, no new work.
             mtime = os.path.getmtime(jpeg)
             self.assertEqual(asyncio.run(main.ensure_thumbnail(path))[0], jpeg)
             self.assertEqual(os.path.getmtime(jpeg), mtime)
+            # A cache with the length only gets the size and rate, not a new thumbnail.
+            with open(main.thumb_paths(path)[1], "w", encoding="utf-8") as handle:
+                json.dump({"duration": 2.0}, handle)
+            jpeg_again, info = asyncio.run(main.ensure_thumbnail(path))
+            self.assertEqual((jpeg_again, info["width"], info["fps"]), (jpeg, 640, 30))
+            self.assertEqual(os.path.getmtime(jpeg), mtime)
+            self.assertEqual(info["version"], main.META_VERSION)
+            self.assertFalse(os.path.exists(main.thumb_paths(path)[1] + ".tmp"))
+            # Two requests for one recording at once (a card and the player) make it once.
+            probes = []
+            probe_info = main.probe_info
+
+            async def counted(target):
+                probes.append(target)
+                return await probe_info(target)
+
+            async def both(target):
+                return await asyncio.gather(main.ensure_thumbnail(target), main.ensure_thumbnail(target))
+
+            main.probe_info = counted
+            try:
+                other = main.find_recording(names[1])
+                first, second = asyncio.run(both(other))
+                self.assertEqual(first, second)
+                self.assertEqual(len(probes), 1)
+                self.assertEqual(main.thumb_file_locks, {})
+                # A file without video keeps its meta, and is not probed on every request.
+                silent = os.path.join(main.OUTPUT_DIR, "Recording_20261119-120200_pw.mp4")
+                subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "anullsrc=d=1", "-c:a", "aac", silent],
+                               check=True)
+                probes.clear()
+                asyncio.run(main.ensure_thumbnail(silent))
+                _, info = asyncio.run(main.ensure_thumbnail(silent))
+                self.assertEqual(len(probes), 1)
+                self.assertNotIn("width", info)
+                os.remove(silent)
+            finally:
+                main.probe_info = probe_info
             # A leftover from a recording that is gone is pruned.
             stale = os.path.join(main.thumb_dir(), "Recording_old.1.1.jpg")
             open(stale, "w").close()
@@ -238,7 +286,7 @@ class Builders(unittest.TestCase):
         video_filter = command[command.index("-vf") + 1]
         self.assertTrue(video_filter.startswith("hwmap=derive_device=vaapi,"))
         self.assertIn("hwdownload,format=nv12,hwupload", video_filter)
-        self.assertIn("vulkan=vk", command)
+        self.assertIn("vulkan=vk@dr", command)
         self.assertNotIn("saturation", video_filter)
         # The copy written for the recording, never the template or the save folder.
         self.assertIn(f"custom_shader_path={os.path.join(main.SETTINGS_DIR, main.DECK_SHADER_NAME)}", video_filter)
@@ -281,7 +329,7 @@ class Builders(unittest.TestCase):
                 upload = f"scale=out_color_matrix=bt709:out_range=pc,format=nv12,hwupload,{main.HDR_INPUT_FILTER}"
             source = "color=c=0x{:02x}{:02x}{:02x}:s=64x64:d=1,format=rgb24".format(*rgb)
             result = subprocess.run(main.ffmpeg_base() + [
-                "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-f", "lavfi", "-i", source,
+                *main.vulkan_device_args(), "-f", "lavfi", "-i", source,
                 "-frames:v", "1", "-vf",
                 f"{upload},{main.deck_tonemap_filter(shader)},hwdownload,format=nv12,"
                 "scale=in_range=tv:in_color_matrix=bt709:out_range=pc,format=rgb24",
@@ -354,7 +402,7 @@ class Builders(unittest.TestCase):
             value = round(pq(nits) * 255)
             source = f"color=c=0x{value:02x}{value:02x}{value:02x}:s=64x64:d=1,format=rgb24"
             command = main.ffmpeg_base() + [
-                "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-f", "lavfi", "-i", source,
+                *main.vulkan_device_args(), "-f", "lavfi", "-i", source,
                 "-frames:v", "1", "-vf",
                 f"format=x2rgb10le,hwupload,{main.rgb_input(main.HDR_PQ_INPUT_FILTER)},"
                 f"{main.pq_tonemap_filter(shader)},hwdownload,format=nv12,"
@@ -381,7 +429,7 @@ class Builders(unittest.TestCase):
         def convert(rgb):
             source = "color=c=0x{:02x}{:02x}{:02x}:s=64x64:d=1,format=rgb24".format(*rgb)
             command = main.ffmpeg_base() + [
-                "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-f", "lavfi", "-i", source,
+                *main.vulkan_device_args(), "-f", "lavfi", "-i", source,
                 "-frames:v", "1", "-vf",
                 f"format=x2rgb10le,hwupload,{main.rgb_input(main.HDR_PQ_INPUT_FILTER)},"
                 f"{main.pq_tonemap_filter(shader)},hwdownload,format=nv12,"
@@ -415,7 +463,7 @@ class Builders(unittest.TestCase):
         def convert(rgb):
             source = "color=c=0x{:02x}{:02x}{:02x}:s=64x64:d=1,format=rgb24".format(*rgb)
             command = main.ffmpeg_base() + [
-                "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-f", "lavfi", "-i", source,
+                *main.vulkan_device_args(), "-f", "lavfi", "-i", source,
                 "-frames:v", "1", "-vf",
                 f"format=x2rgb10le,hwupload,{main.rgb_input(main.HDR_INPUT_FILTER)},"
                 f"{main.deck_tonemap_filter(shader)},hwdownload,format=nv12,"
@@ -569,6 +617,53 @@ class Builders(unittest.TestCase):
             main.internal_hdr.cache_clear()
             temp.cleanup()
 
+    def test_display_devices(self):
+        """The KMS device and render node of the GPU whose output is lit, else the fixed ones."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        drm, dev = os.path.join(temp.name, "drm"), os.path.join(temp.name, "dev")
+        os.makedirs(dev)
+        saved = main.DRM_CLASS_DIR, main.DEV_DRI_DIR
+        self.addCleanup(lambda: (setattr(main, "DRM_CLASS_DIR", saved[0]), setattr(main, "DEV_DRI_DIR", saved[1])))
+        main.DRM_CLASS_DIR, main.DEV_DRI_DIR = drm, dev
+        fixed = (main.KMS_DEVICE, main.VAAPI_DEVICE)
+
+        def gpu(card, render, outputs):
+            os.makedirs(os.path.join(drm, card, "device", "drm", render), exist_ok=True)
+            for name, lit in outputs.items():
+                os.makedirs(os.path.join(drm, f"{card}-{name}"), exist_ok=True)
+                with open(os.path.join(drm, f"{card}-{name}", "enabled"), "w") as file:
+                    file.write("enabled\n" if lit else "disabled\n")
+            for node in (card, render):
+                open(os.path.join(dev, node), "w").close()
+
+        self.assertEqual(main.display_devices(), fixed)  # nothing to read
+        gpu("card0", "renderD128", {"eDP-1": False, "Writeback-1": True})
+        gpu("card1", "renderD129", {"DP-1": True})
+        card1 = (os.path.join(dev, "card1"), os.path.join(dev, "renderD129"))
+        self.assertEqual(main.display_devices(), card1)
+        self.assertEqual(main.kms_cmd("v.mkv", 1)[main.kms_cmd("v.mkv", 1).index("-device") + 1], card1[0])
+        hdr = main.kms_hdr_cmd("v.mkv", 1)
+        self.assertEqual(hdr[hdr.index("-device") + 1], card1[0])
+        pw = main.pw_encode_cmd("v.mkv", 1280, 800, 1)
+        self.assertEqual(pw[pw.index("-vaapi_device") + 1], card1[1])
+        # The HDR path's Vulkan device comes from the same GPU, in both commands.
+        for command in (hdr, main.rgb10_check_cmd()):
+            self.assertIn(f"drm=dr:{card1[1]}", command)
+            self.assertIn("vulkan=vk@dr", command)
+        # Its render node missing: that one alone falls back.
+        os.remove(os.path.join(dev, "renderD129"))
+        self.assertEqual(main.display_devices(), (card1[0], main.VAAPI_DEVICE))
+        # Its KMS device missing: both do.
+        os.remove(os.path.join(dev, "card1"))
+        self.assertEqual(main.display_devices(), fixed)
+
+    def test_display_devices_unchanged_here(self):
+        """On a one-GPU system like Steam Deck the commands keep the fixed paths."""
+        if not os.path.exists(main.KMS_DEVICE) or len([n for n in os.listdir("/dev/dri") if n.startswith("card")]) != 1:
+            self.skipTest("not a one-GPU system")
+        self.assertEqual(main.display_devices(), (main.KMS_DEVICE, main.VAAPI_DEVICE))
+
     def test_internal_panel_eotf(self):
         """Other handhelds: gamescope's profile for the built-in panel says PQ or gamma 2.2
         (with its peak); without one, HDR in the EDID means PQ."""
@@ -598,14 +693,18 @@ gamescope.config.known_displays.g22_panel = {
 }''')
         drm = os.path.join(temp.name, "drm")
         os.makedirs(os.path.join(drm, "card0-eDP-1"))
-        originals = main.DRM_CLASS_DIR, main.DECK_PANEL, main.GAMESCOPE_SCRIPT_DIRS, main.external_display
+        originals = (main.DRM_CLASS_DIR, main.DECK_PANEL, main.GAMESCOPE_SCRIPT_DIRS, main.external_display,
+                     main.GAMESCOPE_EDID)
 
         def restore():
-            main.DRM_CLASS_DIR, main.DECK_PANEL, main.GAMESCOPE_SCRIPT_DIRS, main.external_display = originals
+            (main.DRM_CLASS_DIR, main.DECK_PANEL, main.GAMESCOPE_SCRIPT_DIRS, main.external_display,
+             main.GAMESCOPE_EDID) = originals
             main.internal_hdr.cache_clear()
 
         self.addCleanup(restore)
         main.DRM_CLASS_DIR, main.DECK_PANEL = drm, ""
+        # Not the display connected here: its peak would cap the range below.
+        main.GAMESCOPE_EDID = os.path.join(temp.name, "missing.bin")
         main.GAMESCOPE_SCRIPT_DIRS = (os.path.join(temp.name, "scripts"),)
         main.external_display = lambda: False
 
@@ -666,7 +765,7 @@ gamescope.config.known_displays.g22_panel = {
                 pixels = "x2rgb10le" if mode.endswith("rgb10") else "nv12"
                 source = f"testsrc2=s=1280x800:r=60:d=1,format={pixels}"
                 command = main.ffmpeg_base() + [
-                    "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-f", "lavfi", "-i", source,
+                    *main.vulkan_device_args(), "-f", "lavfi", "-i", source,
                     "-vf", f"hwupload,{input_filter},{tonemap_filter}",
                 ] + main.vulkan_encode_args(12000) + [out]
                 result = subprocess.run(command, capture_output=True, text=True,
@@ -945,6 +1044,68 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual([name.rsplit("_", 1)[-1] for name in names], ["pw.mp4", "kms.mp4"])
         self.assertEqual(self.composite, [True, False])
 
+    def test_state_events_follow_a_recording(self):
+        """Each change is sent as it happens: nothing the watch reads is skipped,
+        and a comparison keeps its step set until after its last save."""
+        self.safe_pipewire()
+        sent = []
+
+        class Decky:
+            async def emit(self, name, payload):
+                sent.append((name, payload))
+
+        async def scenario():
+            main.state = main.State()
+            await main.start_recording()
+            await asyncio.sleep(1)
+            await main.finish_recording()
+            await asyncio.sleep(0)
+            one = len(sent)
+            main.state.compare_step = "pw"
+            await main.run_comparison(1)
+            main.fail("mic_missing")
+            await asyncio.sleep(0)
+            return one
+
+        self.addCleanup(setattr, main, "decky", main.decky)
+        main.decky = Decky()
+        one = asyncio.run(scenario())
+        self.assertEqual({name for name, _ in sent}, {main.STATE_EVENT})
+        states = [payload for _, payload in sent]
+        self.assertEqual([p["seq"] for p in states], sorted({p["seq"] for p in states}))
+        changes = [(p["status"], p["capturing"], p["finished"]) for p in states[:one]]
+        self.assertEqual([c for i, c in enumerate(changes) if not i or c != changes[i - 1]], [
+            ("starting", False, 0), ("starting", True, 0), ("recording", True, 0),
+            ("saving", False, 0), ("idle", False, 1),
+        ])
+        compare = states[one:-1]
+        self.assertEqual(compare[-1]["compare_step"], "")
+        self.assertEqual(compare[-1]["finished"], 3)
+        self.assertTrue(all(p["compare_step"] for p in compare[:-1]))
+        self.assertEqual((states[-1]["error"], states[-1]["error_count"]), ("mic_missing", 1))
+
+    def test_state_events_without_decky_or_a_working_emit(self):
+        class Broken:
+            async def emit(self, name, payload):
+                raise ConnectionError("gone")
+
+        async def scenario():
+            main.publish()
+            main.fail("start_failed")
+            await asyncio.sleep(0.05)
+
+        main.state = main.State()
+        self.addCleanup(setattr, main, "decky", main.decky)
+        main.decky = None
+        asyncio.run(scenario())
+        self.assertFalse(main.snapshot()["events"])
+        main.decky = Broken()
+        asyncio.run(scenario())
+        main.publish()  # no running loop: nothing is sent, nothing raised
+        self.assertTrue(main.snapshot()["events"])
+        self.assertEqual(main.state.error_count, 2)
+        self.assertLess(main.watch_state()["seq"], main.snapshot()["seq"])
+
     def test_comparison_stops_early(self):
         self.safe_pipewire()
 
@@ -1055,9 +1216,154 @@ class Lifecycle(unittest.TestCase):
             connector("card0-DP-1", "enabled", srgb)
             self.assertEqual(main.native_wideness(), 0.0)
             self.assertEqual(main.original_color_props(), {main.GAMUT_WIDENESS_PROP: "0"})
-            self.assertEqual(main.original_color_note(), "plain")
+            # Steam's slider there still reads sRGB..Native: 0 is its sRGB end.
+            self.assertEqual(main.original_color_note(), "plain.srgb")
         finally:
             main.DRM_CLASS_DIR, main.DECK_PANEL = drm, panel
+
+    def test_wide_gamut_follows_gamescope(self):
+        """Wide gamut is decided like gamescope: the red primary only, and a
+        matching display profile's colorimetry before the EDID."""
+        drm_dir = os.path.join(self.temp.name, "drm")
+        scripts = os.path.join(self.temp.name, "scripts")
+        os.makedirs(scripts)
+
+        def lit(primaries, vendor="ABC", product=0x1234, model=""):
+            folder = os.path.join(drm_dir, "card0-DP-1")
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "enabled"), "w") as file:
+                file.write("enabled\n")
+            data = bytearray(panel_edid(vendor, product, model, hdr=False))
+            if primaries:
+                values = [round(c * 1024) for xy in primaries for c in xy] + [320, 337]
+                data[25] = (values[0] & 3) << 6 | (values[1] & 3) << 4 | (values[2] & 3) << 2 | (values[3] & 3)
+                data[26] = (values[4] & 3) << 6 | (values[5] & 3) << 4 | (values[6] & 3) << 2 | (values[7] & 3)
+                data[27:35] = bytes(v >> 2 for v in values)
+            with open(os.path.join(folder, "edid"), "wb") as file:
+                file.write(bytes(data))
+
+        p3 = ((0.680, 0.320), (0.265, 0.690), (0.150, 0.060))
+        adobe = ((0.64, 0.33), (0.21, 0.71), (0.15, 0.06))
+        bt2020 = ((0.708, 0.292), (0.170, 0.797), (0.131, 0.046))
+        oled = ((0.6797, 0.3193), (0.2373, 0.7227), (0.1377, 0.0498))
+        saved = main.DRM_CLASS_DIR
+        main.DRM_CLASS_DIR = drm_dir
+        try:
+            main.state = main.State()
+            for primaries, wide in ((p3, False), (adobe, False), (bt2020, True), (oled, True), (None, False)):
+                lit(primaries)
+                self.assertEqual(main.lit_display_wide((scripts,)), wide, primaries)
+            # Wider than sRGB by area, yet not wide for gamescope: Native is 0.
+            lit(adobe)
+            self.assertEqual(main.native_wideness(), 0.0)
+            # A profile like OneXPlayer F1 OLED's sets sRGB colorimetry over a wide EDID.
+            with open(os.path.join(scripts, "panel.lua"), "w") as file:
+                file.write('''local srgb = {
+    r = { x = 0.6396, y = 0.3300 },
+    g = { x = 0.2998, y = 0.5996 },
+    b = { x = 0.1504, y = 0.0596 },
+    w = { x = 0.3125, y = 0.3291 },
+}
+gamescope.config.known_displays.panel = {
+    colorimetry = srgb,
+    matches = function(display)
+        if display.vendor == "OXP" and display.product == 0x0001 then return 5000 end
+        return -1
+    end
+}
+''')
+            main.colorimetry_profiles.cache_clear()  # read once per plugin run
+            lit(oled, "OXP", 0x0001)
+            self.assertFalse(main.lit_display_wide((scripts,)))
+            lit(oled, "ABC", 0x0001)
+            self.assertTrue(main.lit_display_wide((scripts,)))
+            # Deck OLED also matches Deck LCD's model list (narrow colorimetry),
+            # but its own profile scores higher and sets none: the EDID decides.
+            main.colorimetry_profiles.cache_clear()
+            shipped = ("/usr/share/gamescope/scripts",)
+            if os.path.isfile("/usr/share/gamescope/scripts/00-gamescope/displays/valve.steamdeck.lcd.lua"):
+                lit(oled, "VLV", 0x3003, "ANX7530 U")
+                self.assertTrue(main.lit_display_wide(shipped))
+                # A Deck LCD (same model, no OLED product code) takes its profile's.
+                lit(oled, "VLV", 0x3001, "ANX7530 U")
+                self.assertFalse(main.lit_display_wide(shipped))
+        finally:
+            main.DRM_CLASS_DIR = saved
+
+    def test_original_note_follows_hdr_and_current_vibrancy(self):
+        """The description says what recording changes as the screen is now: HDR
+        output takes vibrancy 0, and a vibrancy already there changes nothing."""
+        wide = ((0.6797, 0.3193), (0.2373, 0.7227), (0.1377, 0.0498))
+        narrow = ((0.62, 0.33), (0.31, 0.58), (0.155, 0.07))
+        drm_dir = os.path.join(self.temp.name, "drm")
+
+        def lit(name, primaries):
+            for other in ("card0-eDP-1", "card0-DP-1"):
+                folder = os.path.join(drm_dir, other)
+                os.makedirs(folder, exist_ok=True)
+                with open(os.path.join(folder, "enabled"), "w") as file:
+                    file.write("enabled\n" if other == name else "disabled\n")
+            values = [round(c * 1024) for xy in primaries for c in xy] + [320, 337]
+            block = bytearray(128)
+            block[:8] = b"\x00\xff\xff\xff\xff\xff\xff\x00"
+            block[25] = (values[0] & 3) << 6 | (values[1] & 3) << 4 | (values[2] & 3) << 2 | (values[3] & 3)
+            block[26] = (values[4] & 3) << 6 | (values[5] & 3) << 4 | (values[6] & 3) << 2 | (values[7] & 3)
+            block[27:35] = bytes(v >> 2 for v in values)
+            with open(os.path.join(drm_dir, name, "edid"), "wb") as file:
+                file.write(bytes(block))
+
+        props = {}
+
+        async def read(name):
+            return props.get(name)
+
+        one, half, zero = main.float_bits(1.0), main.float_bits(0.5), main.float_bits(0.0)
+        saved = main.DRM_CLASS_DIR, main.DECK_PANEL, main.read_root_prop
+        main.DRM_CLASS_DIR, main.DECK_PANEL, main.read_root_prop = drm_dir, "oled", read
+        try:
+            main.state = main.State()
+            lit("card0-eDP-1", wide)
+            self.assertEqual(main.original_color_note(False, half), "oled")
+            self.assertEqual(main.original_color_note(False, one), "oled.plain")
+            # The slider reads sRGB..Native (Deck OLED's label set, until Steam
+            # reports one): 0 is called sRGB there.
+            lit("card0-DP-1", narrow)
+            self.assertEqual(main.original_color_note(False, half), "pale.srgb")
+            self.assertEqual(main.original_color_note(False, zero), "plain.srgb")
+            self.assertEqual(main.original_color_note(True, half), "hdr")
+            self.assertEqual(main.original_color_note(True, zero), "hdr.plain")
+            # Native..sRGB..Boosted (Deck LCD's): 0 is called Native.
+            main.state.color_labelset = 2
+            self.assertEqual(main.original_color_note(False, half), "pale")
+            self.assertEqual(main.original_color_note(False, zero), "plain")
+            main.state.color_labelset = None
+            lit("card0-DP-1", wide)
+            self.assertEqual(main.original_color_note(False, half), "vivid")
+            self.assertEqual(main.original_color_note(False, one), "plain")
+
+            # The panel's poll reads both properties while idle on KMS.
+            main.state.prefs["method"] = "kms"
+            props.update({main.HDR_OUTPUT_PROP: "1", main.GAMUT_WIDENESS_PROP: half})
+            snap = asyncio.run(main.Plugin().get_state())
+            self.assertEqual(snap["original_color"], "hdr")
+            # Wide for gamescope: HDR output keeps the original colors at 0.
+            self.assertEqual(snap["original_color_warning"], "")
+            # Narrow on HDR: no vibrancy gives them; the panel suggests HDR off.
+            lit("card0-DP-1", narrow)
+            self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color_warning"], "hdr_narrow")
+            props[main.HDR_OUTPUT_PROP] = "0"
+            self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color_warning"], "")
+            props[main.HDR_OUTPUT_PROP] = "1"
+            lit("card0-DP-1", wide)
+            asyncio.run(main.Plugin().get_state())
+            # Recording sets vibrancy 0; the note picked before stays.
+            main.state.status = "recording"
+            props[main.GAMUT_WIDENESS_PROP] = zero
+            self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color"], "hdr")
+            main.state.status = "idle"
+            self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color"], "hdr.plain")
+        finally:
+            main.DRM_CLASS_DIR, main.DECK_PANEL, main.read_root_prop = saved
 
     def test_sdr_on_external_hdr_uses_pq_path(self):
         """SDR content on an external HDR output goes through the PQ shader with Steam's SDR white."""
@@ -1407,6 +1713,26 @@ class Lifecycle(unittest.TestCase):
         main.state.color_labelset = 2
         main.state.reset_capture()
         self.assertEqual(main.state.color_labelset, 2)
+
+    def test_close_on_start_is_kept(self):
+        """Off by default; set only while idle, and read back after a restart."""
+        prefs_file = main.PREFS_FILE
+        main.PREFS_FILE = os.path.join(self.temp.name, "prefs.json")
+        self.addCleanup(setattr, main, "PREFS_FILE", prefs_file)
+        plugin = main.Plugin()
+        main.state = main.State()
+        self.assertFalse(main.snapshot()["prefs"]["close_on_start"])
+        self.assertTrue(asyncio.run(plugin.set_close_on_start(True))["prefs"]["close_on_start"])
+        main.state.status = "recording"
+        self.assertTrue(asyncio.run(plugin.set_close_on_start(False))["prefs"]["close_on_start"])
+        main.state = main.State()
+        main.load_prefs()
+        self.assertTrue(main.state.prefs["close_on_start"])
+        with open(main.PREFS_FILE, "w", encoding="utf-8") as handle:
+            json.dump({"close_on_start": "yes"}, handle)
+        main.state = main.State()
+        main.load_prefs()
+        self.assertFalse(main.state.prefs["close_on_start"])
 
     def test_custom_save_folder(self):
         """Recordings go to the chosen folder; a bad or missing folder is refused, never created."""
