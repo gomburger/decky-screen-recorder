@@ -96,7 +96,7 @@ When you record an HDR game with KMS, the plugin converts it to SDR itself, easi
 
 ## How It Works and Privacy
 
-The plugin records with the ffmpeg and GStreamer included in SteamOS. Video and audio are recorded by separate processes and then joined into one MP4. KMS capture needs root, so the plugin runs as root; audio and microphone recording, PipeWire capture, joining the files, and copying or moving recordings run as the regular user.
+The plugin records with the ffmpeg and GStreamer included in SteamOS. Video and audio are recorded by separate processes and then joined into one MP4. Only KMS capture runs as root; everything else runs as the regular user.
 
 Recordings are saved only to the save folder on this device and are never sent anywhere. When you play one from the Recordings list, only that recording file is sent to the Steam UI, through an address reachable only from this device (127.0.0.1).
 
@@ -200,7 +200,7 @@ KMS로 HDR 게임을 녹화하면 플러그인이 SDR로 변환하며, 밝은 �
 
 ## 작동 방식과 개인정보
 
-SteamOS에 포함된 ffmpeg와 GStreamer로 녹화합니다. 영상과 소리는 별도 프로세스로 녹화한 뒤 하나의 MP4로 합칩니다. KMS 캡처에 root 권한이 필요해 플러그인이 root로 실행되며, 소리와 마이크 녹음, PipeWire 캡처, 파일 합치기, 녹화 복사와 이동은 일반 사용자 권한으로 실행합니다.
+SteamOS에 포함된 ffmpeg와 GStreamer로 녹화합니다. 영상과 소리는 별도 프로세스로 녹화한 뒤 하나의 MP4로 합칩니다. KMS 캡처만 root 권한으로 실행하고, 그 외는 모두 일반 사용자 권한으로 실행합니다.
 
 녹화 파일은 이 기기의 저장 위치에만 저장하고 외부로 보내지 않습니다. 녹화 목록에서 재생할 때는 이 기기 안에서만 접속되는 주소(127.0.0.1)로 녹화 파일만 Steam 화면에 보냅니다.
 

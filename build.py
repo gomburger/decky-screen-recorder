@@ -9,8 +9,9 @@ source. `build.py DIR` writes to DIR instead.
 
 The Python tests run in full (about 3.5 min). `--quick` runs only those under a
 second (SLOW_TESTS left out), unless what the slow ones test (FULL_TEST_INPUTS)
-changed since the last full run passed: then in full anyway. A release build,
-to the folder above the project, always runs them in full.
+changed since the last full run passed: then in full anyway, unless `--force`
+is given too, which runs the quick ones regardless (and records no full run). A
+release build, to the folder above the project, always runs them in full.
 """
 
 import hashlib
@@ -26,8 +27,9 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent
 NAME = "decky-screen-recorder"
-OPTIONS = {"--quick"}
+OPTIONS = {"--quick", "--force"}
 QUICK = "--quick" in sys.argv[1:]
+FORCE = "--force" in sys.argv[1:]
 FOLDERS = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
 OUT = pathlib.Path(FOLDERS[0]) if FOLDERS else ROOT.parent
 RELEASE = not FOLDERS
@@ -55,21 +57,23 @@ CEF_EVAL_VERSION = 2
 # mostly ones that record with ffmpeg. --quick leaves them out. A new slow test
 # belongs here, or the quick run says it took too long.
 SLOW_TESTS = {
-    "test_capture_on_a_drive_is_written_through", "test_comparison_records_pipewire_then_kms",
-    "test_comparison_stops_early", "test_custom_save_folder", "test_deck_hdr_rolls_off_highlights",
-    "test_deck_hdr_uses_brightness_settings", "test_drive_pulled_out_while_recording",
-    "test_external_hdr_game_rolls_off_highlights", "test_external_hdr_game_uses_brightness_settings",
-    "test_external_hdr_matches_gamescope", "test_failed_start_restores_composite", "test_hdr_falls_back_to_sdr",
-    "test_hdr_tonemap_and_vulkan_encode", "test_header_only_kms_start_fails_fast",
-    "test_internal_pq_panel_sdr_stays_sdr", "test_kms_retries_early_exit", "test_leftover_capture_is_recovered",
+    "test_capture_on_a_drive_is_written_through", "test_capture_writes_nothing_as_root",
+    "test_comparison_records_pipewire_then_kms", "test_comparison_stops_early", "test_custom_save_folder",
+    "test_deck_hdr_rolls_off_highlights", "test_deck_hdr_uses_brightness_settings",
+    "test_drive_pulled_out_while_recording", "test_external_hdr_game_rolls_off_highlights",
+    "test_external_hdr_game_uses_brightness_settings", "test_external_hdr_matches_gamescope",
+    "test_failed_start_restores_composite", "test_hdr_falls_back_to_sdr", "test_hdr_tonemap_and_vulkan_encode",
+    "test_header_only_kms_start_fails_fast", "test_internal_pq_panel_sdr_stays_sdr",
+    "test_kms_retries_early_exit", "test_leftover_capture_is_recovered",
     "test_leftovers_found_in_default_folder_too", "test_lost_audio_is_reported", "test_microphone_mixed",
     "test_microphone_separate", "test_missing_microphone_is_reported", "test_monitor_saves_when_capture_dies",
     "test_original_colors_are_restored", "test_pulled_drive_is_told_not_the_sound", "test_record_and_mux",
     "test_records_at_30_fps", "test_recovered_audio_drops_broken_packets",
     "test_restore_file_cleared_after_recording", "test_rgb10_falls_back_to_nv12", "test_rgb10_order",
-    "test_sdr_on_external_hdr_uses_pq_path", "test_stalled_kms_start_fails_fast",
-    "test_state_events_follow_a_recording", "test_static_screen_passes_start_check",
-    "test_timer_counts_from_video_start", "test_unretryable_error_fails_at_once",
+    "test_sdr_on_external_hdr_uses_pq_path", "test_settings_files_never_follow_links",
+    "test_stalled_kms_start_fails_fast", "test_state_events_follow_a_recording",
+    "test_static_screen_passes_start_check", "test_timer_counts_from_video_start",
+    "test_unretryable_error_fails_at_once",
 }
 QUICK_LIMIT_SEC = 10
 # What the slow tests exercise: when any of it changed since the last full run
@@ -113,6 +117,8 @@ def run_tests():
         quick, why = False, "release build"
     elif not QUICK:
         quick, why = False, "no --quick"
+    elif passed != current and FORCE:
+        quick, why = True, "--quick --force, though " + ", ".join(FULL_TEST_INPUTS) + " changed since the last full run"
     elif passed != current:
         quick, why = False, "--quick, but " + ", ".join(FULL_TEST_INPUTS) + " changed since the last full run"
     else:
@@ -242,6 +248,8 @@ def main():
     unknown = [arg for arg in sys.argv[1:] if arg.startswith("--") and arg not in OPTIONS]
     if unknown:
         sys.exit(f"unknown option {', '.join(unknown)}; options: {', '.join(sorted(OPTIONS))}")
+    if FORCE and not QUICK:
+        sys.exit("--force only goes with --quick")
     version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
     run_tests()
     check_frontend_build()

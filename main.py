@@ -9,6 +9,9 @@ sharing one ffmpeg between kmsgrab and PulseAudio dropped capture to ~17 fps.
 """
 
 import asyncio
+import collections
+import errno
+import fcntl
 import functools
 import hmac
 import json
@@ -19,7 +22,9 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import struct
+import subprocess
 import time
 
 try:
@@ -51,11 +56,19 @@ FRAMERATES = (60, 30)
 START_CHECK_SEC = 1.5
 # A KMS capture can also stall without exiting: on one external display ffmpeg
 # wrote only the file header, never a frame, ignored SIGINT and only a kill ended
-# it, so the recording was lost at save. KMS ffmpeg reports its frame count to a
-# progress file; none by this time after spawn means no frames.
+# it, so the recording was lost at save. KMS ffmpeg reports its frame count on
+# stderr (ProcessLog); none by this time after spawn means no frames.
 KMS_FIRST_DATA_SEC = 4.0
-PROGRESS_NAME = "progress.txt"
-PROGRESS_RE = re.compile(r"^frame=\s*(\d+)\s*$", re.M)
+PROGRESS_FRAME_RE = re.compile(r"^frame=\s*(\d+)$")
+# The other "key=value" lines of -progress, left out of the log.
+PROGRESS_LINE_RE = re.compile(r"^[a-z0-9_]+=\S*$")
+# KMS ffmpeg runs as root and writes no file: the video goes to its stdout as
+# Matroska, which the user's dd writes into the capture folder (start_video).
+# Measured 2026-12-07 with a synthetic 1440p capture at 50 Mbps: the pipe cost
+# no time against writing the file directly (14.45 s for both). The pipe holds
+# 1 MiB, a fifth of a second at 50 Mbps, for a drive that stalls for a moment.
+KMS_OUTPUT = "pipe:1"
+KMS_PIPE_BYTES = 1024 * 1024
 KMS_NO_FRAMES = "KMS capture got no frames"
 # The chosen save folder is not there, and no unmounted drive holds it.
 OUTPUT_MISSING = "save folder not found"
@@ -142,8 +155,10 @@ vec4 hook() {
 }
 """
 HDR_INPUT_FILTER = "setparams=color_trc=bt470m:color_primaries=bt2020:colorspace=bt709:range=pc"
-# The template in the plugin folder; each recording gets a copy in the settings
-# folder with the brightness settings filled in (write_deck_shader).
+# The template in the plugin folder; each recording gets a copy with the
+# brightness settings filled in (deck_shader), handed to ffmpeg in memory
+# (start_video). DECK_SHADER_NAME and SHADER_NAME are where versions before
+# 0.12.1 wrote them, in the settings folder; removed at load.
 DECK_SHADER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders", "deck_hdr_to_sdr.glsl")
 DECK_SHADER_NAME = "deck_hdr_to_sdr.glsl"
 # The game's HDR peak brightness, in nits, chosen in the panel in 10-nit steps up
@@ -208,8 +223,7 @@ def display_hdr_peak():
     key = (info.st_mtime_ns, info.st_size)
     if _display_peak["key"] != key:
         try:
-            with open(GAMESCOPE_EDID, "rb") as handle:
-                nits = edid_hdr_peak(handle.read())
+            nits = edid_hdr_peak(read_user_file(GAMESCOPE_EDID))
         except OSError:
             nits = None
         peak = round_peak(nits) if nits else None
@@ -288,9 +302,9 @@ PQ_SHADER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders", 
 # as white and peak, so SDR content keeps its own levels.
 SDR_ON_HDR_PROP = "GAMESCOPE_SDR_ON_HDR_CONTENT_BRIGHTNESS"
 SDR_ON_HDR_DEFAULT_NITS = 203.0
-# Written with the white level of each recording into the settings folder, whose
-# path is fixed: it goes into the filter string, where a save folder chosen by the
-# user could carry ",", ":" or quotes that break the filter graph.
+# Filled in with the white level of each recording (pq_shader). Its path in the
+# filter string is /proc/self/fd/N, never a folder the user chose, which could
+# carry ",", ":" or quotes that break the filter graph.
 SHADER_NAME = "pq_to_sdr.glsl"
 
 
@@ -415,18 +429,8 @@ def audio_cmd(sink, output):
     return ffmpeg_base() + ["-f", "pulse", "-i", f"{sink}.monitor"] + AUDIO_ARGS + FLUSH_ARGS + [output]
 
 
-def progress_args(output):
-    return ["-progress", os.path.join(os.path.dirname(output), PROGRESS_NAME), "-stats_period", "0.5"]
-
-
-def frames_done(work_dir):
-    """Frames ffmpeg reported, or None without a progress file."""
-    try:
-        with open(os.path.join(work_dir, PROGRESS_NAME), encoding="utf-8", errors="replace") as handle:
-            counts = PROGRESS_RE.findall(handle.read())
-    except OSError:
-        return None
-    return int(counts[-1]) if counts else 0
+def progress_args():
+    return ["-progress", "pipe:2", "-stats_period", "0.5"]
 
 
 # The encoder may not hold on to frames mapped from the scanout buffers: with its
@@ -481,10 +485,10 @@ def vulkan_device_args():
 
 
 def kms_cmd(output, kbps, fps=FRAMERATE):
-    return ffmpeg_base() + progress_args(output) + [
+    return ffmpeg_base() + progress_args() + [
         "-device", display_devices()[0], "-f", "kmsgrab", "-framerate", str(fps), "-i", "-",
         "-vf", f"hwmap=derive_device=vaapi,{KMS_COLOR_FILTER}",
-    ] + encode_args(kbps, fps) + KMS_ENCODE_ARGS + FLUSH_ARGS + [output]
+    ] + encode_args(kbps, fps) + KMS_ENCODE_ARGS + ["-f", "matroska"] + FLUSH_ARGS + [output]
 
 
 def vulkan_encode_args(kbps, fps=FRAMERATE):
@@ -500,31 +504,32 @@ def rgb_input(input_filter):
     return input_filter.replace("colorspace=bt709", "colorspace=gbr")
 
 
-def kms_hdr_cmd(output, kbps, fps=FRAMERATE, mode="deck", rgb10=False):
+def kms_hdr_cmd(output, kbps, fps=FRAMERATE, mode="deck", rgb10=False, shader=""):
     """KMS capture of an HDR screen, converted to SDR on the GPU with libplacebo.
 
     Deck's VAAPI driver has no HDR tone mapping, and libplacebo's Vulkan frames
     cannot be handed to the VAAPI encoder, so this path encodes with Vulkan.
-    With rgb10 the shader modes take 10-bit RGB instead of NV12.
+    With rgb10 the shader modes take 10-bit RGB instead of NV12. shader: the
+    path the shader modes read their shader from (/proc/self/fd/N, start_video).
     """
     download = HDR_DOWNLOAD_FILTER
     deband = not rgb10
     if mode in PQ_MODES:
         input_filter = HDR_PQ_INPUT_FILTER
-        tonemap_filter = pq_tonemap_filter(os.path.join(SETTINGS_DIR, SHADER_NAME), deband)
+        tonemap_filter = pq_tonemap_filter(shader, deband)
     elif mode == "deck":
         input_filter = HDR_INPUT_FILTER
-        tonemap_filter = deck_tonemap_filter(os.path.join(SETTINGS_DIR, DECK_SHADER_NAME), deband)
+        tonemap_filter = deck_tonemap_filter(shader, deband)
     else:
         input_filter, tonemap_filter = HDR_FILTERS[mode]
     if rgb10 and mode in HDR_SHADER_MODES:
         download, input_filter = HDR_RGB10_DOWNLOAD_FILTER, rgb_input(input_filter)
-    return ffmpeg_base() + progress_args(output) + [
+    return ffmpeg_base() + progress_args() + [
         *vulkan_device_args(),
         "-device", display_devices()[0], "-f", "kmsgrab", "-framerate", str(fps), "-i", "-",
         "-vf", (f"hwmap=derive_device=vaapi,{download},hwupload,"
                 f"{input_filter},{tonemap_filter}"),
-    ] + vulkan_encode_args(kbps, fps) + FLUSH_ARGS + [output]
+    ] + vulkan_encode_args(kbps, fps) + ["-f", "matroska"] + FLUSH_ARGS + [output]
 
 
 def pw_source_cmd(width, height, fps=FRAMERATE):
@@ -586,8 +591,14 @@ def mux_cmd(video, audio, output, mic=None, mic_mode="mix", full_range=False, re
 
 
 def user_ids():
-    info = os.stat(USER_HOME)
-    return info.st_uid, info.st_gid
+    """(uid, gid) of the desktop user, who owns USER_HOME (user_owner). Never
+    root's: without such a user (a home folder of root's, as ~ is when Decky does
+    not give DECKY_USER_HOME), PermissionError, so nothing meant to run as the
+    user runs as root instead."""
+    owner = user_owner()
+    if owner is None:
+        raise PermissionError(errno.EPERM, "no desktop user owns the home folder", USER_HOME)
+    return owner[1], owner[2]
 
 
 def clean_env():
@@ -611,14 +622,150 @@ def as_user(command):
     return ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups"] + command
 
 
-def own_path(path):
-    if os.geteuid() == 0:
-        uid, gid = user_ids()
+# The desktop user's folders: the save folders, the thumbnail cache and Decky's
+# settings folder for the plugin all belong to the user, who can put a link
+# anywhere in them. Root code never creates, writes, renames or deletes there
+# itself: the user's own processes do (as_user), so a link sends them only where
+# the user could write anyway. Root reads there only names, sizes and times, and
+# small files through read_user_file.
+USER_FILE_LIMIT = 64 * 1024
+# Write stdin to $1 through a new temporary file in its folder ($2), never
+# through a link: a link at $1 is replaced, not followed. 0644 as files the
+# user writes are (mktemp makes 0600).
+USER_WRITE_SCRIPT = (
+    't=$(mktemp -p "$2" ".$3.XXXXXX") || exit 1\n'
+    'if cat > "$t" && chmod 644 -- "$t" && mv -f -T -- "$t" "$1"; then exit 0; fi\n'
+    'rm -f -- "$t"\n'
+    'exit 1\n'
+)
+
+
+def user_owner():
+    """(home, uid, gid) of the desktop user, or None. DECKY_USER_HOME comes from
+    Decky (root), and /home belongs to root, so the user cannot swap it."""
+    try:
+        info = os.lstat(USER_HOME)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid == 0:
+        return None
+    return os.path.normpath(USER_HOME), info.st_uid, info.st_gid
+
+
+def plainly_inside(path, home, uid):
+    """True when every folder from home down to the one holding path is a real
+    folder (no link) owned by uid. Racy on its own; acting as the user is what
+    makes a lost race harmless."""
+    path = os.path.normpath(path)
+    if path == home or os.path.commonpath([home, path]) != home:
+        return False
+    current = home
+    for part in [""] + [p for p in os.path.relpath(os.path.dirname(path), home).split(os.sep) if p not in ("", ".")]:
+        current = os.path.join(current, part) if part else current
         try:
-            os.chown(path, uid, gid)
-        except OSError as error:
-            # exFAT and FAT cards (microSD) have no owners; they are mounted for the user.
-            log.debug("could not hand %s to the user: %s", path, error)
+            info = os.lstat(current)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+            return False
+    return True
+
+
+def user_folder_ok(folder):
+    """Whether folder is a real folder of the desktop user: in the home folder,
+    every folder down to it (plainly_inside); elsewhere the folder itself. Keeps
+    a folder swapped for a link from sending the user's writes elsewhere."""
+    owner = user_owner()
+    if owner is None:
+        return False
+    home, uid, _ = owner
+    folder = os.path.normpath(folder)
+    if folder != home and inside(folder, home):
+        return plainly_inside(os.path.join(folder, "x"), home, uid)
+    try:
+        info = os.lstat(folder)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == uid
+
+
+def run_user_sync(command, timeout=10, data=None, errors=True):
+    """run_user for a thread, or where a few milliseconds' wait is fine; data
+    goes to stdin. (returncode, output); without errors, stdout alone."""
+    try:
+        done = subprocess.run(
+            as_user(command), env=clean_env(), input=data,
+            stdin=subprocess.DEVNULL if data is None else None,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT if errors else subprocess.DEVNULL, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return -1, ""
+    except OSError as error:
+        return -1, str(error)
+    return done.returncode, done.stdout.decode("utf-8", "replace")
+
+
+def make_user_dir(folder):
+    """Make folder (and its parents) as the user; True when it is a real folder of theirs."""
+    if not os.path.isdir(folder):
+        code, output = run_user_sync(["mkdir", "-p", "--", folder])
+        if code != 0:
+            log.warning("could not make %s: %s", folder, output.strip())
+    return user_folder_ok(folder)
+
+
+def write_user_file(path, data):
+    """Write data (bytes or text) to path as the user, replacing it whole;
+    True when written."""
+    folder = os.path.dirname(path)
+    if not make_user_dir(folder):
+        log.warning("not written, %s is not a plain folder of the user", folder)
+        return False
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    code, output = run_user_sync(["sh", "-c", USER_WRITE_SCRIPT, "sh", path, folder, os.path.basename(path)],
+                                 data=data)
+    if code != 0:
+        log.warning("could not write %s: %s", path, output.strip())
+    return code == 0
+
+
+def remove_user_paths(paths, tree=False, timeout=600):
+    """Delete files (or with tree, folders and all in them) as the user; a link
+    is removed itself, never what it points to. True when none is left."""
+    paths = [path for path in paths if path]
+    if not paths:
+        return True
+    code, output = run_user_sync(["rm", "-rf" if tree else "-f", "--", *paths], timeout=timeout)
+    if code != 0:
+        log.warning("could not remove %s: %s", ", ".join(paths), output.strip())
+    return not any(os.path.lexists(path) for path in paths)
+
+
+def remove_old_path(path):
+    """Delete something an older version left in the user's home folder, as the
+    user, and only when every folder down to it is a real one of theirs."""
+    owner = user_owner()
+    if owner is None or not plainly_inside(path, owner[0], owner[1]):
+        log.warning("not removed, not plainly inside the user's folder: %s", path)
+        return False
+    if not os.path.lexists(path):
+        return True
+    return remove_user_paths([path], tree=True)
+
+
+def read_user_file(path, limit=USER_FILE_LIMIT):
+    """Read a small file from a folder the user controls: no link, no FIFO or
+    device, at most limit bytes. Raises OSError otherwise."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path)
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise OSError(errno.EFBIG, "file too large", path)
+    return data
 
 
 def output_dir():
@@ -655,11 +802,60 @@ async def run_user(command, timeout=10):
     return process.returncode, output.decode("utf-8", "replace")
 
 
-async def spawn(command, log_path, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, extra_env=None):
-    with open(log_path, "ab") as log_file:
-        return await asyncio.create_subprocess_exec(
-            *command, env={**clean_env(), **(extra_env or {})}, stdin=stdin, stdout=stdout, stderr=log_file,
-        )
+class ProcessLog:
+    """What capture processes print on stderr, kept in memory: the log files they
+    once wrote were opened by root in the user's capture folder. KMS ffmpeg's
+    progress comes the same way (-progress pipe:2): frames is its last count,
+    None before any."""
+
+    KEEP = 50
+
+    def __init__(self):
+        self.lines = collections.deque(maxlen=self.KEEP)
+        self.frames = None
+        self.tasks = set()
+
+    def follow(self, stream):
+        task = asyncio.create_task(self.read(stream))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def read(self, stream):
+        while True:
+            try:
+                line = await stream.readline()
+            except (ValueError, asyncio.LimitOverrunError):
+                # A line past the stream's limit: drop what is there and go on.
+                await stream.read(64 * 1024)
+                continue
+            if not line:
+                return
+            text = line.decode("utf-8", "replace").strip()
+            frame = PROGRESS_FRAME_RE.match(text)
+            if frame:
+                self.frames = int(frame.group(1))
+            elif text and not PROGRESS_LINE_RE.match(text):
+                self.lines.append(text)
+
+    async def drained(self):
+        """Wait until the processes' output has all been read (they have ended)."""
+        await asyncio.gather(*list(self.tasks), return_exceptions=True)
+
+    def tail(self, count=10):
+        return "\n".join(list(self.lines)[-count:])
+
+    def last_line(self):
+        return self.lines[-1][:200] if self.lines else ""
+
+
+async def spawn(command, log, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, extra_env=None,
+                pass_fds=()):
+    process = await asyncio.create_subprocess_exec(
+        *command, env={**clean_env(), **(extra_env or {})}, stdin=stdin, stdout=stdout,
+        stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds,
+    )
+    log.follow(process.stderr)
+    return process
 
 
 async def stop_process(process, sig=signal.SIGINT):
@@ -681,28 +877,13 @@ async def wait_or_kill(process):
         await process.wait()
 
 
-def last_line(path):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            lines = [line.strip() for line in handle if line.strip()]
-    except OSError:
-        return ""
-    return lines[-1][:200] if lines else ""
-
-
-def log_tail(path, count=10):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            return "".join(handle.readlines()[-count:]).strip()
-    except OSError:
-        return ""
-
-
 def file_has_data(path):
+    """Whether path is a file with something in it; a link is not followed."""
     try:
-        return os.path.getsize(path) > 0
+        info = os.lstat(path)
     except OSError:
         return False
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0
 
 
 # Playback in the panel: Steam's browser engine plays the MP4s, but a Steam page
@@ -715,7 +896,12 @@ REQUEST_LIMIT = 8192
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 # Album view: a frame from 20% into each recording (the first second is often the
 # Quick Access menu closing), made only when the list is opened and kept in the
-# settings folder with the recording's length, keyed by name, size and time.
+# user's cache folder with the recording's length, keyed by name, size and time.
+# All of it as the user: ffprobe and ffmpeg read files from any card or drive,
+# and the cache is the user's (versions before 0.12.1 kept it in the settings
+# folder, OLD_THUMB_DIR, written by root; removed at load).
+THUMB_DIR = os.path.join(USER_HOME, ".cache", "decky-screen-recorder", "thumbnails")
+OLD_THUMB_DIR = os.path.join(SETTINGS_DIR, "thumbnails")
 THUMB_WIDTH = 320
 THUMB_POSITION = 0.2
 THUMB_JOBS = 2
@@ -731,15 +917,11 @@ thumb_file_locks = {}
 META_VERSION = 2
 
 
-def thumb_dir():
-    return os.path.join(SETTINGS_DIR, "thumbnails")
-
-
 def thumb_paths(path):
     """(jpeg, json) cache paths for a recording, changing when the file changes."""
     info = os.stat(path)
     key = f"{os.path.basename(path)[:-4]}.{info.st_size}.{int(info.st_mtime)}"
-    base = os.path.join(thumb_dir(), key)
+    base = os.path.join(THUMB_DIR, key)
     return base + ".jpg", base + ".json"
 
 
@@ -770,8 +952,8 @@ def parse_probe(output):
 
 async def probe_info(path):
     process = await asyncio.create_subprocess_exec(
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "format=duration:stream=width,height,r_frame_rate", "-of", "json", path,
+        *as_user(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                  "-show_entries", "format=duration:stream=width,height,r_frame_rate", "-of", "json", path]),
         env=clean_env(), stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     try:
@@ -786,19 +968,15 @@ async def probe_info(path):
 
 def read_meta(meta):
     try:
-        with open(meta, encoding="utf-8") as handle:
-            info = json.load(handle)
+        info = json.loads(read_user_file(meta))
     except (OSError, ValueError):
         return {}
     return info if isinstance(info, dict) else {}
 
 
 def write_meta(meta, info):
-    """Write through a temporary file, so a reader never sees half of it."""
-    temp = meta + ".tmp"
-    with open(temp, "w", encoding="utf-8") as handle:
-        json.dump({**info, "version": META_VERSION}, handle)
-    os.replace(temp, meta)
+    """As the user, through a temporary file, so a reader never sees half of it."""
+    write_user_file(meta, json.dumps({**info, "version": META_VERSION}))
 
 
 async def ensure_thumbnail(path):
@@ -831,17 +1009,19 @@ async def make_thumbnail(path, jpeg, meta):
                 return
             info = cached
         elif cached is not None and os.path.exists(jpeg):
-            write_meta(meta, await probe_info(path))
+            await asyncio.to_thread(write_meta, meta, await probe_info(path))
             return
         else:
             info = await probe_info(path)
-        os.makedirs(thumb_dir(), exist_ok=True)
+        if not await asyncio.to_thread(make_user_dir, THUMB_DIR):
+            log.warning("no thumbnails, %s is not a plain folder of the user", THUMB_DIR)
+            return
         if "width" in info:
             duration = info["duration"]
             position = f"{duration * THUMB_POSITION:.2f}" if duration > 0 else "0"
             process = await asyncio.create_subprocess_exec(
-                *ffmpeg_base(), "-ss", position, "-i", path, "-frames:v", "1",
-                "-vf", f"scale={THUMB_WIDTH}:-2", "-q:v", "5", jpeg,
+                *as_user(ffmpeg_base() + ["-ss", position, "-i", path, "-frames:v", "1",
+                                          "-vf", f"scale={THUMB_WIDTH}:-2", "-q:v", "5", jpeg]),
                 env=clean_env(), stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             try:
@@ -849,26 +1029,32 @@ async def make_thumbnail(path, jpeg, meta):
             except asyncio.TimeoutError:
                 process.kill()
                 await process.wait()
-        write_meta(meta, info)
+        await asyncio.to_thread(write_meta, meta, info)
+
+
+# Cached files removed per rm, so a long list stays within the argument limit.
+PRUNE_BATCH = 200
 
 
 def prune_thumbnails(names):
-    """Drop cached thumbnails of recordings that are gone or have changed."""
+    """Drop cached thumbnails of recordings that are gone or have changed. The
+    user lists and deletes them; root only picks which (find -P does not follow
+    a link given as the folder, so a cache swapped for one lists nothing)."""
     keep = set()
     for name in names:
         path = find_recording(name)
         if path:
             keep.update(os.path.basename(p) for p in thumb_paths(path))
-    try:
-        cached = os.listdir(thumb_dir())
-    except OSError:
+    folder = THUMB_DIR
+    if not user_folder_ok(folder):
         return
-    for name in cached:
-        if name not in keep:
-            try:
-                os.remove(os.path.join(thumb_dir(), name))
-            except OSError:
-                pass
+    code, output = run_user_sync(["find", folder, "-mindepth", "1", "-maxdepth", "1", "-printf", "%f\\0"],
+                                  timeout=30, errors=False)
+    if code != 0:
+        return
+    stale = [os.path.join(folder, name) for name in output.split("\0") if name and name not in keep and "/" not in name]
+    for start in range(0, len(stale), PRUNE_BATCH):
+        remove_user_paths(stale[start:start + PRUNE_BATCH])
 
 
 def delete_recording(name):
@@ -878,9 +1064,10 @@ def delete_recording(name):
         return False
     try:
         jpeg, meta = thumb_paths(path)
-        os.remove(path)
     except OSError:
         log.exception("could not delete %s", path)
+        return False
+    if not remove_user_paths([path]):
         return False
     forget_recording(path, jpeg, meta)
     log.info("deleted %s", path)
@@ -890,11 +1077,7 @@ def delete_recording(name):
 def forget_recording(path, jpeg, meta):
     """After a recording left the save folder (deleted or moved): its cached
     thumbnail and the panel's last recording."""
-    for cached in (jpeg, meta):
-        try:
-            os.remove(cached)
-        except OSError:
-            pass
+    remove_user_paths([cached for cached in (jpeg, meta) if os.path.lexists(cached)])
     if state.last_file == path:
         state.last_file = ""
 
@@ -1121,6 +1304,49 @@ async def udisks_mount(name, user):
         return ""
 
 
+# Owners trusted for the folders above a mount point (root; tests add their own).
+TRUSTED_UIDS = {0}
+
+
+def is_mount_point(info, parent_info):
+    return info.st_dev != parent_info.st_dev
+
+
+def open_up_mount_point(path):
+    """Let everyone write at the top of a drive udisks just mounted (chmod 777),
+    as SteamOS does, for one whose top belongs to root (ext4). Root does this
+    itself, so only to a mount point under MEDIA_ROOTS: a real folder (no link),
+    on another file system than the folder holding it, which like every folder
+    above belongs to root and nobody else can write (/run/media/<user>, made by
+    udisks). True when done."""
+    path = os.path.normpath(path)
+    if not os.path.isabs(path) or not any(path.startswith(root) for root in MEDIA_ROOTS):
+        return False
+    parent = os.path.dirname(path)
+    current = parent
+    try:
+        while True:
+            info = os.lstat(current)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in TRUSTED_UIDS
+                    or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)):
+                return False
+            if current == os.path.dirname(current):
+                break
+            current = os.path.dirname(current)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        if not is_mount_point(os.fstat(fd), os.lstat(parent)):
+            return False
+        os.fchmod(fd, 0o777)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 async def mount_drive(device):
     """Mount a card or USB drive that list_drives offered as not mounted; its
     mount point, or "" when it could not be mounted."""
@@ -1136,11 +1362,8 @@ async def mount_drive(device):
     if not path or not os.path.isdir(path):
         return ""
     # As SteamOS does: the user must be able to write at the top.
-    if await check_output_dir(path):
-        try:
-            os.chmod(path, 0o777)
-        except OSError:
-            pass
+    if await check_output_dir(path) and not open_up_mount_point(path):
+        log.warning("left %s as it is: not a mount point in a folder of root's", path)
     log.info("mounted %s (%s) at %s", device, offered[device]["fstype"], path)
     return path
 
@@ -1306,7 +1529,11 @@ async def copy_file(job, path, target):
             code, output = await run_user(["touch", "-c", "-r", path, "--", part])
             if code != 0:
                 log.warning("could not keep the time of %s: %s", path, output.strip())
-            os.rename(part, target)
+            # mv -n says 0 also when it left a file in the way alone: what is there counts.
+            code, output = await run_user(["mv", "-n", "-T", "--", part, target], timeout=30)
+            if os.path.lexists(part) or not os.path.lexists(target):
+                log.error("could not rename %s: %s", part, output.strip())
+                return False
             # The new name too, before the copy counts as done (and a move
             # deletes the original).
             code, output = await run_user(["sync", "--", folder], timeout=120)
@@ -1321,10 +1548,8 @@ async def copy_file(job, path, target):
         if process.returncode is None:
             process.kill()
             await process.wait()
-        try:
-            os.remove(part)
-        except OSError:
-            pass
+        if os.path.lexists(part):
+            await asyncio.to_thread(remove_user_paths, [part])
 
 
 async def move_file(path, target):
@@ -1355,9 +1580,9 @@ async def run_transfer(job, paths):
                 else:
                     ok = await copy_file(job, path, target)
                     if ok and job["mode"] == "move":
-                        os.remove(path)
+                        ok = await asyncio.to_thread(remove_user_paths, [path])
                 if ok and job["mode"] == "move":
-                    forget_recording(path, jpeg, meta)
+                    await asyncio.to_thread(forget_recording, path, jpeg, meta)
             except Exception:
                 log.exception("could not %s %s", job["mode"], path)
                 ok = False
@@ -1430,6 +1655,22 @@ def parse_range(header, size):
     if start >= size or start > end:
         raise ValueError(header)
     return start, end
+
+
+def open_served(path):
+    """Open a recording or a thumbnail to serve: root reads it, so only a plain
+    file of the user's (no link, FIFO or device, not root's or another user's;
+    files on exFAT and FAT cards belong to the user they are mounted for).
+    Raises OSError otherwise."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != user_ids()[0]:
+            raise OSError(errno.EPERM, "not a plain file of the user", path)
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 class RecordingServer:
@@ -1506,7 +1747,15 @@ class RecordingServer:
         await writer.drain()
 
     async def send_file(self, writer, path, range_header, head_only, content_type="video/mp4"):
-        size = os.path.getsize(path)
+        try:
+            handle = open_served(path)
+        except OSError:
+            return await self.reply(writer, 404)
+        with handle:
+            await self.send_open_file(writer, handle, range_header, head_only, content_type)
+
+    async def send_open_file(self, writer, handle, range_header, head_only, content_type):
+        size = os.fstat(handle.fileno()).st_size
         try:
             span = parse_range(range_header, size)
         except ValueError:
@@ -1527,16 +1776,15 @@ class RecordingServer:
         await writer.drain()
         if head_only or length == 0:
             return
-        with open(path, "rb") as handle:
-            handle.seek(start)
-            remaining = length
-            while remaining > 0:
-                chunk = await asyncio.to_thread(handle.read, min(SERVE_CHUNK, remaining))
-                if not chunk:
-                    break
-                writer.write(chunk)
-                await writer.drain()
-                remaining -= len(chunk)
+        handle.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = await asyncio.to_thread(handle.read, min(SERVE_CHUNK, remaining))
+            if not chunk:
+                break
+            writer.write(chunk)
+            await writer.drain()
+            remaining -= len(chunk)
 
 
 recording_server = RecordingServer()
@@ -1603,7 +1851,14 @@ class State:
         self.write_through = False
         self.sync_task = None
         self.video = None
+        # PipeWire: the user's gst feeding the encoder. KMS: the user's dd writing
+        # what root ffmpeg sends into the capture folder.
         self.feeder = None
+        self.writer = None
+        # What the video processes, the sound and the microphone print (ProcessLog).
+        self.capture_log = None
+        self.audio_log = None
+        self.mic_log = None
         self.audio = None
         self.mic = None
         self.audio_lost = False
@@ -1618,6 +1873,8 @@ class State:
         self.panel_saved = None
         self.hdr = ""
         self.hdr_rgb10 = False
+        # The text of the HDR mode's shader (hdr_shader), "" without one.
+        self.hdr_shader = ""
         self.fps = FRAMERATE
 
 
@@ -1626,9 +1883,10 @@ state = None
 
 def load_prefs():
     try:
-        with open(PREFS_FILE, encoding="utf-8") as handle:
-            saved = json.load(handle)
+        saved = json.loads(read_user_file(PREFS_FILE))
     except (OSError, ValueError):
+        return
+    if not isinstance(saved, dict):
         return
     if saved.get("method") in METHODS:
         state.prefs["method"] = saved["method"]
@@ -1666,9 +1924,9 @@ def load_prefs():
 
 
 def save_prefs():
-    os.makedirs(SETTINGS_DIR, exist_ok=True)
-    with open(PREFS_FILE, "w", encoding="utf-8") as handle:
-        json.dump(state.prefs, handle)
+    """As the user (write_user_file): the settings folder is theirs. A few
+    milliseconds; called when a setting changes."""
+    write_user_file(PREFS_FILE, json.dumps(state.prefs))
 
 
 # Steam Deck models by DMI product name: the LCD panel is narrower than sRGB, so
@@ -1720,6 +1978,8 @@ def hdr_mode():
 # HDR in its EDID and no profile gets gamescope's default, PQ, like an external
 # display. Gamma 2.2 panels get Deck OLED's tone mapping with their own peak and
 # gamut reading (BT.2020, as measured on Deck OLED). Only Deck OLED was checked.
+# Read with read_user_file, as one of the folders is the user's.
+PROFILE_LIMIT = 256 * 1024
 GAMESCOPE_SCRIPT_DIRS = ("/usr/share/gamescope/scripts", "/etc/gamescope/scripts",
                          os.path.join(USER_HOME, ".config", "gamescope", "scripts"))
 
@@ -1749,8 +2009,7 @@ def hdr_profiles(dirs=None):
                 if not name.endswith(".lua"):
                     continue
                 try:
-                    with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as handle:
-                        text = handle.read()
+                    text = read_user_file(os.path.join(folder, name), PROFILE_LIMIT).decode("utf-8", "replace")
                 except OSError:
                     continue
                 eotfs = set(re.findall(r"eotf\s*=\s*gamescope\.eotf\.(\w+)", text))
@@ -1922,8 +2181,7 @@ def colorimetry_profiles(dirs=GAMESCOPE_SCRIPT_DIRS):
                 if not name.endswith(".lua"):
                     continue
                 try:
-                    with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as handle:
-                        text = handle.read()
+                    text = read_user_file(os.path.join(folder, name), PROFILE_LIMIT).decode("utf-8", "replace")
                 except OSError:
                     continue
                 scores = [int(value) for value in re.findall(r"\breturn\s+(\d+)", text)]
@@ -2234,8 +2492,8 @@ async def write_root_prop(name, value):
         log.warning("could not update %s: %s", name, output.strip())
 
 
-def write_shader(template, name, peak_nits, white_nits, folder=None, swap_rb=False, panel_nits=None):
-    folder = folder or SETTINGS_DIR
+def shader_text(template, peak_nits, white_nits, swap_rb=False, panel_nits=None):
+    """A shader template from the plugin folder with a recording's levels filled in."""
     with open(template, encoding="utf-8") as handle:
         text = handle.read()
     if panel_nits:
@@ -2244,38 +2502,50 @@ def write_shader(template, name, peak_nits, white_nits, folder=None, swap_rb=Fal
     text = re.sub(r"const float white_nits = [0-9.]+;", f"const float white_nits = {white_nits:.1f};", text)
     if swap_rb:
         text += SWAP_RB_HOOK
-    os.makedirs(folder, exist_ok=True)
-    with open(os.path.join(folder, name), "w", encoding="utf-8") as handle:
-        handle.write(text)
+    return text
 
 
-def write_deck_shader(peak_nits, white_nits, folder=None, swap_rb=False, panel_nits=None):
-    """Copy the gamma 2.2 panel shader into the settings folder with this recording's
-    levels; panel_nits is the panel's peak (Deck OLED's 1000 in the template)."""
-    write_shader(DECK_SHADER, DECK_SHADER_NAME, peak_nits, white_nits, folder, swap_rb, panel_nits)
+def deck_shader(peak_nits, white_nits, swap_rb=False, panel_nits=None):
+    """The gamma 2.2 panel shader with this recording's levels; panel_nits is the
+    panel's peak (Deck OLED's 1000 in the template)."""
+    return shader_text(DECK_SHADER, peak_nits, white_nits, swap_rb, panel_nits)
 
 
-def write_pq_shader(white_nits, folder=None, peak_nits=None, swap_rb=False):
-    """Copy the PQ shader into the settings folder with this recording's levels.
+def pq_shader(white_nits, peak_nits=None, swap_rb=False):
+    """The PQ shader with this recording's levels.
 
     Without peak_nits the peak is the white, which clips there (SDR content).
     """
     peak_nits = white_nits if peak_nits is None else peak_nits
-    write_shader(PQ_SHADER, SHADER_NAME, peak_nits, white_nits, folder, swap_rb)
+    return shader_text(PQ_SHADER, peak_nits, white_nits, swap_rb)
 
 
-async def write_hdr_shader(hdr, swap_rb=False):
-    """Write the shader an HDR mode reads, with this recording's levels."""
+async def hdr_shader(hdr, swap_rb=False):
+    """The shader an HDR mode reads, with this recording's levels; "" for none."""
     if hdr in ("external", "deck"):
         # An HDR game: from the game's peak down to 1.5 x its paper white.
         peak = hdr_peak()
         white = hdr_white_nits(peak, state.prefs["hdr_paper_white"])
         if hdr == "external":
-            write_pq_shader(white, peak_nits=peak, swap_rb=swap_rb)
-        else:
-            write_deck_shader(peak, white, swap_rb=swap_rb, panel_nits=g22_panel_nits())
-    elif hdr == "external_sdr":
-        write_pq_shader(await read_float_prop(SDR_ON_HDR_PROP, SDR_ON_HDR_DEFAULT_NITS), swap_rb=swap_rb)
+            return pq_shader(white, peak_nits=peak, swap_rb=swap_rb)
+        return deck_shader(peak, white, swap_rb=swap_rb, panel_nits=g22_panel_nits())
+    if hdr == "external_sdr":
+        return pq_shader(await read_float_prop(SDR_ON_HDR_PROP, SDR_ON_HDR_DEFAULT_NITS), swap_rb=swap_rb)
+    return ""
+
+
+def shader_memfd(text):
+    """A file in memory holding text, for root ffmpeg to read as /proc/self/fd/N:
+    nothing written in the user's folders, and nothing there for root to read."""
+    fd = os.memfd_create("screen-recorder-shader")
+    try:
+        data = text.encode("utf-8")
+        while data:
+            data = data[os.write(fd, data):]
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def rgb10_check_cmd():
@@ -2359,32 +2629,28 @@ async def restore_panel(saved):
 
 
 def note_display_change(panel_saved):
-    """Record that composite_force is on (and panel processing off) until restore_display runs."""
-    try:
-        os.makedirs(SETTINGS_DIR, exist_ok=True)
-        with open(RESTORE_FILE, "w", encoding="utf-8") as handle:
-            json.dump({"composite_force": True, "panel": panel_saved}, handle)
-    except OSError:
-        log.exception("could not record display changes")
+    """Record that composite_force is on (and panel processing off) until
+    restore_display runs; as the user, in their settings folder."""
+    if not write_user_file(RESTORE_FILE, json.dumps({"composite_force": True, "panel": panel_saved})):
+        log.error("could not record display changes")
 
 
 async def restore_display(panel_saved):
     await restore_panel(panel_saved)
     await set_composite_force(False)
-    try:
-        os.remove(RESTORE_FILE)
-    except FileNotFoundError:
-        pass
+    if os.path.lexists(RESTORE_FILE):
+        await asyncio.to_thread(remove_user_paths, [RESTORE_FILE])
 
 
 async def restore_after_crash():
     """Undo display changes left by a capture that never got to clean up."""
     try:
-        with open(RESTORE_FILE, encoding="utf-8") as handle:
-            pending = json.load(handle)
+        pending = json.loads(read_user_file(RESTORE_FILE))
     except FileNotFoundError:
         return
     except (OSError, ValueError):
+        pending = {"composite_force": True}
+    if not isinstance(pending, dict):
         pending = {"composite_force": True}
     log.warning("restoring display settings left by an interrupted capture")
     panel = pending.get("panel")
@@ -2394,56 +2660,76 @@ async def restore_after_crash():
     await restore_display(panel)
 
 
-async def start_video(method, video_path, log_path, kbps, size, hdr="", fps=FRAMERATE):
-    """Start the capture and return (video process, feeder process)."""
-    if method == "kms" and hdr:
-        return await spawn(kms_hdr_cmd(video_path, kbps, fps, hdr, state.hdr_rgb10), log_path,
-                           extra_env=VULKAN_ENCODE_ENV), None
-    if method == "kms":
-        return await spawn(kms_cmd(video_path, kbps, fps), log_path), None
+async def start_video(method, video_path, log, kbps, size, hdr="", fps=FRAMERATE):
+    """Start the capture and return (video process, feeder process, writer process).
+
+    KMS: root ffmpeg sends the video through a pipe to the user's dd, which
+    writes video_path; root writes nothing in the capture folder. PipeWire: the
+    user's gst feeds the user's ffmpeg, which writes it."""
     read_fd, write_fd = os.pipe()
     try:
-        feeder = await spawn(as_user(pw_source_cmd(*size, fps)), log_path, stdout=write_fd)
-        video = await spawn(as_user(pw_encode_cmd(video_path, *size, kbps, fps)), log_path, stdin=read_fd)
+        if method == "kms":
+            try:
+                fcntl.fcntl(write_fd, fcntl.F_SETPIPE_SZ, KMS_PIPE_BYTES)
+            except OSError:
+                pass
+            writer = await spawn(as_user(["dd", f"of={video_path}", "bs=1M", "status=none"]), log, stdin=read_fd)
+            try:
+                if hdr:
+                    shader_fd = shader_memfd(state.hdr_shader) if state.hdr_shader else None
+                    try:
+                        shader = f"/proc/self/fd/{shader_fd}" if shader_fd is not None else ""
+                        video = await spawn(kms_hdr_cmd(KMS_OUTPUT, kbps, fps, hdr, state.hdr_rgb10, shader=shader),
+                                            log, stdout=write_fd, extra_env=VULKAN_ENCODE_ENV,
+                                            pass_fds=(shader_fd,) if shader_fd is not None else ())
+                    finally:
+                        if shader_fd is not None:
+                            os.close(shader_fd)
+                else:
+                    video = await spawn(kms_cmd(KMS_OUTPUT, kbps, fps), log, stdout=write_fd)
+            except BaseException:
+                writer.kill()
+                await writer.wait()
+                raise
+            return video, None, writer
+        feeder = await spawn(as_user(pw_source_cmd(*size, fps)), log, stdout=write_fd)
+        video = await spawn(as_user(pw_encode_cmd(video_path, *size, kbps, fps)), log, stdin=read_fd)
     finally:
         os.close(read_fd)
         os.close(write_fd)
-    return video, feeder
+    return video, feeder, None
 
 
 async def start_capture(method, work_dir, sink, source, kbps, size, mic_mono=False, hdr="",
                         fps=FRAMERATE):
-    """Start audio, microphone and video together, retrying KMS from scratch if it exits early."""
-    log_path = os.path.join(work_dir, "capture.log")
+    """Start audio, microphone and video together, retrying KMS from scratch if it exits early.
+    Returns (video, feeder, writer, audio, mic); their output is in state.capture_log,
+    state.audio_log and state.mic_log."""
     attempts = KMS_START_ATTEMPTS if method == "kms" else 1
     for attempt in range(1, attempts + 1):
         audio = mic = None
+        # Each attempt's own, so a count or an error of a failed one does not pass for this one.
+        capture_log = state.capture_log = ProcessLog()
+        state.audio_log, state.mic_log = ProcessLog(), ProcessLog()
         if sink:
-            audio = await spawn(as_user(audio_cmd(sink, os.path.join(work_dir, "audio.mka"))),
-                                os.path.join(work_dir, "audio.log"))
+            audio = await spawn(as_user(audio_cmd(sink, os.path.join(work_dir, "audio.mka"))), state.audio_log)
         else:
             log.warning("no default audio sink, recording video only")
         if source:
-            mic = await spawn(as_user(mic_cmd(source, os.path.join(work_dir, "mic.mka"), mic_mono)),
-                              os.path.join(work_dir, "mic.log"))
-        # A count left by a failed attempt must not pass for this one.
-        try:
-            os.remove(os.path.join(work_dir, PROGRESS_NAME))
-        except FileNotFoundError:
-            pass
+            mic = await spawn(as_user(mic_cmd(source, os.path.join(work_dir, "mic.mka"), mic_mono)), state.mic_log)
         # The file starts here (a retry rewrites it), so the timer does too.
         state.started_at = time.monotonic()
         publish()
-        video, feeder = await start_video(method, os.path.join(work_dir, "video.mkv"),
-                                          log_path, kbps, size, hdr, fps)
+        video, feeder, writer = await start_video(method, os.path.join(work_dir, "video.mkv"),
+                                                  capture_log, kbps, size, hdr, fps)
         await asyncio.sleep(START_CHECK_SEC)
         stalled = False
         if method == "kms" and video.returncode is None:
             video_path = os.path.join(work_dir, "video.mkv")
 
             def got_frames():
-                frames = frames_done(work_dir)
-                # Without a progress file, data in the video file has to do.
+                # Without a reported count, data in the video file has to do.
+                frames = capture_log.frames
                 return frames > 0 if frames is not None else file_has_data(video_path)
 
             deadline = time.monotonic() + KMS_FIRST_DATA_SEC - START_CHECK_SEC
@@ -2454,24 +2740,27 @@ async def start_capture(method, work_dir, sink, source, kbps, size, mic_mono=Fal
                 stalled = True
                 video.kill()
                 await video.wait()
-        if not stalled and video.returncode is None and (feeder is None or feeder.returncode is None):
-            return video, feeder, audio, mic
+        if (not stalled and video.returncode is None and (feeder is None or feeder.returncode is None)
+                and (writer is None or writer.returncode is None)):
+            return video, feeder, writer, audio, mic
         state.started_at = 0.0
         publish()
         await stop_process(feeder)
         await stop_process(video)
+        await stop_process(writer)
         await stop_process(audio)
         await stop_process(mic)
+        await capture_log.drained()
         if stalled:
             log.warning("capture attempt %d/%d: %s", attempt, attempts, KMS_NO_FRAMES)
             raise RuntimeError(KMS_NO_FRAMES)
-        tail = log_tail(log_path)
+        tail = capture_log.tail()
         log.warning("capture attempt %d/%d failed:\n%s", attempt, attempts, tail)
         if not any(text in tail for text in RETRYABLE_KMS_ERRORS):
             break
         if attempt < attempts:
             await asyncio.sleep(KMS_RETRY_DELAY_SEC)
-    raise RuntimeError(last_line(log_path) or "capture exited at start")
+    raise RuntimeError(state.capture_log.last_line() or "capture exited at start")
 
 
 async def start_recording(method=None):
@@ -2489,6 +2778,8 @@ async def start_recording(method=None):
         hdr = ""
         fps = FRAMERATE
         work_dir = ""
+        # The folder the capture folder goes in, once it is known to be there.
+        parent = ""
         try:
             fps = state.prefs["fps"]
             size = await display_size()
@@ -2502,11 +2793,17 @@ async def start_recording(method=None):
                 if (not os.path.isdir(target) or drive_gone(target)) and not await mount_save_folder(target):
                     raise RuntimeError(OUTPUT_MISSING)
             else:
-                os.makedirs(target, exist_ok=True)
-                own_path(target)
+                # Made by the user, who owns it: root makes nothing in their folders.
+                code, output = await run_user(["mkdir", "-p", "--", target])
+                if code != 0:
+                    raise RuntimeError(f"could not make {target}: {output.strip()}")
+            parent = target
             work_dir = os.path.join(target, time.strftime(".rec-%Y%m%d-%H%M%S"))
-            os.makedirs(work_dir)
-            own_path(work_dir)
+            # Not -p: one already there (or a link in its place) is not used.
+            code, output = await run_user(["mkdir", "--", work_dir])
+            if code != 0:
+                failed, work_dir = work_dir, ""
+                raise RuntimeError(f"could not make {failed}: {output.strip()}")
             if on_removable(work_dir):
                 # The folder itself first: without it nothing is found again.
                 await asyncio.to_thread(sync_capture, work_dir)
@@ -2536,7 +2833,7 @@ async def start_recording(method=None):
                 hdr = hdr_mode()
             order = await rgb10_order() if hdr in HDR_SHADER_MODES else ""
             state.hdr_rgb10 = bool(order)
-            await write_hdr_shader(hdr, swap_rb=order == "swapped")
+            state.hdr_shader = await hdr_shader(hdr, swap_rb=order == "swapped")
             # Shown on the card already while the start check runs.
             state.kbps, state.size, state.fps, state.hdr = kbps, size, fps, hdr
             sink = await default_sink()
@@ -2546,7 +2843,7 @@ async def start_recording(method=None):
                 if not source:
                     log.warning("microphone enabled but no input device found")
             try:
-                video, feeder, audio, mic = await start_capture(method, work_dir, sink, source, kbps, size,
+                video, feeder, writer, audio, mic = await start_capture(method, work_dir, sink, source, kbps, size,
                                                                 state.prefs["mic_mono"], hdr, fps)
             except RuntimeError:
                 if not hdr or method != "kms":
@@ -2560,9 +2857,9 @@ async def start_recording(method=None):
                     log.warning("10-bit HDR capture failed to start, falling back to NV12")
                     state.hdr_rgb10 = False
                     _rgb10_order = ""
-                    await write_hdr_shader(hdr)
+                    state.hdr_shader = await hdr_shader(hdr)
                     try:
-                        video, feeder, audio, mic = await start_capture(
+                        video, feeder, writer, audio, mic = await start_capture(
                             method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
                     except RuntimeError:
                         pass
@@ -2570,18 +2867,18 @@ async def start_recording(method=None):
                     # Keep recording even if the HDR conversion cannot start on this system.
                     log.warning("HDR capture failed to start, falling back to the SDR path")
                     hdr = state.hdr = ""
-                    video, feeder, audio, mic = await start_capture(method, work_dir, sink, source, kbps, size,
+                    video, feeder, writer, audio, mic = await start_capture(method, work_dir, sink, source, kbps, size,
                                                                     state.prefs["mic_mono"], hdr, fps)
         except Exception as error:
             log.exception("start failed")
             # A card or USB drive pulled out between the check above and the
             # capture's first files: its mount goes, and the capture folder with
             # it. Told as the missing drive it is, not as the file error it gave.
-            pulled = bool(work_dir) and on_removable(work_dir) and drive_gone(os.path.dirname(work_dir))
+            pulled = bool(parent) and on_removable(parent) and drive_gone(parent)
             if forced_composite:
                 await restore_display(panel_saved)
             if work_dir:
-                await asyncio.to_thread(shutil.rmtree, work_dir, True)
+                await asyncio.to_thread(remove_user_paths, [work_dir], True)
             if str(error) == KMS_NO_FRAMES:
                 fail("kms_no_frames")
             elif str(error) == OUTPUT_MISSING or pulled:
@@ -2591,7 +2888,7 @@ async def start_recording(method=None):
             state.status = "idle"
             publish()
             return
-        state.video, state.feeder, state.audio, state.mic = video, feeder, audio, mic
+        state.video, state.feeder, state.writer, state.audio, state.mic = video, feeder, writer, audio, mic
         state.mic_mode = state.prefs["mic_mode"]
         state.work_dir, state.method, state.kbps, state.size = work_dir, method, kbps, size
         state.write_through = on_removable(work_dir)
@@ -2599,10 +2896,9 @@ async def start_recording(method=None):
         state.hdr = hdr
         state.fps = fps
         if method == "kms" and not hdr:
-            try:
-                open(os.path.join(work_dir, FULL_RANGE_MARK), "w").close()
-            except OSError:
-                log.exception("could not mark the capture as full range")
+            code, output = await run_user(["touch", "--", os.path.join(work_dir, FULL_RANGE_MARK)])
+            if code != 0:
+                log.error("could not mark the capture as full range: %s", output.strip())
         state.status = "recording"
         state.monitor = asyncio.create_task(monitor_capture())
         publish()
@@ -2626,22 +2922,16 @@ def on_removable(folder):
 
 def sync_capture(work_dir):
     """Write a capture folder's files, the folder and its parent through to the
-    drive, so a pulled drive loses only what came after."""
+    drive, so a pulled drive loses only what came after. As the user (sync
+    with files fsyncs each): root opens nothing in the capture folder."""
     try:
         names = os.listdir(work_dir)
     except OSError:
         return
-    for path in [os.path.join(work_dir, name) for name in names] + [work_dir, os.path.dirname(work_dir)]:
-        try:
-            fd = os.open(path, os.O_RDONLY)
-        except OSError:
-            continue
-        try:
-            os.fsync(fd)
-        except OSError:
-            pass
-        finally:
-            os.close(fd)
+    paths = [os.path.join(work_dir, name) for name in sorted(names)] + [work_dir, os.path.dirname(work_dir)]
+    code, output = run_user_sync(["sync", "--", *paths], timeout=60)
+    if code != 0:
+        log.debug("sync of %s: %s", work_dir, output.strip())
 
 
 # How long a stopped sound process waits to be told of, for a drive pulled out.
@@ -2680,12 +2970,15 @@ async def monitor_capture():
                 return
             if audio_stopped:
                 state.audio_lost = True
+                log.warning("sound stopped: %s", state.audio_log.tail() if state.audio_log else "")
                 fail("audio_stopped")
             if mic_stopped:
                 state.mic_lost = True
+                log.warning("microphone stopped: %s", state.mic_log.tail() if state.mic_log else "")
                 fail("mic_stopped")
         feeder_gone = state.feeder is not None and state.feeder.returncode is not None
-        if state.video is not None and (state.video.returncode is not None or feeder_gone):
+        writer_gone = state.writer is not None and state.writer.returncode is not None
+        if state.video is not None and (state.video.returncode is not None or feeder_gone or writer_gone):
             await finish_recording("capture_stopped")
             return
 
@@ -2697,6 +2990,8 @@ async def stop_capture():
         await wait_or_kill(state.video)
     else:
         await stop_process(state.video)
+    # dd ends at the end of what ffmpeg sent; its last writes must be in the file.
+    await wait_or_kill(state.writer)
     await stop_process(state.audio)
     await stop_process(state.mic)
 
@@ -2708,12 +3003,20 @@ async def finish_recording(error=""):
         state.status = "saving"
         publish()
         work_dir, method = state.work_dir, state.method
-        detail = last_line(os.path.join(work_dir, "capture.log")) if error else ""
+        capture_log = state.capture_log or ProcessLog()
         try:
             await stop_capture()
         finally:
             if method == "kms":
                 await restore_display(state.panel_saved)
+        await capture_log.drained()
+        detail = capture_log.last_line() if error else ""
+        if error:
+            log.warning("capture ended (%s):\n%s", error, capture_log.tail())
+        if capture_log.frames is not None and state.started_at:
+            took = time.monotonic() - state.started_at
+            log.info("captured %d frames in %.1f s (%.1f fps)", capture_log.frames, took,
+                     capture_log.frames / took if took > 0 else 0)
         if error == "drive_removed" or (error and drive_gone(work_dir)):
             # What was written stays on the drive, saved when it is back
             # (notice_save_folder_back, recover_leftovers).
@@ -2755,9 +3058,6 @@ async def mux_recording(work_dir, method, mic_mode="mix", stamp=None, repair=Fal
     mic = os.path.join(work_dir, "mic.mka")
     if not file_has_data(video):
         raise RuntimeError("no video was captured")
-    for path in (video, audio, mic):
-        if os.path.exists(path):
-            own_path(path)
     stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
     # Next to the capture folder, so a recovered capture stays where it was recorded.
     output = os.path.join(os.path.dirname(work_dir), f"Recording_{stamp}_{method}.mp4")
@@ -2773,7 +3073,7 @@ async def mux_recording(work_dir, method, mic_mode="mix", stamp=None, repair=Fal
     code, message = await run_user(command, timeout=MUX_TIMEOUT_SEC)
     if code != 0:
         raise RuntimeError(message.strip()[-200:] or f"ffmpeg exited with {code}")
-    await asyncio.to_thread(shutil.rmtree, work_dir, True)
+    await asyncio.to_thread(remove_user_paths, [work_dir], True)
     return output
 
 
@@ -2824,7 +3124,7 @@ async def recover_leftovers():
             for name, folder in found:
                 work_dir = os.path.join(folder, name)
                 if not file_has_data(os.path.join(work_dir, "video.mkv")):
-                    await asyncio.to_thread(shutil.rmtree, work_dir, True)
+                    await asyncio.to_thread(remove_user_paths, [work_dir], True)
                     continue
                 try:
                     state.last_file = await mux_recording(
@@ -2889,9 +3189,9 @@ def delete_leftover(name):
     if not isinstance(name, str) or not LEFTOVER_NAME_RE.match(name):
         return False
     work_dir = os.path.join(output_dir(), name)
-    if work_dir not in state.recover_failed or not os.path.isdir(work_dir):
+    if work_dir not in state.recover_failed or not os.path.lexists(work_dir):
         return False
-    shutil.rmtree(work_dir, True)
+    remove_user_paths([work_dir], tree=True)
     state.recover_failed.discard(work_dir)
     log.info("deleted the capture that could not be recovered: %s", work_dir)
     return not os.path.exists(work_dir)
@@ -2918,6 +3218,9 @@ class Plugin:
         load_prefs()
         refresh_latest()
         await restore_after_crash()
+        for old in (OLD_THUMB_DIR, os.path.join(SETTINGS_DIR, SHADER_NAME), os.path.join(SETTINGS_DIR, DECK_SHADER_NAME)):
+            if os.path.lexists(old):
+                await asyncio.to_thread(remove_old_path, old)
         asyncio.create_task(recover_leftovers())
 
     async def _unload(self):

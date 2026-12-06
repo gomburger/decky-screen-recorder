@@ -5,12 +5,14 @@ so it never opens the gamescope stream that can crash a running game.
 """
 
 import asyncio
+import contextlib
 import functools
 import json
 import os
 import pathlib
 import random
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,12 +22,84 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import main  # noqa: E402
 
+# The thumbnail cache is the user's real one otherwise (~/.cache), which a test's
+# prune would empty.
+_thumbs = tempfile.TemporaryDirectory(prefix="screen-recorder-thumbs-")
+main.THUMB_DIR = os.path.join(_thumbs.name, "thumbnails")
+
+
+# What main.py does itself (in this process, as root on the device), seen through
+# Python's audit events: file writes and the commands it starts. Its child
+# processes are not seen; the commands show which run as the user.
+WRITE_EVENTS = {"os.remove", "os.rename", "os.chown", "os.chmod", "os.mkdir", "os.rmdir", "shutil.rmtree",
+                "os.symlink", "os.link", "os.truncate", "os.utime", "shutil.copyfile", "shutil.move"}
+WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+_watch = []
+
+
+def _audit_hook(event, args):
+    for watch in _watch:
+        if event == "open":
+            path, mode, flags = args
+            if isinstance(path, int) or path is None:
+                continue
+            if (isinstance(mode, str) and any(c in mode for c in "wax+")) or (isinstance(flags, int) and flags & WRITE_FLAGS):
+                watch.wrote("open", path)
+        elif event in ("os.symlink", "os.link"):
+            watch.wrote(event, args[1])
+        elif event in WRITE_EVENTS:
+            watch.wrote(event, args[0])
+        elif event == "subprocess.Popen":
+            argv = [os.fsdecode(part) for part in args[1]]
+            if argv[:1] == ["env"] and argv[1].startswith("SR_AS_UID="):
+                watch.user_commands.append((int(argv[1].split("=", 1)[1]), argv[2:]))
+            else:
+                watch.root_commands.append(argv)
+
+
+sys.addaudithook(_audit_hook)
+
+
+class RootWatch:
+    """Records, while the block runs, what main.py writes itself under tree (as
+    root on the device) and the commands it starts: as the user (as_user, with
+    the uid it switches to) or as root."""
+
+    def __init__(self, tree):
+        self.tree = os.path.realpath(tree)
+        self.writes, self.root_commands, self.user_commands = [], [], []
+
+    def wrote(self, event, path):
+        if isinstance(path, int):
+            return
+        path = os.path.abspath(os.fsdecode(path))
+        if main.inside(path, self.tree) or main.inside(os.path.realpath(path), self.tree):
+            self.writes.append((event, path))
+
+    def as_user(self, command):
+        command = self.inner(command)
+        if command[:2] and command[0] == "env" and command[1].startswith("SR_AS_UID="):
+            return command  # marked by another watch already
+        return ["env", f"SR_AS_UID={main.user_ids()[0]}", *command]
+
+    def __enter__(self):
+        self.inner = main.as_user
+        main.as_user = self.as_user
+        _watch.append(self)
+        return self
+
+    def __exit__(self, *_):
+        _watch.remove(self)
+        main.as_user = self.inner
+
 
 def synthetic_video(output, kbps, fps=60):
-    return main.ffmpeg_base() + [
+    """kms_cmd's stand-in: the same output, Matroska to output (KMS_OUTPUT, the
+    pipe to the user's dd) and the frame count on stderr, from a synthetic source."""
+    return main.ffmpeg_base() + main.progress_args() + [
         "-re", "-vaapi_device", main.VAAPI_DEVICE, "-f", "lavfi", "-i", f"testsrc2=s=1280x800:r={fps}",
         "-vf", "format=nv12,hwupload",
-    ] + main.encode_args(kbps, fps) + [output]
+    ] + main.encode_args(kbps, fps) + ["-f", "matroska"] + main.FLUSH_ARGS + [output]
 
 
 @functools.lru_cache(maxsize=None)
@@ -35,6 +109,18 @@ def rgb10_swapped():
     order = main.rgb10_order_from(output[:4])
     assert order, "10-bit RGB does not reach libplacebo here"
     return order == "swapped"
+
+
+def write_deck_shader(peak_nits, white_nits, folder, swap_rb=False, panel_nits=None):
+    """main.deck_shader written into folder, for the filter tests."""
+    with open(os.path.join(folder, main.DECK_SHADER_NAME), "w", encoding="utf-8") as handle:
+        handle.write(main.deck_shader(peak_nits, white_nits, swap_rb, panel_nits))
+
+
+def write_pq_shader(white_nits, folder, peak_nits=None, swap_rb=False):
+    """main.pq_shader written into folder, for the filter tests."""
+    with open(os.path.join(folder, main.SHADER_NAME), "w", encoding="utf-8") as handle:
+        handle.write(main.pq_shader(white_nits, peak_nits, swap_rb))
 
 
 def synthetic_audio(_sink, output):
@@ -149,6 +235,97 @@ class Builders(unittest.TestCase):
             main.OUTPUT_DIR = output
             temp.cleanup()
 
+    def test_thumbnail_caches_never_follow_links(self):
+        """The thumbnail cache, new or old, swapped for a link: the folder it points
+        to keeps its files. Thumbnails are made and pruned as the user."""
+        temp = tempfile.TemporaryDirectory()
+        saved = main.OUTPUT_DIR, main.THUMB_DIR, main.OLD_THUMB_DIR, main.USER_HOME
+        home = os.path.join(temp.name, "home")
+        target = os.path.join(temp.name, "target")
+        main.USER_HOME = home
+        main.OUTPUT_DIR = os.path.join(home, "Videos")
+        main.THUMB_DIR = os.path.join(home, ".cache", "decky-screen-recorder", "thumbnails")
+        main.OLD_THUMB_DIR = os.path.join(home, "homebrew", "settings", "decky-screen-recorder", "thumbnails")
+        for folder in (main.OUTPUT_DIR, os.path.dirname(main.THUMB_DIR), os.path.dirname(main.OLD_THUMB_DIR), target):
+            os.makedirs(folder)
+        for name in ("Recording_a.1.1.jpg", "important"):
+            with open(os.path.join(target, name), "w") as handle:
+                handle.write("keep")
+        os.symlink(target, main.THUMB_DIR)
+        os.symlink(target, main.OLD_THUMB_DIR)
+        name = "Recording_20261207-120000_kms.mp4"
+        subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=30:d=1",
+                                             "-c:v", "libx264", "-preset", "ultrafast",
+                                             os.path.join(main.OUTPUT_DIR, name)], check=True)
+        main.state = main.State()
+        try:
+            with RootWatch(temp.name) as watch:
+                main.prune_thumbnails([name])
+                jpeg, _ = asyncio.run(main.ensure_thumbnail(os.path.join(main.OUTPUT_DIR, name)))
+                self.assertIsNone(jpeg)
+                # The old cache: the link goes, not what it points to.
+                self.assertTrue(main.remove_old_path(main.OLD_THUMB_DIR))
+            self.assertEqual(sorted(os.listdir(target)), ["Recording_a.1.1.jpg", "important"])
+            self.assertFalse(os.path.lexists(main.OLD_THUMB_DIR))
+            self.assertEqual(watch.writes, [])
+            self.assertEqual(watch.root_commands, [])
+
+            # A real cache: made, and pruned, as the user.
+            os.remove(main.THUMB_DIR)
+            with RootWatch(temp.name) as watch:
+                jpeg, info = asyncio.run(main.ensure_thumbnail(os.path.join(main.OUTPUT_DIR, name)))
+                stale = os.path.join(main.THUMB_DIR, "Recording_old.1.1.jpg")
+                subprocess.run(["touch", stale], check=True)
+                main.prune_thumbnails([name])
+            self.assertTrue(jpeg and os.path.getsize(jpeg) > 0)
+            self.assertEqual(info["width"], 320)
+            self.assertFalse(os.path.exists(stale))
+            self.assertEqual(watch.writes, [])
+            self.assertEqual(watch.root_commands, [["touch", stale]])
+            programs = {command[0] for _, command in watch.user_commands}
+            self.assertTrue({"ffprobe", "ffmpeg", "sh", "find", "rm", "mkdir"} <= programs, programs)
+        finally:
+            main.OUTPUT_DIR, main.THUMB_DIR, main.OLD_THUMB_DIR, main.USER_HOME = saved
+            temp.cleanup()
+
+    def test_server_sends_only_plain_files_of_the_user(self):
+        """The player's server, reading as root, refuses a recording that is a link or a FIFO."""
+        temp = tempfile.TemporaryDirectory()
+        saved = main.OUTPUT_DIR
+        main.OUTPUT_DIR = temp.name
+        secret = os.path.join(temp.name, "secret")
+        with open(secret, "w") as handle:
+            handle.write("private")
+        os.symlink(secret, os.path.join(temp.name, "Recording_link.mp4"))
+        os.mkfifo(os.path.join(temp.name, "Recording_fifo.mp4"))
+        with open(os.path.join(temp.name, "Recording_ok.mp4"), "w") as handle:
+            handle.write("video")
+        main.state = main.State()
+
+        async def fetch(name):
+            base = await main.recording_server.start()
+            reader, writer = await asyncio.open_connection("127.0.0.1", main.recording_server.port)
+            writer.write(f"GET /{base.split('/')[3]}/{name} HTTP/1.1\r\n\r\n".encode())
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(), 5)
+            writer.close()
+            return data
+
+        async def scenario():
+            try:
+                return [await fetch(name) for name in ("Recording_link.mp4", "Recording_fifo.mp4", "Recording_ok.mp4")]
+            finally:
+                await main.recording_server.stop()
+
+        try:
+            link, fifo, ok = asyncio.run(scenario())
+        finally:
+            main.OUTPUT_DIR = saved
+            temp.cleanup()
+        self.assertTrue(link.startswith(b"HTTP/1.1 404") and b"private" not in link, link)
+        self.assertTrue(fifo.startswith(b"HTTP/1.1 404"), fifo)
+        self.assertTrue(ok.startswith(b"HTTP/1.1 200") and ok.endswith(b"video"), ok)
+
     def test_probe_reads_size_and_set_rate(self):
         """The set frame rate (r_frame_rate), not KMS's lower average; missing parts are left out."""
         output = json.dumps({"streams": [{"width": 2560, "height": 1440, "r_frame_rate": "60000/1001",
@@ -220,7 +397,7 @@ class Builders(unittest.TestCase):
             finally:
                 main.probe_info = probe_info
             # A leftover from a recording that is gone is pruned.
-            stale = os.path.join(main.thumb_dir(), "Recording_old.1.1.jpg")
+            stale = os.path.join(main.THUMB_DIR, "Recording_old.1.1.jpg")
             open(stale, "w").close()
             main.prune_thumbnails(names)
             self.assertFalse(os.path.exists(stale))
@@ -245,6 +422,93 @@ class Builders(unittest.TestCase):
                 os.remove(os.path.join(main.OUTPUT_DIR, name))
         finally:
             main.OUTPUT_DIR, main.SETTINGS_DIR = output, settings
+            temp.cleanup()
+
+    def test_user_ids_are_never_roots(self):
+        # A home folder of root's (~ is /root without DECKY_USER_HOME), or one
+        # that is a link, gives no user: "as the user" must not become root.
+        saved = main.USER_HOME
+        temp = tempfile.TemporaryDirectory()
+        home = os.path.join(temp.name, "home")
+        os.mkdir(home)
+        os.symlink(home, os.path.join(temp.name, "link"))
+        try:
+            for refused in ("/", os.path.join(temp.name, "link"), os.path.join(temp.name, "missing")):
+                main.USER_HOME = refused
+                with self.assertRaises(PermissionError):
+                    main.user_ids()
+                with self.assertRaises(PermissionError):
+                    main.clean_env()
+                # The server opens nothing then, not even the user's own file.
+                with self.assertRaises(OSError):
+                    main.open_served(__file__)
+            main.USER_HOME = home
+            self.assertEqual(main.user_ids(), (os.getuid(), os.getgid()))
+        finally:
+            main.USER_HOME = saved
+            temp.cleanup()
+
+    def test_user_files_never_follow_links(self):
+        """Files in the user's folders are written and deleted as the user, never
+        through a link; root reads only plain, small files there."""
+        temp = tempfile.TemporaryDirectory()
+        saved = main.USER_HOME
+        home = os.path.join(temp.name, "home")
+        settings = os.path.join(home, "settings")
+        target = os.path.join(temp.name, "target")
+        os.makedirs(settings)
+        os.makedirs(target)
+        secret = os.path.join(target, "secret")
+        with open(secret, "w") as handle:
+            handle.write("keep")
+        main.USER_HOME = home
+        try:
+            linked = os.path.join(home, "linked")
+            old = os.path.join(settings, "thumbnails")
+            os.symlink(secret, os.path.join(settings, "prefs.json"))
+            os.symlink(target, linked)
+            os.symlink(secret, os.path.join(settings, "file-link"))
+            os.symlink(target, os.path.join(settings, "dir-link"))
+            os.makedirs(old)
+            with RootWatch(temp.name) as watch:
+                # A link where the file goes is replaced, not followed.
+                self.assertTrue(main.write_user_file(os.path.join(settings, "prefs.json"), "{}"))
+                self.assertFalse(os.path.islink(os.path.join(settings, "prefs.json")))
+                self.assertEqual(stat.S_IMODE(os.stat(os.path.join(settings, "prefs.json")).st_mode), 0o644)
+                with open(os.path.join(settings, "prefs.json")) as handle:
+                    self.assertEqual(handle.read(), "{}")
+                # A folder swapped for a link is not written into.
+                self.assertFalse(main.write_user_file(os.path.join(linked, "prefs.json"), "{}"))
+                self.assertFalse(os.path.exists(os.path.join(target, "prefs.json")))
+                # Deleting a link deletes the link, also as a tree.
+                self.assertTrue(main.remove_user_paths([os.path.join(settings, "file-link")]))
+                self.assertTrue(main.remove_user_paths([os.path.join(settings, "dir-link")], tree=True))
+                # Older leftovers only inside the home folder, along real folders.
+                self.assertFalse(main.remove_old_path(os.path.join(linked, "secret")))
+                self.assertFalse(main.remove_old_path(secret))
+                self.assertTrue(main.remove_old_path(old))
+                self.assertFalse(os.path.exists(old))
+            self.assertEqual(watch.writes, [])
+            self.assertTrue(watch.user_commands)
+            self.assertEqual(watch.root_commands, [])
+            self.assertTrue(all(uid == os.getuid() for uid, _ in watch.user_commands))
+            with open(secret) as handle:
+                self.assertEqual(handle.read(), "keep")
+            self.assertEqual(sorted(os.listdir(target)), ["secret"])
+
+            # Root reads: no link, no FIFO (which would block), nothing large.
+            with open(os.path.join(settings, "small"), "w") as handle:
+                handle.write("ok")
+            self.assertEqual(main.read_user_file(os.path.join(settings, "small")), b"ok")
+            os.symlink(secret, os.path.join(settings, "read-link"))
+            os.mkfifo(os.path.join(settings, "fifo"))
+            with open(os.path.join(settings, "large"), "wb") as handle:
+                handle.write(b"x" * (main.USER_FILE_LIMIT + 1))
+            for name in ("read-link", "fifo", "large"):
+                with self.assertRaises(OSError):
+                    main.read_user_file(os.path.join(settings, name))
+        finally:
+            main.USER_HOME = saved
             temp.cleanup()
 
     def test_transfer_copy_and_move(self):
@@ -298,7 +562,11 @@ class Builders(unittest.TestCase):
                 await main.state.transfer_task
                 return started["error"], started["id"]
 
-            self.assertEqual(asyncio.run(through_plugin()), ("", 1))
+            with RootWatch(main.OUTPUT_DIR) as watch, RootWatch(card) as on_card:
+                self.assertEqual(asyncio.run(through_plugin()), ("", 1))
+            self.assertEqual(watch.writes + on_card.writes, [])
+            self.assertEqual(watch.root_commands, [])
+            self.assertLessEqual({"test", "dd", "touch", "mv", "sync"}, {command[0] for _, command in watch.user_commands})
             view = main.transfer_view()
             self.assertEqual((view["mode"], view["running"], view["total"], view["done"], view["failed"],
                               view["percent"], view["error"]), ("copy", False, 2, 2, 0, 100, ""))
@@ -335,7 +603,12 @@ class Builders(unittest.TestCase):
 
             # Move to another file system: copied, then the original removed.
             main.same_device = lambda _path, _folder: False
-            self.assertEqual(asyncio.run(run(names[3:4], card, "move")), "")
+            with RootWatch(main.OUTPUT_DIR) as watch, RootWatch(card) as on_card:
+                self.assertEqual(asyncio.run(run(names[3:4], card, "move")), "")
+            self.assertEqual(watch.writes + on_card.writes, [])
+            self.assertEqual(watch.root_commands, [])
+            self.assertIn(["rm", "-f", "--", os.path.join(main.OUTPUT_DIR, names[3])],
+                          [command for _, command in watch.user_commands])
             self.assertFalse(os.path.exists(os.path.join(main.OUTPUT_DIR, names[3])))
             self.assertEqual(os.path.getmtime(os.path.join(card, names[3])), 1_700_000_003)
             self.assertEqual(main.state.latest_file, os.path.join(main.OUTPUT_DIR, names[1]))
@@ -502,6 +775,42 @@ class Builders(unittest.TestCase):
             main.block_devices, main.udisks_mount = saved
             temp.cleanup()
 
+    def test_mount_point_opened_only_when_safe(self):
+        """chmod 777 (as root) only on a real mount point in a folder of root's
+        under MEDIA_ROOTS; never through a link or under a folder others can write."""
+        temp = tempfile.TemporaryDirectory()
+        saved = main.MEDIA_ROOTS, set(main.TRUSTED_UIDS), main.is_mount_point
+        media = os.path.join(temp.name, "media")
+        parent = os.path.join(media, "deck")
+        card, target = os.path.join(parent, "CARD"), os.path.join(temp.name, "target")
+        for folder in (card, target):
+            os.makedirs(folder, mode=0o755)
+        os.chmod(temp.name, 0o755)
+        os.symlink(target, os.path.join(parent, "LINK"))
+        main.MEDIA_ROOTS = (media + "/",)
+        main.TRUSTED_UIDS.add(os.getuid())
+
+        def mode(path):
+            return stat.S_IMODE(os.stat(path).st_mode)
+
+        try:
+            # Not a mount (the same file system as its folder).
+            self.assertFalse(main.open_up_mount_point(card))
+            main.is_mount_point = lambda info, parent_info: True
+            self.assertFalse(main.open_up_mount_point(os.path.join(parent, "LINK")))
+            self.assertFalse(main.open_up_mount_point(target))
+            os.chmod(parent, 0o777)
+            self.assertFalse(main.open_up_mount_point(card))
+            os.chmod(parent, 0o755)
+            self.assertEqual((mode(card), mode(target)), (0o755, 0o755))
+            self.assertTrue(main.open_up_mount_point(card))
+            self.assertEqual((mode(card), mode(target)), (0o777, 0o755))
+        finally:
+            main.MEDIA_ROOTS, trusted, main.is_mount_point = saved
+            main.TRUSTED_UIDS.clear()
+            main.TRUSTED_UIDS.update(trusted)
+            temp.cleanup()
+
     def test_fat32_refuses_files_over_4_gib(self):
         """FAT32 holds no file of 4 GiB: copies of larger ones do not start, and the save folder says so."""
         temp = tempfile.TemporaryDirectory()
@@ -585,14 +894,14 @@ class Builders(unittest.TestCase):
         self.assertIn(f"{main.PW_COLOR_FILTER},format=nv12,hwupload", main.pw_encode_cmd("v.mkv", 1280, 800, 1))
 
     def test_hdr_command(self):
-        command = main.kms_hdr_cmd("v.mkv", 12000)
+        command = main.kms_hdr_cmd("v.mkv", 12000, shader="/proc/self/fd/9")
         video_filter = command[command.index("-vf") + 1]
         self.assertTrue(video_filter.startswith("hwmap=derive_device=vaapi,"))
         self.assertIn("hwdownload,format=nv12,hwupload", video_filter)
         self.assertIn("vulkan=vk@dr", command)
         self.assertNotIn("saturation", video_filter)
-        # The copy written for the recording, never the template or the save folder.
-        self.assertIn(f"custom_shader_path={os.path.join(main.SETTINGS_DIR, main.DECK_SHADER_NAME)}", video_filter)
+        # The copy made for the recording (in memory, start_video), never the template or a folder.
+        self.assertIn("custom_shader_path=/proc/self/fd/9,", video_filter)
         self.assertIn("color_primaries=bt2020", video_filter)
         self.assertIn("h264_vulkan", command)
 
@@ -620,7 +929,7 @@ class Builders(unittest.TestCase):
         # Whatever this system does, the shader puts red back where it was.
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        main.write_deck_shader(1000, 304.5, temp.name, swap_rb=rgb10_swapped())
+        write_deck_shader(1000, 304.5, temp.name, swap_rb=rgb10_swapped())
         shader = os.path.join(temp.name, main.DECK_SHADER_NAME)
         with open(shader, encoding="utf-8") as file:
             self.assertEqual("//!HOOK RGB" in file.read(), rgb10_swapped())
@@ -641,9 +950,9 @@ class Builders(unittest.TestCase):
             at = (32 * 64 + 32) * 3
             return tuple(result.stdout[at:at + 3])
 
-        main.write_deck_shader(1000, 304.5, temp.name)
+        write_deck_shader(1000, 304.5, temp.name)
         reference = [convert(rgb, False) for rgb in ((200, 40, 20), (30, 60, 200))]
-        main.write_deck_shader(1000, 304.5, temp.name, swap_rb=rgb10_swapped())
+        write_deck_shader(1000, 304.5, temp.name, swap_rb=rgb10_swapped())
         for rgb, expected in zip(((200, 40, 20), (30, 60, 200)), reference):
             got = convert(rgb, True)
             self.assertLessEqual(max(abs(a - b) for a, b in zip(got, expected)), 6, (rgb, got, expected))
@@ -656,28 +965,28 @@ class Builders(unittest.TestCase):
         self.assertIn("color_trc=bt709", tags)
 
     def test_hdr_modes(self):
-        deck = main.kms_hdr_cmd("v.mkv", 1)
-        self.assertIn(main.DECK_SHADER_NAME, deck[deck.index("-vf") + 1])
+        deck = main.kms_hdr_cmd("v.mkv", 1, shader="/proc/self/fd/9")
+        self.assertIn("custom_shader_path=/proc/self/fd/9,", deck[deck.index("-vf") + 1])
         self.assertTrue(os.path.isfile(main.DECK_SHADER))
         for mode in ("plain", "external"):
             command = main.kms_hdr_cmd("v.mkv", 1, 60, mode)
             video_filter = command[command.index("-vf") + 1]
             self.assertNotIn("contrast", video_filter, mode)
             self.assertNotIn("saturation", video_filter, mode)
-        external = main.kms_hdr_cmd("/tmp/rec/v.mkv", 1, 60, "external")
+        external = main.kms_hdr_cmd("/tmp/rec/v.mkv", 1, 60, "external", shader="/proc/self/fd/9")
         self.assertIn("color_trc=smpte2084", external[external.index("-vf") + 1])
-        # The external modes read the shader written into the settings folder,
-        # never a path from the (user-chosen) save folder.
-        shader = os.path.join(main.SETTINGS_DIR, main.SHADER_NAME)
+        # The external modes read the shader given (in memory), never a path from
+        # the (user-chosen) save folder.
+        shader = "/proc/self/fd/9"
         self.assertIn(f"custom_shader_path={shader}", external[external.index("-vf") + 1])
-        sdr = main.kms_hdr_cmd("/tmp/a,b:c/v.mkv", 1, 60, "external_sdr")
+        sdr = main.kms_hdr_cmd("/tmp/a,b:c/v.mkv", 1, 60, "external_sdr", shader=shader)
         self.assertIn(f"custom_shader_path={shader}", sdr[sdr.index("-vf") + 1])
         self.assertTrue(os.path.isfile(main.PQ_SHADER))
 
     def test_pq_shader_white_level(self):
         temp = tempfile.TemporaryDirectory()
         try:
-            main.write_pq_shader(202.64, temp.name)
+            write_pq_shader(202.64, temp.name)
             with open(os.path.join(temp.name, main.SHADER_NAME)) as file:
                 text = file.read()
             self.assertIn("const float white_nits = 202.6;", text)
@@ -699,7 +1008,7 @@ class Builders(unittest.TestCase):
 
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        main.write_pq_shader(480, temp.name, swap_rb=rgb10_swapped())
+        write_pq_shader(480, temp.name, swap_rb=rgb10_swapped())
         shader = os.path.join(temp.name, main.SHADER_NAME)
         for nits, expected in ((10, 44), (100, 125), (203, 173), (400, 234), (1000, 255)):
             value = round(pq(nits) * 255)
@@ -722,7 +1031,7 @@ class Builders(unittest.TestCase):
         m1, m2, c1, c2, c3 = 2610 / 16384, 2523 / 32, 3424 / 4096, 2413 / 128, 2392 / 128
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        main.write_pq_shader(main.hdr_white_nits(1000, 203), temp.name, peak_nits=1000, swap_rb=rgb10_swapped())
+        write_pq_shader(main.hdr_white_nits(1000, 203), temp.name, peak_nits=1000, swap_rb=rgb10_swapped())
         shader = os.path.join(temp.name, main.SHADER_NAME)
 
         def pq(nits):
@@ -758,7 +1067,7 @@ class Builders(unittest.TestCase):
         shader = os.path.join(temp.name, main.DECK_SHADER_NAME)
 
         def use(peak, paper_white):
-            main.write_deck_shader(peak, main.hdr_white_nits(peak, paper_white), temp.name, swap_rb=rgb10_swapped())
+            write_deck_shader(peak, main.hdr_white_nits(peak, paper_white), temp.name, swap_rb=rgb10_swapped())
 
         def encode(nits):
             return round((nits / 1000) ** (1 / 2.2) * 255)
@@ -818,13 +1127,13 @@ class Builders(unittest.TestCase):
         self.assertEqual(main.DEFAULT_PAPER_WHITE, 203)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        main.write_deck_shader(600, 304.5, temp.name)
+        write_deck_shader(600, 304.5, temp.name)
         with open(os.path.join(temp.name, main.DECK_SHADER_NAME)) as file:
             text = file.read()
         self.assertIn("const float peak_nits = 600.0;", text)
         self.assertIn("const float white_nits = 304.5;", text)
         self.assertIn("const float panel_nits = 1000.0;", text)
-        main.write_deck_shader(600, 304.5, temp.name, panel_nits=687.448)
+        write_deck_shader(600, 304.5, temp.name, panel_nits=687.448)
         with open(os.path.join(temp.name, main.DECK_SHADER_NAME)) as file:
             self.assertIn("const float panel_nits = 687.4;", file.read())
         # Saved values are checked on load like the other settings.
@@ -1203,6 +1512,116 @@ class Lifecycle(unittest.TestCase):
         ).stdout.split()
         self.assertEqual(sorted(s.strip(",") for s in streams), ["aac", "h264"])
         self.assertEqual([p for p in os.listdir(self.temp.name) if p.startswith(".rec-")], [])
+
+    def test_capture_writes_nothing_as_root(self):
+        """The default save folder as a link: recording works, as the user, and root
+        writes, chowns or deletes nothing there; only the KMS ffmpeg runs as root,
+        and its video reaches the file through the user's dd."""
+        target = os.path.join(self.temp.name, "target")
+        os.makedirs(target)
+        main.OUTPUT_DIR = os.path.join(self.temp.name, "Videos", "ScreenRecorder")
+        os.makedirs(os.path.dirname(main.OUTPUT_DIR))
+        os.symlink(target, main.OUTPUT_DIR)
+        before = os.stat(target)
+
+        async def scenario():
+            main.state = main.State()
+            await main.start_recording()
+            self.assertEqual(main.state.status, "recording", main.state.error_detail)
+            await asyncio.sleep(2)
+            await main.finish_recording()
+            return main.state.last_file
+
+        # The whole tree: the save folder, the link's target and restore.json.
+        with RootWatch(self.temp.name) as watch:
+            output = asyncio.run(scenario())
+        self.assertEqual(watch.writes, [])
+        self.assertEqual(len(watch.root_commands), 1)
+        self.assertEqual(watch.root_commands[0][-1], main.KMS_OUTPUT)
+        programs = [command[0] for _, command in watch.user_commands]
+        self.assertIn("dd", programs)
+        self.assertTrue(all(uid == os.getuid() for uid, _ in watch.user_commands))
+        self.assertEqual(os.path.dirname(output), main.OUTPUT_DIR)
+        self.assertTrue(os.path.exists(os.path.join(target, os.path.basename(output))))
+        after = os.stat(target)
+        self.assertEqual((after.st_uid, after.st_gid, after.st_mode), (before.st_uid, before.st_gid, before.st_mode))
+        self.assertTrue(os.path.islink(main.OUTPUT_DIR))
+
+    def test_settings_files_never_follow_links(self):
+        """prefs.json, restore.json and the HDR shader: links where the file goes,
+        where a temporary file went, or in place of the settings folder never
+        change what they point to. The shader is handed to ffmpeg in memory."""
+        home = os.path.join(self.temp.name, "home")
+        settings = os.path.join(home, "settings")
+        target = os.path.join(self.temp.name, "target")
+        os.makedirs(settings)
+        os.makedirs(target)
+        secret = os.path.join(target, "secret")
+        with open(secret, "w") as handle:
+            handle.write("keep")
+        saved = (main.USER_HOME, main.SETTINGS_DIR, main.PREFS_FILE, main.RESTORE_FILE, main.OLD_THUMB_DIR,
+                 main.kms_hdr_cmd, main.read_root_prop, main.external_display)
+        main.USER_HOME, main.SETTINGS_DIR = home, settings
+        main.PREFS_FILE = os.path.join(settings, "prefs.json")
+        main.RESTORE_FILE = os.path.join(settings, "restore.json")
+        main.OLD_THUMB_DIR = os.path.join(settings, "thumbnails")
+        for name in ("prefs.json", "prefs.json.tmp", "restore.json.tmp", main.SHADER_NAME, main.DECK_SHADER_NAME):
+            os.symlink(secret, os.path.join(settings, name))
+        shader_seen = os.path.join(self.temp.name, "shader-seen")
+
+        def hdr_reading_its_shader(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
+            # Starts only when the shader path holds the shader.
+            return ["sh", "-c", 'grep -q white_nits "$0" && cp "$0" "$1" && shift && exec "$@"', shader,
+                    shader_seen, *synthetic_video(output, kbps, fps)]
+
+        async def hdr_output(name):
+            return "1" if name == main.HDR_OUTPUT_PROP else "0"
+
+        async def scenario():
+            main.state = main.State()
+            main.save_prefs()
+            main.state.prefs["fps"] = 30
+            main.save_prefs()
+            main._rgb10_order = "ok"
+            await main.start_recording()
+            self.assertEqual(main.state.status, "recording", main.state.error_detail)
+            self.assertEqual(main.state.hdr, "external_sdr")
+            # Written while recording, as the user.
+            with open(main.RESTORE_FILE) as handle:
+                self.assertTrue(json.load(handle)["composite_force"])
+            await asyncio.sleep(1)
+            await main.finish_recording()
+            self.assertEqual(main.state.error, "")
+            # Loading again: the prefs as saved, the old shader files go (the links, not their targets).
+            await main.Plugin()._main()
+            return main.state.prefs["fps"]
+
+        main.kms_hdr_cmd, main.read_root_prop = hdr_reading_its_shader, hdr_output
+        main.external_display = lambda: True
+        os.symlink(target, os.path.join(home, "linked"))
+        try:
+            with RootWatch(self.temp.name) as watch:
+                self.assertEqual(asyncio.run(scenario()), 30)
+                # The settings folder swapped for a link is not written into.
+                main.SETTINGS_DIR = os.path.join(home, "linked")
+                main.PREFS_FILE = os.path.join(main.SETTINGS_DIR, "prefs.json")
+                main.save_prefs()
+        finally:
+            (main.USER_HOME, main.SETTINGS_DIR, main.PREFS_FILE, main.RESTORE_FILE, main.OLD_THUMB_DIR,
+             main.kms_hdr_cmd, main.read_root_prop, main.external_display) = saved
+        self.assertEqual(watch.writes, [])
+        self.assertEqual(len(watch.root_commands), 1)
+        self.assertEqual(watch.root_commands[0][:2], ["sh", "-c"])
+        self.assertTrue(watch.root_commands[0][3].startswith("/proc/self/fd/"))
+        with open(shader_seen) as handle:
+            self.assertIn("white_nits = 203.0;", handle.read())
+        with open(secret) as handle:
+            self.assertEqual(handle.read(), "keep")
+        self.assertEqual(os.listdir(target), ["secret"])
+        self.assertFalse(os.path.islink(os.path.join(settings, "prefs.json")))
+        self.assertFalse(os.path.lexists(os.path.join(settings, "restore.json")))
+        self.assertFalse(os.path.lexists(os.path.join(settings, main.SHADER_NAME)))
+        self.assertFalse(os.path.lexists(os.path.join(settings, main.DECK_SHADER_NAME)))
 
     def test_records_at_30_fps(self):
         async def scenario():
@@ -1684,11 +2103,11 @@ gamescope.config.known_displays.panel = {
         async def record_write(name, value):
             writes.append((name, value))
 
-        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False):
-            with open(os.path.join(main.SETTINGS_DIR, main.SHADER_NAME)) as file:
-                text = file.read()
-                # SDR content: its own white, and nothing above it to roll off.
-                calls.append((mode, "white_nits = 202.6;" in text and "peak_nits = 202.6;" in text))
+        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
+            # The shader the recording hands to ffmpeg (in memory).
+            text = main.state.hdr_shader
+            # SDR content: its own white, and nothing above it to roll off.
+            calls.append((mode, "white_nits = 202.6;" in text and "peak_nits = 202.6;" in text))
             return synthetic_video(output, kbps, fps)
 
         async def scenario():
@@ -1726,9 +2145,8 @@ gamescope.config.known_displays.panel = {
         async def no_write(name, value):
             pass
 
-        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False):
-            with open(os.path.join(main.SETTINGS_DIR, main.DECK_SHADER_NAME)) as file:
-                text = file.read()
+        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
+            text = main.state.hdr_shader
             calls.append((mode, "peak_nits = 800.0;" in text, "white_nits = 450.0;" in text, rgb10,
                           "//!HOOK RGB" in text))
             return synthetic_video(output, kbps, fps)
@@ -1771,9 +2189,8 @@ gamescope.config.known_displays.panel = {
         async def no_write(name, value):
             pass
 
-        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False):
-            with open(os.path.join(main.SETTINGS_DIR, main.SHADER_NAME)) as file:
-                text = file.read()
+        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
+            text = main.state.hdr_shader
             calls.append((mode, "peak_nits = 600.0;" in text, "white_nits = 304.5;" in text, rgb10,
                           "//!HOOK RGB" in text))
             return synthetic_video(output, kbps, fps)
@@ -1815,9 +2232,8 @@ gamescope.config.known_displays.panel = {
         async def no_write(name, value):
             pass
 
-        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False):
-            with open(os.path.join(main.SETTINGS_DIR, main.DECK_SHADER_NAME)) as file:
-                calls.append((rgb10, "//!HOOK RGB" in file.read()))
+        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
+            calls.append((rgb10, "//!HOOK RGB" in main.state.hdr_shader))
             if rgb10:
                 return main.ffmpeg_base() + ["-f", "nonexistent", "-i", "x", output]
             return synthetic_video(output, kbps, fps)
@@ -1871,7 +2287,7 @@ gamescope.config.known_displays.panel = {
         async def no_write(name, value):
             pass
 
-        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False):
+        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
             calls.append(mode)
             return synthetic_video(output, kbps, fps)
 
@@ -1918,7 +2334,7 @@ gamescope.config.known_displays.panel = {
             await main.finish_recording()
             return main.state.error, main.state.last_file
 
-        main.kms_hdr_cmd = lambda output, kbps, fps=60, mode="deck", rgb10=False: \
+        main.kms_hdr_cmd = lambda output, kbps, fps=60, mode="deck", rgb10=False, shader="": \
             main.ffmpeg_base() + ["-f", "nonexistent", "-i", "x", output]
         main.read_root_prop = hdr_on
         main.KMS_START_ATTEMPTS = 1
@@ -1991,6 +2407,59 @@ gamescope.config.known_displays.panel = {
 
         asyncio.run(scenario())
         self.assertFalse(os.path.exists(main.RESTORE_FILE))
+
+    def test_recovery_and_deletion_run_as_the_user(self):
+        """Recovering, deleting a failed capture and deleting a recording run as the
+        user, and links in a capture folder are never followed: the files they
+        point to stay as they were."""
+        target = os.path.join(self.temp.name, "target")
+        os.makedirs(target)
+        secret = os.path.join(target, "secret.mkv")
+        subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=30:d=1",
+                                             "-c:v", "libx264", "-preset", "ultrafast", secret], check=True)
+        with open(secret, "rb") as handle:
+            content = handle.read()
+        before = os.stat(secret)
+        # A capture whose video is a link: not a capture, so only the folder goes.
+        linked = os.path.join(self.temp.name, ".rec-20261207-010000")
+        os.makedirs(linked)
+        os.symlink(secret, os.path.join(linked, "video.mkv"))
+        # A real one, recovered; one that fails, with a link to a folder inside.
+        real = os.path.join(self.temp.name, ".rec-20261207-020000")
+        os.makedirs(real)
+        shutil.copy(secret, os.path.join(real, "video.mkv"))
+        broken = os.path.join(self.temp.name, ".rec-20261207-030000")
+        os.makedirs(broken)
+        with open(os.path.join(broken, "video.mkv"), "wb") as handle:
+            handle.write(b"not a video" * 100)
+        os.symlink(target, os.path.join(broken, "inner"))
+        main.state = main.State()
+        plugin = main.Plugin()
+
+        async def scenario():
+            await main.recover_leftovers()
+            deleted_leftover = (await plugin.delete_leftover(".rec-20261207-030000"))["deleted"]
+            deleted = (await plugin.delete_recording("Recording_20261207-020000_recovered.mp4"))["deleted"]
+            return deleted_leftover, deleted
+
+        with RootWatch(self.temp.name) as watch:
+            self.assertEqual(asyncio.run(scenario()), (True, True))
+        self.assertEqual(watch.writes, [])
+        self.assertEqual(watch.root_commands, [])
+        commands = [command for _, command in watch.user_commands]
+        self.assertIn(["rm", "-rf", "--", linked], commands)
+        self.assertIn(["rm", "-rf", "--", real], commands)
+        self.assertIn(["rm", "-rf", "--", broken], commands)
+        self.assertIn(["rm", "-f", "--", os.path.join(self.temp.name, "Recording_20261207-020000_recovered.mp4")],
+                      commands)
+        self.assertTrue(all(uid == os.getuid() for uid, _ in watch.user_commands))
+        self.assertEqual(sorted(os.listdir(self.temp.name)), ["target"])
+        self.assertEqual(os.listdir(target), ["secret.mkv"])
+        with open(secret, "rb") as handle:
+            self.assertEqual(handle.read(), content)
+        after = os.stat(secret)
+        self.assertEqual((after.st_uid, after.st_mode, after.st_mtime_ns),
+                         (before.st_uid, before.st_mode, before.st_mtime_ns))
 
     def test_leftover_states_in_the_list(self):
         """The list shows each capture left behind as recovering, waiting (while
@@ -2140,14 +2609,14 @@ gamescope.config.known_displays.panel = {
         media = os.path.join(self.temp.name, "media") + "/"
         chosen = os.path.join(media, "deck", "CARD")
         internal = os.path.join(self.temp.name, "videos")
-        settings = main.SETTINGS_DIR
-        main.SETTINGS_DIR = os.path.join(self.temp.name, "settings")
-        self.addCleanup(setattr, main, "SETTINGS_DIR", settings)
+        thumbs = main.THUMB_DIR
+        main.THUMB_DIR = os.path.join(self.temp.name, "thumbnails")
+        self.addCleanup(setattr, main, "THUMB_DIR", thumbs)
         self.addCleanup(setattr, main, "MEDIA_ROOTS", main.MEDIA_ROOTS)
         self.addCleanup(setattr, main, "mount_save_folder", main.mount_save_folder)
         main.MEDIA_ROOTS = (media,)
-        os.makedirs(main.thumb_dir())
-        thumb = os.path.join(main.thumb_dir(), "kept.jpg")
+        os.makedirs(main.THUMB_DIR)
+        thumb = os.path.join(main.THUMB_DIR, "kept.jpg")
         open(thumb, "wb").close()
         mounted = []
         drive_in = [False]
@@ -2550,7 +3019,7 @@ gamescope.config.known_displays.panel = {
             return main.ffmpeg_base() + [
                 "-re", "-vaapi_device", main.VAAPI_DEVICE, "-f", "lavfi", "-i", f"color=c=gray:s=1280x800:r={fps}",
                 "-vf", "format=nv12,hwupload",
-            ] + main.encode_args(kbps, fps) + main.FLUSH_ARGS + [output]
+            ] + main.encode_args(kbps, fps) + ["-f", "matroska"] + main.FLUSH_ARGS + [output]
 
         async def scenario():
             main.state = main.State()
@@ -2589,9 +3058,9 @@ gamescope.config.known_displays.panel = {
     def test_header_only_kms_start_fails_fast(self):
         """Seen on one external display: ffmpeg writes the file header, reports 0 frames and hangs."""
         def header_only(output, kbps, fps=60):
-            progress = os.path.join(os.path.dirname(output), main.PROGRESS_NAME)
-            return ["sh", "-c", f"trap '' INT; head -c 620 /dev/zero > '{output}'; "
-                                f"printf 'frame=0\\nprogress=continue\\n' > '{progress}'; sleep 60"]
+            self.assertEqual(output, main.KMS_OUTPUT)
+            return ["sh", "-c", "trap '' INT; head -c 620 /dev/zero; "
+                                "printf 'frame=0\\nprogress=continue\\n' >&2; sleep 60"]
 
         async def scenario():
             main.state = main.State()
@@ -2602,15 +3071,22 @@ gamescope.config.known_displays.panel = {
         self.assertEqual(asyncio.run(scenario()), ("idle", "kms_no_frames"))
         self.assertEqual(self.composite, [True, False])
 
-    def test_frames_done(self):
-        temp = tempfile.TemporaryDirectory()
-        try:
-            self.assertIsNone(main.frames_done(temp.name))
-            with open(os.path.join(temp.name, main.PROGRESS_NAME), "w") as file:
-                file.write("frame=0\nprogress=continue\nframe=42\nfps=60\nprogress=continue\n")
-            self.assertEqual(main.frames_done(temp.name), 42)
-        finally:
-            temp.cleanup()
+    def test_process_log(self):
+        """stderr is kept in memory: the last frame count, and the other lines without -progress's."""
+        async def scenario():
+            capture_log = main.ProcessLog()
+            self.assertIsNone(capture_log.frames)
+            process = await main.spawn(
+                ["sh", "-c", "printf 'frame=0\\nprogress=continue\\nfirst error\\nframe=42\\nfps=60\\n"
+                             "stream_0_0_q=-0.0\\nlast error\\n' >&2"], capture_log)
+            await process.wait()
+            await capture_log.drained()
+            return capture_log
+
+        capture_log = asyncio.run(scenario())
+        self.assertEqual(capture_log.frames, 42)
+        self.assertEqual(capture_log.tail(), "first error\nlast error")
+        self.assertEqual(capture_log.last_line(), "last error")
 
     def test_failed_start_restores_composite(self):
         async def scenario():
