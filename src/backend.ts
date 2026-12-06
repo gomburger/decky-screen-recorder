@@ -4,6 +4,7 @@ import { addEventListener, callable, removeEventListener } from "@decky/api";
 
 export const getState = callable<any[], any>("get_state");
 export const clearError = callable<any[], any>("clear_error");
+export const remountSaveFolder = callable<any[], any>("remount_save_folder");
 export const retryRgb10 = callable<any[], any>("retry_rgb10");
 export const setMethod = callable<any[], any>("set_method");
 export const setQuality = callable<any[], any>("set_quality");
@@ -22,7 +23,12 @@ export const stopRecording = callable<any[], any>("stop");
 export const startComparison = callable<any[], any>("compare");
 export const setOutputDir = callable<any[], any>("set_output_dir");
 export const listRecordings = callable<any[], any>("list_recordings");
+export const deleteLeftover = callable<any[], any>("delete_leftover");
 export const deleteRecording = callable<any[], any>("delete_recording");
+export const transferRecordings = callable<any[], any>("transfer_recordings");
+export const cancelTransfer = callable<any[], any>("cancel_transfer");
+export const listDrives = callable<any[], any>("list_drives");
+export const mountDrive = callable<any[], any>("mount_drive");
 
 // The event main.py sends as the state changes (it has the same name).
 const STATE_EVENT = "state_changed";

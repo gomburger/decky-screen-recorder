@@ -22,6 +22,8 @@ export const CARD = {
     borderRadius: "8px",
     boxSizing: "border-box",
 };
+// Decky's file picker, choosing a folder.
+export const FOLDER_PICKER = 1;
 export const DOT = { width: "10px", height: "10px", borderRadius: "50%", flexShrink: 0 };
 
 const LANG = pickLang(steamLocale());

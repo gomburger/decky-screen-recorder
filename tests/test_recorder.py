@@ -9,6 +9,7 @@ import functools
 import json
 import os
 import pathlib
+import random
 import shutil
 import subprocess
 import sys
@@ -232,8 +233,310 @@ class Builders(unittest.TestCase):
             self.assertFalse(main.delete_recording("../settings/x.mp4"))
             self.assertFalse(main.delete_recording(names[0]))
             self.assertEqual([item["name"] for item in main.list_recordings()], [names[1]])
+            # No cap: past 100 recordings all are listed, newest first.
+            many = [f"Recording_20261120-{i:06d}_pw.mp4" for i in range(120)]
+            for i, name in enumerate(many):
+                open(os.path.join(main.OUTPUT_DIR, name), "w").close()
+                os.utime(os.path.join(main.OUTPUT_DIR, name), (1_800_000_000 + i, 1_800_000_000 + i))
+            listed = [item["name"] for item in main.list_recordings()]
+            self.assertEqual(len(listed), 121)
+            self.assertEqual(listed[:2], [many[-1], many[-2]])
+            for name in many:
+                os.remove(os.path.join(main.OUTPUT_DIR, name))
         finally:
             main.OUTPUT_DIR, main.SETTINGS_DIR = output, settings
+            temp.cleanup()
+
+    def test_transfer_copy_and_move(self):
+        """Recordings copy or move to another folder, with free names, progress and cancel."""
+        temp = tempfile.TemporaryDirectory()
+        saved = (main.OUTPUT_DIR, main.SETTINGS_DIR, main.PREFS_FILE, main.as_user, main.same_device,
+                 main.shutil.disk_usage, main.TRANSFER_POLL_SEC)
+        main.OUTPUT_DIR = os.path.join(temp.name, "videos")
+        main.SETTINGS_DIR = os.path.join(temp.name, "settings")
+        main.PREFS_FILE = os.path.join(main.SETTINGS_DIR, "prefs.json")
+        card = os.path.join(temp.name, "card")
+        os.makedirs(main.OUTPUT_DIR)
+        os.makedirs(card)
+        main.state = main.State()
+        names = [f"Recording_20261206-12000{i}_kms.mp4" for i in range(4)]
+        for i, name in enumerate(names):
+            with open(os.path.join(main.OUTPUT_DIR, name), "wb") as handle:
+                handle.write(bytes([i]) * (1000 + i))
+            os.utime(os.path.join(main.OUTPUT_DIR, name), (1_700_000_000 + i, 1_700_000_000 + i))
+
+        async def run(names_, folder, mode):
+            error = await main.start_transfer(names_, folder, mode)
+            if not error:
+                await main.state.transfer_task
+            return error
+
+        try:
+            # Checks before starting.
+            self.assertEqual(asyncio.run(run(names[:1], card, "sync")), "transfer_invalid")
+            self.assertEqual(asyncio.run(run([], card, "copy")), "transfer_invalid")
+            self.assertEqual(asyncio.run(run(["../x.mp4"], card, "copy")), "transfer_invalid")
+            self.assertEqual(asyncio.run(run(names[:1], main.OUTPUT_DIR + "/", "copy")), "transfer_same_folder")
+            self.assertEqual(asyncio.run(run(names[:1], os.path.join(card, "none"), "copy")),
+                             "transfer_not_writable")
+            main.shutil.disk_usage = lambda _path: shutil._ntuple_diskusage(10 ** 9, 10 ** 9, 1000)
+            self.assertEqual(asyncio.run(run(names[:1], card, "copy")), "transfer_no_space")
+            # A move within the file system needs no room.
+            main.same_device = lambda _path, _folder: True
+            self.assertEqual(asyncio.run(main.check_transfer(names[:1], card, "move")),
+                             [os.path.join(main.OUTPUT_DIR, names[0])])
+            self.assertEqual(main.state.transfer, None)
+            main.shutil.disk_usage = saved[5]
+            main.same_device = saved[4]
+
+            # Copy: the original stays, mtime is kept, a taken name gets _2. The
+            # plugin call gives the job's id (the player waits on it after a move).
+            open(os.path.join(card, names[0]), "w").close()
+
+            async def through_plugin():
+                started = await main.Plugin().transfer_recordings(names[:2], card, "copy")
+                await main.state.transfer_task
+                return started["error"], started["id"]
+
+            self.assertEqual(asyncio.run(through_plugin()), ("", 1))
+            view = main.transfer_view()
+            self.assertEqual((view["mode"], view["running"], view["total"], view["done"], view["failed"],
+                              view["percent"], view["error"]), ("copy", False, 2, 2, 0, 100, ""))
+            copied = os.path.join(card, "Recording_20261206-120000_kms_2.mp4")
+            self.assertEqual(os.path.getsize(copied), 1000)
+            self.assertEqual(os.path.getmtime(copied), 1_700_000_000)
+            self.assertTrue(os.path.exists(os.path.join(main.OUTPUT_DIR, names[0])))
+            self.assertEqual([n for n in os.listdir(card) if n.endswith(".part")], [])
+            self.assertEqual(main.state.prefs["transfer_dir"], os.path.realpath(card))
+            self.assertEqual(main.snapshot()["transfer_start"], os.path.realpath(card))
+            main.state.prefs["transfer_dir"] = os.path.join(card, "gone")
+            self.assertEqual(main.transfer_start_dir(), main.OUTPUT_DIR)
+            main.state.prefs["transfer_dir"] = os.path.realpath(card)
+            with open(main.PREFS_FILE, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["transfer_dir"], os.path.realpath(card))
+            self.assertEqual(main.snapshot()["transfer"]["id"], 1)
+            self.assertEqual(main.watch_state()["transfer"]["done"], 2)
+            main.state = main.State()
+            main.load_prefs()
+            self.assertEqual(main.state.prefs["transfer_dir"], os.path.realpath(card))
+
+            # Move within the file system: renamed, cached thumbnail and last recording forgotten.
+            moved = os.path.join(main.OUTPUT_DIR, names[2])
+            jpeg, meta = main.thumb_paths(moved)
+            os.makedirs(os.path.dirname(jpeg), exist_ok=True)
+            for cached in (jpeg, meta):
+                open(cached, "w").close()
+            main.state.last_file = moved
+            self.assertEqual(asyncio.run(run(names[2:3], card, "move")), "")
+            self.assertFalse(os.path.exists(moved) or os.path.exists(jpeg) or os.path.exists(meta))
+            self.assertEqual(os.path.getsize(os.path.join(card, names[2])), 1002)
+            self.assertEqual(main.state.last_file, "")
+            self.assertEqual(main.transfer_view()["id"], 1)
+
+            # Move to another file system: copied, then the original removed.
+            main.same_device = lambda _path, _folder: False
+            self.assertEqual(asyncio.run(run(names[3:4], card, "move")), "")
+            self.assertFalse(os.path.exists(os.path.join(main.OUTPUT_DIR, names[3])))
+            self.assertEqual(os.path.getmtime(os.path.join(card, names[3])), 1_700_000_003)
+            self.assertEqual(main.state.latest_file, os.path.join(main.OUTPUT_DIR, names[1]))
+            self.assertEqual(main.transfer_view()["id"], 2)
+            self.assertEqual([item["name"] for item in main.list_recordings()], names[1::-1])
+            main.same_device = saved[4]
+
+            # Cancel: the copy in progress is stopped and its .part removed; the original stays.
+            main.TRANSFER_POLL_SEC = 0.05
+
+            def slow_cp(command):
+                if command[0] != "dd":
+                    return saved[3](command)
+                source, part = command[1].removeprefix("if="), command[2].removeprefix("of=")
+                return ["sh", "-c", 'head -c 100 "$1" > "$2"; sleep 30', "sh", source, part]
+
+            main.as_user = slow_cp
+
+            async def cancelled():
+                self.assertEqual(await main.start_transfer(names[:2], card, "copy"), "")
+                for _ in range(100):
+                    await asyncio.sleep(0.05)
+                    if main.state.transfer["current_bytes"]:
+                        break
+                view = main.transfer_view()
+                self.assertTrue(view["running"])
+                self.assertEqual(view["percent"], 100 * 100 // 2001)
+                self.assertEqual(await main.start_transfer(names[1:2], card, "copy"), "transfer_busy")
+                await main.cancel_transfer()
+                return main.transfer_view()
+
+            started = time.monotonic()
+            view = asyncio.run(cancelled())
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual((view["running"], view["cancelled"], view["done"], view["failed"], view["error"]),
+                             (False, True, 0, 0, ""))
+            self.assertEqual([n for n in os.listdir(card) if n.startswith(".")], [])
+            self.assertFalse(os.path.exists(os.path.join(card, "Recording_20261206-120000_kms_3.mp4")))
+            self.assertTrue(os.path.exists(os.path.join(main.OUTPUT_DIR, names[0])))
+            main.as_user = saved[3]
+
+            # Anything going wrong with a file fails that file; the job still ends,
+            # so the next one can start.
+            real_copy = main.copy_file
+
+            async def broken_copy(job, path, target):
+                raise RuntimeError("unexpected")
+
+            main.copy_file = broken_copy
+            try:
+                self.assertEqual(asyncio.run(run(names[:1], card, "copy")), "")
+            finally:
+                main.copy_file = real_copy
+            view = main.transfer_view()
+            self.assertEqual((view["running"], view["done"], view["failed"], view["error"]),
+                             (False, 0, 1, "transfer_failed"))
+            self.assertEqual(asyncio.run(run(names[:1], card, "copy")), "")
+            self.assertEqual(main.transfer_view()["done"], 1)
+
+            # A recording deleted between the list and the start has no size.
+            real_find = main.find_recording
+            main.find_recording = lambda name: os.path.join(main.OUTPUT_DIR, "gone.mp4")
+            try:
+                self.assertEqual(asyncio.run(run(names[:1], card, "copy")), "transfer_invalid")
+            finally:
+                main.find_recording = real_find
+        finally:
+            (main.OUTPUT_DIR, main.SETTINGS_DIR, main.PREFS_FILE, main.as_user, main.same_device,
+             main.shutil.disk_usage, main.TRANSFER_POLL_SEC) = saved
+            temp.cleanup()
+
+    def test_drive_choices(self):
+        """Mounted microSD cards and USB drives under /run/media, and where each picker starts."""
+        temp = tempfile.TemporaryDirectory()
+        saved = main.MOUNTS_FILE, main.MEDIA_ROOTS, main.USER_HOME
+        media = os.path.join(temp.name, "media") + "/"
+        card, usb, home = media + "deck/My Card", media + "deck/USB", os.path.join(temp.name, "home")
+        for folder in (card + "/Clips", usb, home + "/Videos"):
+            os.makedirs(folder)
+        main.MOUNTS_FILE = os.path.join(temp.name, "mounts")
+        main.MEDIA_ROOTS = (media,)
+        main.USER_HOME = home
+        with open(main.MOUNTS_FILE, "w", encoding="utf-8") as handle:
+            handle.write("/dev/nvme0n1p8 /home ext4 rw 0 0\n"
+                         f"/dev/sda1 {usb} exfat rw 0 0\n"
+                         f"/dev/mmcblk0p1 {card.replace(' ', chr(92) + '040')} ext4 rw 0 0\n"
+                         f"/dev/sdb1 {media}deck/Gone vfat rw 0 0\n")
+        try:
+            found = main.drive_choices(card + "/Clips")
+            self.assertEqual([(d["name"], d["kind"], d["start"]) for d in found["drives"]],
+                             [("My Card", "sd", card + "/Clips"), ("USB", "usb", usb)])
+            self.assertTrue(all(d["free"] > 0 for d in found["drives"]))
+            self.assertEqual(found["internal"]["start"], home)
+            self.assertEqual(main.drive_choices(home + "/Videos")["internal"]["start"], home + "/Videos")
+            self.assertEqual(main.drive_choices("")["drives"][0]["start"], card)
+            main.MOUNTS_FILE = os.path.join(temp.name, "none")
+            self.assertEqual(main.drive_choices(home)["drives"], [])
+        finally:
+            main.MOUNTS_FILE, main.MEDIA_ROOTS, main.USER_HOME = saved
+            temp.cleanup()
+
+    def test_mount_unmounted_drive(self):
+        """Cards and USB drives SteamOS left unmounted (exFAT and the like) are offered and mounted."""
+        devices = [
+            {"path": "/dev/mmcblk0", "name": "mmcblk0", "fstype": None, "hotplug": True, "mountpoint": None},
+            {"path": "/dev/mmcblk0p1", "name": "mmcblk0p1", "label": "CARD", "fstype": "exfat", "size": 64,
+             "hotplug": True, "mountpoint": None},
+            {"path": "/dev/sda1", "name": "sda1", "label": None, "fstype": "vfat", "size": "8", "hotplug": "1",
+             "mountpoint": None, "uuid": "1A2B-3C4D"},
+            {"path": "/dev/sdb1", "name": "sdb1", "fstype": "ext4", "hotplug": True, "mountpoint": "/run/media/deck/X"},
+            {"path": "/dev/sdc1", "name": "sdc1", "fstype": "swap", "hotplug": True, "mountpoint": None},
+            {"path": "/dev/nvme0n1p8", "name": "nvme0n1p8", "fstype": "ext4", "hotplug": False, "mountpoint": None},
+        ]
+        self.assertEqual(main.unmounted_drives(devices), [
+            {"device": "/dev/mmcblk0p1", "name": "CARD", "kind": "sd", "size": 64, "fstype": "exfat", "uuid": ""},
+            {"device": "/dev/sda1", "name": "sda1", "kind": "usb", "size": 8, "fstype": "vfat", "uuid": "1A2B-3C4D"},
+        ])
+        # The save folder's drive, by the label or (without one) the UUID udisks names its mount after.
+        offered = main.unmounted_drives(devices)
+        self.assertEqual(main.drive_for_folder("/run/media/deck/CARD/Videos", offered)["device"], "/dev/mmcblk0p1")
+        self.assertEqual(main.drive_for_folder("/run/media/CARD", offered)["device"], "/dev/mmcblk0p1")
+        self.assertEqual(main.drive_for_folder("/run/media/deck/1A2B-3C4D", offered)["device"], "/dev/sda1")
+        self.assertIsNone(main.drive_for_folder("/run/media/deck/OTHER/Videos", offered))
+        self.assertIsNone(main.drive_for_folder("/home/deck/CARD", offered))
+        self.assertEqual(main.drive_choices("", main.unmounted_drives(devices[:2]))["unmounted"][0]["name"], "CARD")
+        temp = tempfile.TemporaryDirectory()
+        saved = main.block_devices, main.udisks_mount
+        asked = []
+
+        async def listed():
+            return devices
+
+        async def mounted(name, user):
+            asked.append((name, user))
+            return temp.name
+
+        main.block_devices, main.udisks_mount = listed, mounted
+        try:
+            self.assertEqual(asyncio.run(main.mount_drive("/dev/sda1")), temp.name)
+            self.assertEqual(asked[0][0], "sda1")
+            asked.clear()
+            # Only what was offered: not a mounted, internal or made-up device.
+            for device in ("/dev/sdb1", "/dev/nvme0n1p8", "/dev/sda1; rm", ""):
+                self.assertEqual(asyncio.run(main.mount_drive(device)), "")
+            self.assertEqual(asked, [])
+            # A save folder on a drive left unmounted is mounted before recording there.
+            saved_roots = main.MEDIA_ROOTS
+            main.MEDIA_ROOTS = (temp.name + "/",)
+            try:
+                folder = os.path.join(temp.name, "deck", "CARD", "Videos")
+
+                async def mounted_card(name, user):
+                    asked.append((name, user))
+                    os.makedirs(folder)
+                    return os.path.join(temp.name, "deck", "CARD")
+
+                main.udisks_mount = mounted_card
+                self.assertTrue(asyncio.run(main.mount_save_folder(folder)))
+                self.assertEqual(asked[0][0], "mmcblk0p1")
+                self.assertFalse(asyncio.run(main.mount_save_folder(os.path.join(temp.name, "deck", "GONE"))))
+            finally:
+                main.MEDIA_ROOTS = saved_roots
+        finally:
+            main.block_devices, main.udisks_mount = saved
+            temp.cleanup()
+
+    def test_fat32_refuses_files_over_4_gib(self):
+        """FAT32 holds no file of 4 GiB: copies of larger ones do not start, and the save folder says so."""
+        temp = tempfile.TemporaryDirectory()
+        saved = (main.OUTPUT_DIR, main.SETTINGS_DIR, main.MOUNTS_FILE, main.FAT_FILE_LIMIT, main.same_device)
+        main.OUTPUT_DIR = os.path.join(temp.name, "videos")
+        main.SETTINGS_DIR = os.path.join(temp.name, "settings")
+        fat, exfat = os.path.join(temp.name, "fat"), os.path.join(temp.name, "fat", "exfat")
+        for folder in (main.OUTPUT_DIR, exfat):
+            os.makedirs(folder)
+        main.MOUNTS_FILE = os.path.join(temp.name, "mounts")
+        with open(main.MOUNTS_FILE, "w", encoding="utf-8") as handle:
+            handle.write(f"/dev/nvme0n1p8 / ext4 rw 0 0\n/dev/sda1 {fat} vfat rw 0 0\n/dev/sdb1 {exfat} exfat rw 0 0\n")
+        main.state = main.State()
+        name = "Recording_20261206-130000_kms.mp4"
+        with open(os.path.join(main.OUTPUT_DIR, name), "wb") as handle:
+            handle.write(b"x" * 2000)
+        # Sizes stand in for 4 GiB: the limit is lowered, not the file made.
+        main.FAT_FILE_LIMIT = 1000
+        try:
+            self.assertEqual(main.folder_fstype(os.path.join(fat, "Clips")), "vfat")
+            self.assertEqual(main.folder_fstype(exfat), "exfat")
+            self.assertEqual(main.folder_fstype(main.OUTPUT_DIR), "ext4")
+            # The card is another drive than the save folder (here both are in /tmp).
+            main.same_device = lambda _path, _folder: False
+            for mode in ("copy", "move"):
+                self.assertEqual(asyncio.run(main.check_transfer([name], fat, mode)), "transfer_too_large")
+            self.assertEqual(len(asyncio.run(main.check_transfer([name], exfat, "copy"))), 1)
+            # A move within the FAT drive is a rename: nothing is written.
+            main.same_device = lambda _path, _folder: True
+            self.assertEqual(len(asyncio.run(main.check_transfer([name], fat, "move"))), 1)
+            self.assertFalse(main.snapshot()["output_fat32"])
+            main.state.prefs["output_dir"] = fat
+            self.assertTrue(main.snapshot()["output_fat32"])
+        finally:
+            (main.OUTPUT_DIR, main.SETTINGS_DIR, main.MOUNTS_FILE, main.FAT_FILE_LIMIT, main.same_device) = saved
             temp.cleanup()
 
     def test_latest_recording(self):
@@ -1351,6 +1654,10 @@ gamescope.config.known_displays.panel = {
             # Narrow on HDR: no vibrancy gives them; the panel suggests HDR off.
             lit("card0-DP-1", narrow)
             self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color_warning"], "hdr_narrow")
+            # An HDR game skips that conversion: only a note about SDR layers over it.
+            props[main.HDR_APP_PROP] = "1"
+            self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color_warning"], "hdr_narrow.game")
+            props[main.HDR_APP_PROP] = "0"
             props[main.HDR_OUTPUT_PROP] = "0"
             self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color_warning"], "")
             props[main.HDR_OUTPUT_PROP] = "1"
@@ -1685,6 +1992,50 @@ gamescope.config.known_displays.panel = {
         asyncio.run(scenario())
         self.assertFalse(os.path.exists(main.RESTORE_FILE))
 
+    def test_leftover_states_in_the_list(self):
+        """The list shows each capture left behind as recovering, waiting (while
+        recording) or failed; only a failed one can be deleted, and one left
+        waiting is saved when the list opens while idle."""
+        broken = os.path.join(self.temp.name, ".rec-20261207-040000")
+        waiting = os.path.join(self.temp.name, ".rec-20261207-050000")
+        os.makedirs(broken)
+        with open(os.path.join(broken, "video.mkv"), "wb") as handle:
+            handle.write(b"not a video" * 100)
+        main.state = main.State()
+        asyncio.run(main.recover_leftovers())
+        self.assertEqual(main.state.error, "save_failed")
+        self.assertEqual(main.leftover_captures(), [
+            {"name": "Recording_20261207-040000_recovered.mp4", "folder": ".rec-20261207-040000", "status": "failed"}])
+
+        os.makedirs(waiting)
+        subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=30:d=1",
+                                             "-c:v", "libx264", "-preset", "ultrafast",
+                                             os.path.join(waiting, "video.mkv")], check=True)
+        main.state.status = "recording"
+        self.assertEqual([(item["folder"], item["status"]) for item in main.leftover_captures()],
+                         [(".rec-20261207-050000", "waiting"), (".rec-20261207-040000", "failed")])
+        plugin = main.Plugin()
+        # Only one that failed, and only a capture folder's name.
+        self.assertFalse(asyncio.run(plugin.delete_leftover(".rec-20261207-050000"))["deleted"])
+        self.assertFalse(asyncio.run(plugin.delete_leftover("../x"))["deleted"])
+        self.assertTrue(asyncio.run(plugin.delete_leftover(".rec-20261207-040000"))["deleted"])
+        self.assertFalse(os.path.exists(broken))
+        self.assertEqual(main.state.recover_failed, set())
+
+        async def idle_list():
+            main.state.status = "idle"
+            try:
+                listed = await plugin.list_recordings()
+                for _ in range(100):
+                    await asyncio.sleep(0.1)
+                    if main.state.finished:
+                        break
+                return [item["status"] for item in listed["recovering"]], [item["name"] for item in main.list_recordings()]
+            finally:
+                await main.recording_server.stop()
+
+        self.assertEqual(asyncio.run(idle_list()), (["recovering"], ["Recording_20261207-050000_recovered.mp4"]))
+
     def test_leftover_capture_is_recovered(self):
         work_dir = os.path.join(self.temp.name, ".rec-20261118-120000")
         os.makedirs(work_dir)
@@ -1698,6 +2049,55 @@ gamescope.config.known_displays.panel = {
         self.assertFalse(os.path.exists(work_dir))
         self.assertFalse(os.path.exists(empty_dir))
         self.assertEqual((main.state.status, main.state.finished), ("idle", 1))
+
+    def test_recovered_audio_drops_broken_packets(self):
+        """Garbage in a leftover capture's audio (a pulled drive) is dropped on
+        recovery, so the recording plays through instead of stopping there.
+        Audio that decodes is copied as it is."""
+        base = main.ffmpeg_base()
+
+        def leftover(stamp, broken):
+            work_dir = os.path.join(self.temp.name, f".rec-{stamp}")
+            os.makedirs(work_dir)
+            subprocess.run(synthetic_video(os.path.join(work_dir, "video.mkv"), 2000)[:-1] + ["-t", "4", os.path.join(work_dir, "video.mkv")], check=True)
+            audio = os.path.join(work_dir, "audio.mka")
+            subprocess.run(base + ["-f", "lavfi", "-i", "sine=f=440:d=4", "-ac", "2"] + main.AUDIO_ARGS + [audio], check=True)
+            if broken:
+                with open(audio, "r+b") as handle:
+                    data = bytearray(handle.read())
+                    noise = random.Random(1)
+                    for index in range(len(data) // 2, len(data) // 2 + 3000):
+                        data[index] = noise.randrange(256)
+                    handle.seek(0)
+                    handle.write(data)
+            return audio
+
+        def decode_errors(path):
+            return subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", "0:a", "-f", "null", "-"],
+                                  capture_output=True, text=True).stderr.count("Error submitting packet")
+
+        def packet_sizes(path):
+            return subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "packet=size",
+                                   "-of", "csv=p=0", path], capture_output=True, text=True, check=True).stdout.split()
+
+        broken = leftover("20261118-130000", True)
+        clean = leftover("20261118-130500", False)
+        self.assertGreater(decode_errors(broken), 0)
+        self.assertFalse(asyncio.run(main.audio_broken(clean)))
+        self.assertTrue(asyncio.run(main.audio_broken(broken)))
+        clean_sizes = packet_sizes(clean)
+        main.state = main.State()
+        asyncio.run(main.recover_leftovers())
+        recovered = os.path.join(self.temp.name, "Recording_20261118-130000_recovered.mp4")
+        self.assertTrue(os.path.exists(recovered))
+        self.assertEqual(decode_errors(recovered), 0)
+        # Copied: the same packets, but for the last one or two that -shortest cuts.
+        copied = packet_sizes(os.path.join(self.temp.name, "Recording_20261118-130500_recovered.mp4"))
+        self.assertGreaterEqual(len(copied), len(clean_sizes) - 2)
+        self.assertEqual(copied, clean_sizes[:len(copied)])
+        # A normal save copies the audio as it is, without reading it first.
+        command = main.mux_cmd("v.mkv", "a.mka", "o.mp4")
+        self.assertEqual(command[command.index("-c:a") + 1], "copy")
 
     def test_comparison_guards(self):
         """No separate recording between a comparison's steps; unloading stops the comparison."""
@@ -1734,6 +2134,282 @@ gamescope.config.known_displays.panel = {
         main.load_prefs()
         self.assertFalse(main.state.prefs["close_on_start"])
 
+    def test_list_mounts_save_folder(self):
+        """Opening the list mounts the save folder's drive; while it is still
+        missing, the thumbnails of its recordings stay."""
+        media = os.path.join(self.temp.name, "media") + "/"
+        chosen = os.path.join(media, "deck", "CARD")
+        internal = os.path.join(self.temp.name, "videos")
+        settings = main.SETTINGS_DIR
+        main.SETTINGS_DIR = os.path.join(self.temp.name, "settings")
+        self.addCleanup(setattr, main, "SETTINGS_DIR", settings)
+        self.addCleanup(setattr, main, "MEDIA_ROOTS", main.MEDIA_ROOTS)
+        self.addCleanup(setattr, main, "mount_save_folder", main.mount_save_folder)
+        main.MEDIA_ROOTS = (media,)
+        os.makedirs(main.thumb_dir())
+        thumb = os.path.join(main.thumb_dir(), "kept.jpg")
+        open(thumb, "wb").close()
+        mounted = []
+        drive_in = [False]
+
+        async def mount_save_folder(folder):
+            mounted.append(folder)
+            if drive_in[0]:
+                os.makedirs(folder)
+                subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=30:d=1",
+                                                     "-c:v", "libx264", "-preset", "ultrafast",
+                                                     os.path.join(folder, "Recording_20261207-020000_kms.mp4")], check=True)
+                # A capture cut off when the drive was pulled out.
+                leftover = os.path.join(folder, ".rec-20261207-030000")
+                os.makedirs(leftover)
+                subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=30:d=1",
+                                                     "-c:v", "libx264", "-preset", "ultrafast",
+                                                     os.path.join(leftover, "video.mkv")], check=True)
+            return drive_in[0]
+
+        main.mount_save_folder = mount_save_folder
+
+        async def scenario():
+            main.state = main.State()
+            main.state.prefs["output_dir"] = chosen
+            plugin = main.Plugin()
+            try:
+                missing = (await plugin.list_recordings())["items"]
+                kept = os.path.exists(thumb)
+                drive_in[0] = True
+                # The list opens at once; the capture left there shows as being
+                # recovered, then comes in as its recording.
+                first = await plugin.list_recordings()
+                listed = ([item["name"] for item in first["items"]], [item["name"] for item in first["recovering"]])
+                for _ in range(100):
+                    await asyncio.sleep(0.1)
+                    if main.state.finished:
+                        break
+                after = await plugin.list_recordings()
+                recovered = ([item["name"] for item in after["items"]], after["recovering"])
+                # On the internal drive nothing is mounted.
+                os.makedirs(internal)
+                main.state.prefs["output_dir"] = internal
+                await plugin.list_recordings()
+                return missing, kept, listed, recovered
+            finally:
+                await main.recording_server.stop()
+
+        self.assertEqual(asyncio.run(scenario()), (
+            [], True,
+            (["Recording_20261207-020000_kms.mp4"], ["Recording_20261207-030000_recovered.mp4"]),
+            (["Recording_20261207-030000_recovered.mp4", "Recording_20261207-020000_kms.mp4"], [])))
+        self.assertEqual(mounted, [chosen, chosen])
+        # Pruned once the folder was there: the stale thumbnail went.
+        self.assertFalse(os.path.exists(thumb))
+
+    def test_start_on_a_pulled_drive_still_mounted(self):
+        """The save folder is there but its drive is not (its mount outlasts it
+        for a moment): the recording does not start, and the drive is looked for."""
+        chosen = os.path.join(self.temp.name, "card")
+        os.makedirs(chosen)
+        self.addCleanup(setattr, main, "MOUNTS_FILE", main.MOUNTS_FILE)
+        self.addCleanup(setattr, main, "mount_save_folder", main.mount_save_folder)
+        main.MOUNTS_FILE = os.path.join(self.temp.name, "mounts")
+        with open(main.MOUNTS_FILE, "w", encoding="utf-8") as handle:
+            handle.write(f"/dev/nvme0n1p8 / ext4 rw 0 0\n/dev/sdz9 {chosen} exfat rw 0 0\n")
+        looked = []
+
+        async def mount_save_folder(folder):
+            looked.append(folder)
+            return False
+
+        main.mount_save_folder = mount_save_folder
+        main.state = main.State()
+        main.state.prefs["output_dir"] = chosen
+        asyncio.run(main.start_recording())
+        self.assertEqual((main.state.status, main.state.error), ("idle", "output_missing"))
+        self.assertEqual(looked, [chosen])
+        self.assertEqual(os.listdir(chosen), [])
+
+        # Pulled out just after that check: the capture's first file finds its
+        # folder gone with the mount. Told as the missing drive, not the file error.
+        media = os.path.join(self.temp.name, "media") + "/"
+        card = os.path.join(media, "deck", "CARD")
+        os.makedirs(card)
+        self.addCleanup(setattr, main, "MEDIA_ROOTS", main.MEDIA_ROOTS)
+        self.addCleanup(setattr, main, "start_capture", main.start_capture)
+        main.MEDIA_ROOTS = (media,)
+        with open(main.MOUNTS_FILE, "w", encoding="utf-8") as handle:
+            handle.write("/dev/nvme0n1p8 / ext4 rw 0 0\n")
+
+        async def start_capture(method, work_dir, *args, **kwargs):
+            shutil.rmtree(card)
+            open(os.path.join(work_dir, "audio.log"), "ab")
+
+        main.start_capture = start_capture
+        main.state = main.State()
+        main.state.prefs["output_dir"] = card
+        asyncio.run(main.start_recording())
+        self.assertEqual((main.state.status, main.state.error, main.state.error_detail), ("idle", "output_missing", card))
+
+    def test_remount_after_drive_removed(self):
+        """Mount Again mounts the save folder's drive and saves what was left there;
+        without the drive the error says it was not found."""
+        media = os.path.join(self.temp.name, "media") + "/"
+        chosen = os.path.join(media, "deck", "CARD")
+        self.addCleanup(setattr, main, "MEDIA_ROOTS", main.MEDIA_ROOTS)
+        main.MEDIA_ROOTS = (media,)
+        mounted = []
+
+        async def mount_save_folder(folder, drive_in):
+            mounted.append(folder)
+            if drive_in:
+                os.makedirs(os.path.join(folder, ".rec-20261207-010000"))
+                subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=30:d=1",
+                                                     "-c:v", "libx264", "-preset", "ultrafast",
+                                                     os.path.join(folder, ".rec-20261207-010000", "video.mkv")], check=True)
+            return drive_in
+
+        saved = main.mount_save_folder
+        self.addCleanup(setattr, main, "mount_save_folder", saved)
+
+        async def scenario():
+            main.state = main.State()
+            main.state.prefs["output_dir"] = chosen
+            main.state.output_present = False
+            main.fail("drive_removed", chosen)
+            # Not plugged in yet.
+            main.mount_save_folder = lambda folder: mount_save_folder(folder, False)
+            first = (await main.Plugin().remount_save_folder())["error"]
+            main.mount_save_folder = lambda folder: mount_save_folder(folder, True)
+            second = (await main.Plugin().remount_save_folder())["error"]
+            for _ in range(100):
+                await asyncio.sleep(0.1)
+                if main.state.finished:
+                    break
+            # Already there: nothing to mount, the error just goes.
+            main.fail("output_missing", chosen)
+            third = await main.Plugin().remount_save_folder()
+            return first, second, main.state.finished, third["error"], third["output_removable"]
+
+        self.assertEqual(asyncio.run(scenario()), ("remount_failed", "", 1, "", True))
+        self.assertEqual(mounted, [chosen, chosen])
+        self.assertTrue(os.path.exists(os.path.join(chosen, "Recording_20261207-010000_recovered.mp4")))
+
+    def test_drive_pulled_out_while_recording(self):
+        """The save folder's drive goes away mid-recording: it stops at once, with its own error."""
+        chosen = os.path.join(self.temp.name, "card")
+        os.makedirs(chosen)
+        saved_mounts = main.MOUNTS_FILE
+        main.MOUNTS_FILE = os.path.join(self.temp.name, "mounts")
+        self.addCleanup(setattr, main, "MOUNTS_FILE", saved_mounts)
+        with open(main.MOUNTS_FILE, "w", encoding="utf-8") as handle:
+            handle.write(f"/dev/nvme0n1p8 / ext4 rw 0 0\n/dev/sdz9 {chosen} exfat rw 0 0\n")
+        # The folder is there, its device is not: pulled out, not yet unmounted.
+        self.assertTrue(main.drive_gone(chosen))
+        self.assertFalse(main.drive_gone(self.temp.name))
+
+        async def scenario():
+            main.state = main.State()
+            main.state.prefs["output_dir"] = chosen
+            with open(main.MOUNTS_FILE, "w", encoding="utf-8") as handle:
+                handle.write("/dev/nvme0n1p8 / ext4 rw 0 0\n")
+            await main.start_recording()
+            self.assertEqual(main.state.status, "recording")
+            work_dir = main.state.work_dir
+            await asyncio.sleep(1)
+            shutil.rmtree(chosen)
+            for _ in range(50):
+                await asyncio.sleep(0.1)
+                if main.state.status == "idle":
+                    break
+            return main.state.status, main.state.error, main.state.finished, main.state.error_detail == work_dir
+
+        self.assertEqual(asyncio.run(scenario()), ("idle", "drive_removed", 0, True))
+        self.assertEqual(self.composite, [True, False])
+
+        # Plugged in again: the next state the panel reads saves what was left there.
+        async def back():
+            self.assertEqual(main.state.output_present, False)
+            main.notice_save_folder_back()
+            self.assertEqual(main.state.output_present, False)
+            leftover = os.path.join(chosen, ".rec-20261206-140000")
+            os.makedirs(leftover)
+            subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=30:d=1",
+                                                 "-c:v", "libx264", "-preset", "ultrafast",
+                                                 os.path.join(leftover, "video.mkv")], check=True)
+            await main.Plugin().get_state()
+            self.assertTrue(main.state.output_present)
+            for _ in range(100):
+                await asyncio.sleep(0.1)
+                if main.state.finished:
+                    break
+            # Once: present stays True, and the next state starts nothing.
+            main.notice_save_folder_back()
+            return main.state.finished, os.path.basename(main.state.last_file), os.path.exists(leftover)
+
+        self.assertEqual(asyncio.run(back()), (1, "Recording_20261206-140000_recovered.mp4", False))
+
+    def test_pulled_drive_is_told_not_the_sound(self):
+        """The sound stops a moment before the drive's device goes: only the drive is told of."""
+        saved = main.drive_gone
+        self.addCleanup(setattr, main, "drive_gone", saved)
+        checks = []
+
+        def gone(_folder):
+            # Not yet at the first look after the sound stopped; gone at the next.
+            if main.state.audio is None or main.state.audio.returncode is None:
+                return False
+            checks.append(1)
+            return len(checks) > 1
+
+        async def scenario():
+            main.state = main.State()
+            main.drive_gone = gone
+            await main.start_recording()
+            self.assertEqual(main.state.status, "recording")
+            main.state.audio.kill()
+            for _ in range(50):
+                await asyncio.sleep(0.1)
+                if main.state.status == "idle":
+                    break
+            return main.state.status, main.state.error, main.state.error_count
+
+        self.assertEqual(asyncio.run(scenario()), ("idle", "drive_removed", 1))
+
+    def test_capture_on_a_drive_is_written_through(self):
+        """On a card or USB drive the capture folder is synced at the start and every few seconds."""
+        chosen = os.path.join(self.temp.name, "media", "deck", "STICK")
+        os.makedirs(chosen)
+        saved = main.MEDIA_ROOTS, main.SYNC_EVERY_SEC, main.sync_capture
+        self.addCleanup(lambda: setattr(main, "MEDIA_ROOTS", saved[0]) or setattr(main, "SYNC_EVERY_SEC", saved[1])
+                        or setattr(main, "sync_capture", saved[2]))
+        main.MEDIA_ROOTS = (os.path.join(self.temp.name, "media") + "/",)
+        main.SYNC_EVERY_SEC = 1
+        synced = []
+
+        def counted(work_dir):
+            synced.append(work_dir)
+            saved[2](work_dir)
+
+        main.sync_capture = counted
+
+        async def scenario(folder):
+            synced.clear()
+            main.state = main.State()
+            main.state.prefs["output_dir"] = folder
+            await main.start_recording()
+            self.assertEqual(main.state.status, "recording")
+            work_dir = main.state.work_dir
+            await asyncio.sleep(2.5)
+            await main.finish_recording()
+            return len(synced), set(synced) <= {work_dir}
+
+        count, same = asyncio.run(scenario(chosen))
+        self.assertTrue(same)
+        # Once at the start, then about once a second here.
+        self.assertGreaterEqual(count, 3)
+        # The internal drive is left to the kernel.
+        inside = os.path.join(self.temp.name, "inside")
+        os.makedirs(inside)
+        self.assertEqual(asyncio.run(scenario(inside))[0], 0)
+
     def test_custom_save_folder(self):
         """Recordings go to the chosen folder; a bad or missing folder is refused, never created."""
         chosen = os.path.join(self.temp.name, "card")
@@ -1767,7 +2443,7 @@ gamescope.config.known_displays.panel = {
             shutil.rmtree(chosen)
             main.state.error = ""
             self.assertEqual(asyncio.run(record()), "idle")
-            self.assertEqual(main.state.error, "start_failed")
+            self.assertEqual(main.state.error, "output_missing")
             self.assertFalse(os.path.exists(chosen))
 
             # Back to the default folder.

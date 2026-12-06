@@ -29,6 +29,7 @@ const definePlugin = (fn) => {
 // Layer 2: the calls main.py answers, through @decky/api.
 const getState = callable("get_state");
 const clearError = callable("clear_error");
+const remountSaveFolder = callable("remount_save_folder");
 const retryRgb10 = callable("retry_rgb10");
 const setMethod = callable("set_method");
 const setQuality = callable("set_quality");
@@ -47,7 +48,12 @@ const stopRecording = callable("stop");
 const startComparison = callable("compare");
 const setOutputDir = callable("set_output_dir");
 const listRecordings = callable("list_recordings");
+const deleteLeftover = callable("delete_leftover");
 const deleteRecording = callable("delete_recording");
+const transferRecordings = callable("transfer_recordings");
+const cancelTransfer = callable("cancel_transfer");
+const listDrives = callable("list_drives");
+const mountDrive = callable("mount_drive");
 // The event main.py sends as the state changes (it has the same name).
 const STATE_EVENT = "state_changed";
 // Decky's API 1 has no events: there, everything is asked for on timers. Where it
@@ -120,6 +126,53 @@ function videoLabel(info) {
     if (info?.fps > 0)
         parts.push(`${Math.round(info.fps)} FPS`);
     return parts.join(" · ");
+}
+// The line for a copy or move that runs, as a string key and its values; null
+// when none runs. index counts from 1 and stops at total.
+function transferLine(view) {
+    if (!view?.running)
+        return null;
+    const total = view.total ?? 0;
+    return {
+        key: `transfer.${view.mode === "move" ? "move" : "copy"}.running`,
+        values: { index: Math.min((view.index ?? 0) + 1, total), total, percent: view.percent ?? 0 },
+    };
+}
+// The list shows this many recordings at a time; the player steps through all.
+const PAGE_SIZE = 100;
+function pageCount(total) {
+    return Math.max(1, Math.ceil(total / PAGE_SIZE));
+}
+// A page that is there: after deletes or a move the last one can be gone.
+function clampPage(page, total) {
+    return Math.min(Math.max(page, 0), pageCount(total) - 1);
+}
+// The selection with all of page added, or, when all of it was in, taken out;
+// the other pages' selection stays.
+function togglePage(selected, page) {
+    const next = new Set(selected);
+    const all = page.length > 0 && page.every((name) => next.has(name));
+    for (const name of page) {
+        if (all)
+            next.delete(name);
+        else
+            next.add(name);
+    }
+    return next;
+}
+// The selected names in the list's order (newest first), leaving out any no
+// longer in it.
+function selectedNames(items, selected) {
+    return items.map((item) => item.name).filter((name) => selected.has(name));
+}
+// The selection with name added, or taken out when it was in.
+function toggleSelected(selected, name) {
+    const next = new Set(selected);
+    if (next.has(name))
+        next.delete(name);
+    else
+        next.add(name);
+    return next;
 }
 function durationLabel(seconds) {
     if (!(seconds > 0))
@@ -211,6 +264,20 @@ function readVarintFields(data) {
     }
     return fields;
 }
+// A damaged stretch of a recording (a capture recovered from a pulled-out drive)
+// stops the browser's player for good with a decode error. The player loads the
+// file again past the spot: 1 s on, then twice as far each time it fails again
+// before getting beyond its last skip, as the browser can go back to a broken
+// packet seconds before the point asked for. null: give up and show the error.
+const SKIP_TRIES = 5;
+function skipPast(at, duration, last) {
+    const again = !!last && at <= last.target + 1;
+    const tries = again ? last.tries + 1 : 1;
+    const target = (again ? Math.max(at, last.target) : at) + 2 ** (tries - 1);
+    if (tries > SKIP_TRIES || !Number.isFinite(duration) || target >= duration)
+        return null;
+    return { target, tries };
+}
 
 // Layer 3: where the plugin reaches into Steam beyond Decky's public API, and what
 // happens when a Steam update breaks each: the place to look first after one.
@@ -236,7 +303,7 @@ function readVarintFields(data) {
 //
 // Steam's DOM
 // - The dialog around the player and the list: its scrolling ancestor and the
-//   DialogContent class, 660 px wide (fitPlayerDialog): Steam's own size and padding.
+//   DialogContent class, 660 px wide (fitPlayerDialog, narrowDialog): Steam's own size and padding.
 // - .deckyFilePicker and .Panel in Decky's folder picker (fitFilePicker): the picker
 //   keeps its height, and on Deck's screen its top and bottom may be cut off.
 // - findSP()'s page (guardOpenEcho in focus.ts; panel.ts; test-pattern.ts;
@@ -396,6 +463,18 @@ let playerFrame = 153;
 // `frameOf(dialog)` measures the dialog outside the video box; without it, the
 // player's last measure is used. Returns the box's height and an undo, or null.
 // Called from a layout effect, so the wider dialog is the first one painted.
+// A short modal (the player's options) narrower than Steam's 660 px, until the
+// function it returns puts the width back.
+function narrowDialog(inner, width) {
+    let dialog = inner;
+    while (dialog && !dialog.classList?.contains("DialogContent"))
+        dialog = dialog.parentElement;
+    if (!dialog)
+        return undefined;
+    const saved = dialog.style.width;
+    dialog.style.width = `${width}px`;
+    return () => { dialog.style.width = saved; };
+}
 function fitPlayerDialog(inner, frameOf) {
     let scroller = inner;
     while (scroller && scroller.ownerDocument.defaultView.getComputedStyle(scroller).overflowY !== "auto") {
@@ -498,6 +577,7 @@ const STRINGS = {
         "original.note.hdr": "While recording, keeps SDR colors as they are in the HDR output (color vibrancy 0), uses the native color temperature and turns off night mode. The screen looks paler meanwhile",
         "original.note.hdr.plain": "While recording, keeps SDR colors as they are in the HDR output (color vibrancy 0), uses the native color temperature and turns off night mode",
         "original.warn.hdr_narrow": "On this monitor, SDR content (non-HDR games, Steam UI) records in different colors while HDR is on. Turn off HDR to record original colors",
+        "original.warn.hdr_narrow.game": "This HDR game records in its original colors. Only SDR layers over it, such as the Steam overlay and notifications, record in different colors on this monitor",
         "original.warn.open": "Open HDR Settings",
         "hdr.plain": "uncalibrated",
         "hdr.external": "HDR10 display",
@@ -532,14 +612,63 @@ const STRINGS = {
         "last": "Last recording",
         "folder.change": "Change Save Folder",
         "folder.default": "Use Default Folder",
+        "folder.fat32": "FAT32: recordings over 4 GB cannot be saved here",
         "recordings": "Recordings",
         "recordings.empty": "No recordings in the save folder yet",
+        "recovering": "Recovering…",
+        "recovering.waiting": "Waiting to recover",
+        "recovering.failed": "Could not recover",
+        "recovering.delete.title": "Delete this recording?",
+        "recovering.delete.body": "It could not be recovered. What was recorded is deleted.",
         "player.hint": "A Play/Pause · ◀ ▶ 5 Seconds · L1/R1 Previous/Next · Y Full Screen · B Back",
         "player.fullscreen": "Full Screen",
         "player.error": "Could not play this recording",
+        "player.skipped": "Skipped a damaged part of this recording",
         "delete": "Delete",
         "delete.title": "Delete this recording?",
         "delete.body": "{name} will be deleted from the device. This cannot be undone.",
+        "delete.many.title": "Delete {count} recordings?",
+        "delete.many.body": "They will be deleted from the device. This cannot be undone.",
+        "copy": "Copy",
+        "move": "Move",
+        "select": "Select",
+        "select.count": "{count} selected",
+        "select.all": "Select All",
+        "page.prev": "Previous Page",
+        "page.next": "Next Page",
+        "page.hint": "L1/R1 Previous/Next Page · {page} / {pages}",
+        "page.count": "{page} / {pages}",
+        "play": "Play",
+        "options": "Options",
+        "ok": "OK",
+        "drive.title": "Choose a Drive",
+        "drive.internal": "Internal Drive",
+        "drive.sd": "microSD Card",
+        "drive.usb": "USB Drive",
+        "drive.none": "No microSD card or USB drive is connected",
+        "drive.unmounted": "Not mounted · {fstype}",
+        "drive.mounting": "Mounting…",
+        "drive.mount_failed": "Could not mount this drive",
+        "transfer.copy.title": "Copying",
+        "transfer.move.title": "Moving",
+        "transfer.copy.done": "Copy Complete",
+        "transfer.move.done": "Move Complete",
+        "transfer.copy.cancelled": "Copy Cancelled",
+        "transfer.move.cancelled": "Move Cancelled",
+        "transfer.failed": "Copy or Move Problem",
+        "transfer.count": "{done} of {total} done",
+        "transfer.failed.count": "{failed} of {total} could not be copied or moved",
+        "transfer.folder": "To {folder}",
+        "transfer.hide": "Close",
+        "transfer.copy.running": "Copying {index}/{total} · {percent}%",
+        "transfer.move.running": "Moving {index}/{total} · {percent}%",
+        "transfer.cancel": "Cancel",
+        "err.transfer_invalid": "Those recordings are no longer there",
+        "err.transfer_busy": "Another copy or move is still running",
+        "err.transfer_same_folder": "Choose a folder other than the save folder",
+        "err.transfer_not_writable": "Can't write to that folder",
+        "err.transfer_no_space": "Not enough free space in that folder",
+        "err.transfer_too_large": "Recordings over 4 GB cannot be copied or moved to a FAT32 drive",
         "err.output_invalid": "Can't save to that folder",
         "section.tools": "Tools",
         "compare": "Compare PipeWire and KMS",
@@ -551,10 +680,14 @@ const STRINGS = {
         "err.kms_no_frames": "KMS capture got no picture from this display. Try PipeWire.",
         "err.capture_stopped": "Recording stopped unexpectedly. The part captured so far was saved.",
         "err.save_failed": "Could not save the recording",
+        "err.output_missing": "The save folder's drive was not found. Check that it is connected",
+        "err.drive_removed": "The save folder's drive was disconnected, so recording stopped. Connect it again to save what was recorded",
+        "err.remount_failed": "The save folder's drive was not found. Connect it and try again",
         "err.audio_stopped": "Game audio recording stopped. The video continues without it.",
         "err.mic_stopped": "Microphone recording stopped. The video continues without it.",
         "err.mic_missing": "No microphone was found. Recording without it.",
         "dismiss": "Dismiss",
+        "remount": "Mount Again",
         "toast.saved": "Recording saved",
         "toast.failed": "Recording problem",
         "toast.compared": "Comparison saved",
@@ -587,6 +720,7 @@ const STRINGS = {
         "original.note.hdr": "녹화 중에만 HDR 출력의 SDR 색을 원래 색 그대로(채도 0) 맞추고, 색온도를 기본으로 바꾸며 야간 모드를 끕니다. 그동안 화면 색이 흐려 보입니다",
         "original.note.hdr.plain": "녹화 중에만 HDR 출력의 SDR 색을 원래 색 그대로(채도 0) 맞추고, 색온도를 기본으로 바꾸며 야간 모드를 끕니다",
         "original.warn.hdr_narrow": "이 모니터는 HDR을 켜면 SDR 화면(HDR이 아닌 게임, Steam UI)이 원본과 다른 색으로 녹화됩니다. 원본 색으로 녹화하려면 HDR을 끄세요",
+        "original.warn.hdr_narrow.game": "HDR 게임 화면은 원본 색으로 녹화됩니다. 이 모니터에서는 그 위의 Steam 오버레이와 알림 같은 SDR 화면만 다른 색으로 녹화됩니다",
         "original.warn.open": "HDR 설정 열기",
         "hdr.plain": "보정 없음",
         "hdr.external": "HDR10 화면",
@@ -621,14 +755,63 @@ const STRINGS = {
         "last": "최근 녹화",
         "folder.change": "저장 위치 변경",
         "folder.default": "기본 위치로 되돌리기",
+        "folder.fat32": "FAT32: 4GB가 넘는 녹화는 저장되지 않습니다",
         "recordings": "녹화 목록",
         "recordings.empty": "저장 위치에 녹화가 아직 없습니다",
+        "recovering": "복구 중…",
+        "recovering.waiting": "복구 대기",
+        "recovering.failed": "복구 실패",
+        "recovering.delete.title": "이 녹화를 삭제할까요?",
+        "recovering.delete.body": "복구하지 못한 녹화입니다. 녹화된 내용이 삭제됩니다.",
         "player.hint": "A 재생/일시정지 · ◀ ▶ 5초 이동 · L1/R1 이전/다음 · Y 전체 화면 · B 뒤로",
         "player.fullscreen": "전체 화면",
         "player.error": "이 녹화를 재생하지 못했습니다",
+        "player.skipped": "이 녹화의 손상된 부분을 건너뛰었습니다",
         "delete": "삭제",
         "delete.title": "이 녹화를 삭제할까요?",
         "delete.body": "{name}을(를) 기기에서 삭제합니다. 되돌릴 수 없습니다.",
+        "delete.many.title": "녹화 {count}개를 삭제할까요?",
+        "delete.many.body": "기기에서 삭제합니다. 되돌릴 수 없습니다.",
+        "copy": "복사",
+        "move": "이동",
+        "select": "선택",
+        "select.count": "{count}개 선택",
+        "select.all": "모두 선택",
+        "page.prev": "이전 페이지",
+        "page.next": "다음 페이지",
+        "page.hint": "L1/R1 이전/다음 페이지 · {page} / {pages}",
+        "page.count": "{page} / {pages}",
+        "play": "재생",
+        "options": "옵션",
+        "ok": "확인",
+        "drive.title": "드라이브 선택",
+        "drive.internal": "내장 드라이브",
+        "drive.sd": "microSD 카드",
+        "drive.usb": "USB 드라이브",
+        "drive.none": "연결된 microSD 카드나 USB 드라이브가 없습니다",
+        "drive.unmounted": "마운트 안 됨 · {fstype}",
+        "drive.mounting": "마운트하는 중…",
+        "drive.mount_failed": "이 드라이브를 마운트하지 못했습니다",
+        "transfer.copy.title": "복사 중",
+        "transfer.move.title": "이동 중",
+        "transfer.copy.done": "복사 완료",
+        "transfer.move.done": "이동 완료",
+        "transfer.copy.cancelled": "복사 취소됨",
+        "transfer.move.cancelled": "이동 취소됨",
+        "transfer.failed": "복사·이동 문제 발생",
+        "transfer.count": "{total}개 중 {done}개 완료",
+        "transfer.failed.count": "{total}개 중 {failed}개를 복사하거나 이동하지 못했습니다",
+        "transfer.folder": "대상: {folder}",
+        "transfer.hide": "닫기",
+        "transfer.copy.running": "복사 중 {index}/{total} · {percent}%",
+        "transfer.move.running": "이동 중 {index}/{total} · {percent}%",
+        "transfer.cancel": "취소",
+        "err.transfer_invalid": "그 녹화가 더 이상 없습니다",
+        "err.transfer_busy": "다른 복사나 이동이 아직 진행 중입니다",
+        "err.transfer_same_folder": "저장 위치가 아닌 다른 폴더를 고르세요",
+        "err.transfer_not_writable": "그 폴더에는 쓸 수 없습니다",
+        "err.transfer_no_space": "그 폴더에 남은 공간이 부족합니다",
+        "err.transfer_too_large": "FAT32 드라이브에는 4GB가 넘는 녹화를 복사하거나 이동할 수 없습니다",
         "err.output_invalid": "그 폴더에는 저장할 수 없습니다",
         "section.tools": "도구",
         "compare": "PipeWire·KMS 비교 녹화",
@@ -640,10 +823,14 @@ const STRINGS = {
         "err.kms_no_frames": "KMS 캡처가 이 화면의 영상을 받지 못했습니다. PipeWire로 녹화해 보세요.",
         "err.capture_stopped": "녹화가 예기치 않게 중단되었습니다. 그때까지 녹화된 부분은 저장했습니다.",
         "err.save_failed": "녹화를 저장하지 못했습니다",
+        "err.output_missing": "저장 위치 드라이브를 찾을 수 없습니다. 연결되어 있는지 확인하세요",
+        "err.drive_removed": "저장 위치 드라이브 연결이 끊겨 녹화가 중단되었습니다. 다시 연결하면 그때까지 녹화된 부분을 저장합니다",
+        "err.remount_failed": "저장 위치 드라이브를 찾지 못했습니다. 드라이브를 연결한 뒤 다시 시도하세요",
         "err.audio_stopped": "게임 소리 녹음이 중단되었습니다. 영상은 계속 녹화합니다.",
         "err.mic_stopped": "마이크 녹음이 중단되었습니다. 영상은 계속 녹화합니다.",
         "err.mic_missing": "마이크를 찾지 못했습니다. 마이크 없이 녹화합니다.",
         "dismiss": "닫기",
+        "remount": "다시 마운트",
         "toast.saved": "녹화 저장 완료",
         "toast.failed": "녹화 문제 발생",
         "toast.compared": "비교 녹화 저장 완료",
@@ -670,6 +857,8 @@ const CARD = {
     borderRadius: "8px",
     boxSizing: "border-box",
 };
+// Decky's file picker, choosing a folder.
+const FOLDER_PICKER = 1;
 const DOT = { width: "10px", height: "10px", borderRadius: "50%", flexShrink: 0 };
 const LANG = pickLang(steamLocale());
 function t(key, values) {
@@ -919,11 +1108,12 @@ function Slot({ id, menu, children }) {
     return h("div", { ref: (element) => { slotElements[id] = element; }, onClickCapture }, children);
 }
 
-// Layer 6: the player and the delete confirmation.
-
+// Layer 6: the player, the delete confirmation, and copying or moving recordings.
 // Recording list and player. The backend serves the files on 127.0.0.1 (Steam's
 // pages cannot open local files); Steam's browser engine plays the H.264/AAC MP4s.
 const SEEK_SECONDS = 5;
+// HTMLMediaElement's MediaError.MEDIA_ERR_DECODE.
+const MEDIA_ERR_DECODE = 3;
 // Asks first; resolves with the remaining items once the file is gone.
 function confirmDelete(item, onDeleted) {
     guardOpenEcho();
@@ -934,10 +1124,151 @@ function confirmDelete(item, onDeleted) {
         onOK: () => deleteRecording(item.name).then((result) => onDeleted(result?.items)).catch(() => { }),
     }));
 }
+const FSTYPE_NAMES = { exfat: "exFAT", vfat: "FAT32", ntfs: "NTFS", ntfs3: "NTFS" };
+const gb = (bytes) => (bytes / 1024 ** 3).toFixed(1);
+// The drives to pick a folder on: the internal one, then each microSD card or
+// USB drive, whose top is hard to find by browsing from the home folder. Game
+// mode mounts only ext4 ones; the others (exFAT and the like) are mounted here
+// when picked.
+function DriveModal({ drives, onPick, closeModal }) {
+    SP_REACT.useEffect(markModalShown, []);
+    const [mounting, setMounting] = SP_REACT.useState("");
+    const [notice, setNotice] = SP_REACT.useState("");
+    const choose = (start) => {
+        onPick(start);
+        closeModal?.();
+    };
+    const mount = (drive) => {
+        if (mounting)
+            return;
+        setMounting(drive.device);
+        setNotice("");
+        mountDrive(drive.device).then((result) => {
+            if (result?.path)
+                choose(result.path);
+            else
+                setNotice(t("drive.mount_failed"));
+        }).catch(() => setNotice(t("drive.mount_failed"))).finally(() => setMounting(""));
+    };
+    const button = (label, side, onClick) => h(DFL.DialogButton, {
+        style: { display: "flex", justifyContent: "space-between", gap: "12px", marginBottom: "8px" },
+        disabled: !!mounting,
+        onClick,
+    }, h("span", null, label), side ? h("span", { style: { color: "#8b929a" } }, side) : null);
+    const free = (bytes) => (bytes !== null && bytes !== undefined ? t("free", { gb: gb(bytes) }) : "");
+    const unmounted = drives.unmounted ?? [];
+    return h(DFL.ModalRoot, { closeModal }, h("div", { className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("drive.title")), h(DFL.Focusable, { "flow-children": "column" }, button(t("drive.internal"), free(drives.internal?.free), () => choose(drives.internal?.start)), ...(drives.drives ?? []).map((drive) => button(`${t(`drive.${drive.kind}`)} · ${drive.name}`, free(drive.free), () => choose(drive.start))), ...unmounted.map((drive) => button(`${t(`drive.${drive.kind}`)} · ${drive.name}`, mounting === drive.device ? t("drive.mounting") : t("drive.unmounted", { fstype: FSTYPE_NAMES[drive.fstype] ?? String(drive.fstype).toUpperCase() }), () => mount(drive)))), notice ? h("div", { style: { ...NOTE, color: ERROR_COLOR } }, notice)
+        : drives.drives?.length || unmounted.length ? null : h("div", { style: NOTE }, t("drive.none")));
+}
+// Asks for the drive, then opens Decky's folder picker on it: on the last folder
+// when that is on the drive, else at its top. Resolves with the folder, or null
+// when either was closed.
+function pickFolder(start) {
+    if (!openFilePicker)
+        return Promise.resolve(null);
+    return listDrives(start).then((drives) => new Promise((resolve) => {
+        let picked = false;
+        guardOpenEcho();
+        DFL.showModal(h(DriveModal, {
+            drives,
+            onPick: (from) => {
+                picked = true;
+                guardOpenEcho();
+                fitFilePicker(openFilePicker(FOLDER_PICKER, from, false, true))
+                    .then((result) => resolve(result?.realpath || result?.path || null))
+                    .catch(() => resolve(null));
+            },
+        }), undefined, { fnOnClose: () => { if (!picked)
+                resolve(null); } });
+    })).catch(() => null);
+}
+// Picks a folder and copies or moves names there in the background, showing
+// its progress. Resolves with the job's id and "" when it started, why it did
+// not, or null when no folder was picked.
+function chooseTransfer(names, mode, start) {
+    if (!names.length)
+        return Promise.resolve(null);
+    return pickFolder(start).then((folder) => {
+        if (!folder)
+            return null;
+        return transferRecordings(names, folder, mode).then((result) => {
+            const error = result?.error ?? "";
+            if (!error) {
+                guardOpenEcho();
+                DFL.showModal(h(TransferModal, null));
+            }
+            return { error, id: result?.id ?? undefined };
+        });
+    }).catch(() => null);
+}
+// The running copy or move, then how it ended. B or Close leaves it running in
+// the background, where the panel's status card still shows it.
+function TransferModal({ closeModal }) {
+    SP_REACT.useEffect(markModalShown, []);
+    const state = useTransferState();
+    const job = state?.transfer;
+    if (!job)
+        return h(DFL.ModalRoot, { closeModal }, h("div", { style: NOTE }, t("status.loading")));
+    const line = transferLine(job);
+    const percent = job.running ? job.percent : (job.cancelled || job.failed ? job.percent : 100);
+    const title = job.running ? t(`transfer.${job.mode}.title`)
+        : job.failed ? t("transfer.failed") : job.cancelled ? t(`transfer.${job.mode}.cancelled`) : t(`transfer.${job.mode}.done`);
+    const detail = job.running ? t(line.key, line.values)
+        : job.failed ? t("transfer.failed.count", { failed: job.failed, total: job.total })
+            : t("transfer.count", { done: job.done, total: job.total });
+    return h(DFL.ModalRoot, { closeModal }, h("div", { className: DFL.staticClasses.Title, style: MODAL_TITLE }, title), h("div", { style: { ...NOTE, fontVariantNumeric: "tabular-nums", color: job.failed && !job.running ? ERROR_COLOR : NOTE.color } }, detail), h("div", { style: { height: "8px", borderRadius: "4px", background: "#3d4450", overflow: "hidden", margin: "10px 0" } }, h("div", { style: { height: "100%", width: `${percent}%`, background: "#1a9fff" } })), h("div", { style: { ...NOTE, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, t("transfer.folder", { folder: job.folder })), h(DFL.Focusable, { "flow-children": "row", style: { display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "16px" } }, job.running ? h(DFL.DialogButton, { style: PLAYER_BUTTON, onClick: () => { cancelTransfer().catch(() => { }); } }, t("transfer.cancel")) : null, h(DFL.DialogButton, { style: PLAYER_BUTTON, onClick: () => closeModal?.() }, job.running ? t("transfer.hide") : t("ok"))));
+}
+// Copy, move or delete the recording the player shows.
+const OPTIONS_WIDTH = 360;
+function OptionsModal({ onChoose, canDelete, busy, closeModal }) {
+    SP_REACT.useEffect(markModalShown, []);
+    const title = SP_REACT.useRef(null);
+    SP_REACT.useLayoutEffect(() => narrowDialog(title.current, OPTIONS_WIDTH), []);
+    const choose = (action) => {
+        closeModal?.();
+        onChoose(action);
+    };
+    const button = (action, disabled = false) => h(DFL.DialogButton, {
+        style: { marginBottom: "8px" }, disabled, onClick: () => choose(action),
+    }, t(action));
+    return h(DFL.ModalRoot, { closeModal }, h("div", { ref: title, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("options")), h(DFL.Focusable, { "flow-children": "column" }, button("copy", busy), button("move", busy), canDelete ? button("delete") : null), busy ? h("div", { style: NOTE }, t("err.transfer_busy")) : null);
+}
+// With state events the job's progress comes twice a second; without them, or
+// when they stop, it is asked for this often while the job runs.
+const TRANSFER_ASK_MS = 1000;
+// The backend's state while a modal is open, for the copy or move job: told by
+// events, asked for while a job runs and no event came for a while.
+function useTransferState() {
+    const [state, setState] = SP_REACT.useState(null);
+    const running = SP_REACT.useRef(false);
+    SP_REACT.useEffect(() => {
+        let alive = true;
+        let seq = -1;
+        let toldAt = 0;
+        const take = (next) => {
+            if (!alive || !next || next.seq < seq)
+                return;
+            seq = next.seq ?? seq;
+            running.current = !!next.transfer?.running;
+            // Events carry less than an answer; what they leave out is kept.
+            setState((last) => ({ ...last, ...next }));
+        };
+        const ask = () => getState().then(take).catch(() => { });
+        ask();
+        const stop = listenState((next) => { toldAt = Date.now(); take(next); });
+        const timer = setInterval(() => {
+            if (running.current && Date.now() - toldAt >= TRANSFER_ASK_MS)
+                ask();
+        }, TRANSFER_ASK_MS);
+        return () => { alive = false; stop(); clearInterval(timer); };
+    }, []);
+    return state;
+}
 // Height the player's title, hint/delete row, dialog padding and Steam's bars
 // take from the screen, measured on Deck (534 px tall). Only until the player
 // has measured what it really has: at 1500x844 it was 235.
 const PLAYER_CHROME = 222;
+const PLAYER_BUTTON = { width: "auto", minWidth: "80px", flex: "0 0 auto" };
 // Plays items[index]; L1 and R1 step to the previous and next recording in the
 // album's order (newest first), stopping at either end.
 function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, onDelete, closeModal }) {
@@ -955,6 +1286,9 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
     const [shown, setShown] = SP_REACT.useState(null);
     const [index, setIndex] = SP_REACT.useState(startIndex);
     const [failed, setFailed] = SP_REACT.useState(false);
+    // Damaged parts skipped in this recording (skipPast), and the last skip.
+    const [skipped, setSkipped] = SP_REACT.useState(false);
+    const lastSkip = SP_REACT.useRef(null);
     const [full, setFull] = SP_REACT.useState(false);
     // Tallest video box that keeps the dialog between Steam's top and bottom bars.
     const [boxMax, setBoxMax] = SP_REACT.useState(null);
@@ -986,6 +1320,8 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
         if (next < 0 || next >= items.length)
             return;
         setFailed(false);
+        setSkipped(false);
+        lastSkip.current = null;
         video.current?.pause();
         setIndex(next);
     };
@@ -1033,6 +1369,23 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
         return true;
     };
     const frameReady = () => setShown(url);
+    const onVideoError = (event) => {
+        const element = event?.target;
+        const skip = element?.error?.code === MEDIA_ERR_DECODE
+            ? skipPast(element.currentTime, element.duration, lastSkip.current) : null;
+        if (!skip) {
+            setFailed(true);
+            frameReady();
+            return;
+        }
+        lastSkip.current = skip;
+        setSkipped(true);
+        element.addEventListener("loadedmetadata", () => {
+            element.currentTime = skip.target;
+            element.play().catch(() => { });
+        }, { once: true });
+        element.load();
+    };
     const page = holder.current?.ownerDocument;
     const view = page?.defaultView;
     // Full screen draws a video that fits one pixel to one (pixelExactBox);
@@ -1071,7 +1424,7 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
             playsInline: true,
             onLoadedMetadata: sizeKnown,
             onLoadedData: frameReady,
-            onError: () => { setFailed(true); frameReady(); },
+            onError: onVideoError,
             style: { background: "#000", display: "block", ...placeVideo(url) },
         })];
     // Steam's window, not this plugin's context. Known from the second render
@@ -1084,6 +1437,38 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
         closeModal?.();
         onDelete(item);
     };
+    // Copy or move this recording. A move that went through closes the player,
+    // as its file has left the save folder; the list behind it follows.
+    const transferState = useTransferState();
+    const transfer = transferState?.transfer;
+    const [notice, setNotice] = SP_REACT.useState("");
+    const [movingJob, setMovingJob] = SP_REACT.useState(null);
+    const options = () => {
+        if (full)
+            return;
+        guardOpenEcho();
+        DFL.showModal(h(OptionsModal, {
+            canDelete: !!onDelete,
+            busy: !!transfer?.running,
+            onChoose: (action) => (action === "delete" ? remove() : startTransfer(action)),
+        }));
+    };
+    const startTransfer = (mode) => {
+        setNotice("");
+        chooseTransfer([item.name], mode, transferState?.transfer_start || transferState?.output_dir || "").then((started) => {
+            if (started?.error)
+                setNotice(t(`err.${started.error}`));
+            else if (started && mode === "move" && started.id !== undefined)
+                setMovingJob(started.id);
+        });
+    };
+    SP_REACT.useEffect(() => {
+        if (movingJob === null || !transfer || transfer.id !== movingJob || transfer.running)
+            return;
+        setMovingJob(null);
+        if (transfer.done)
+            closeModal?.();
+    }, [movingJob, transfer?.id, transfer?.running]);
     // The video box gets what the rest of the dialog leaves between Steam's bars.
     // One pixel spare: offset sizes are whole pixels, and the title line is not
     // (35.33 px with its 20 and 16 px text), so the dialog ran a fraction of a pixel
@@ -1127,6 +1512,8 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
         onGamepadDirection: onDirection,
         onButtonDown,
         onOptionsButton: toggleFull,
+        onMenuButton: options,
+        onMenuActionDescription: full ? undefined : t("options"),
         onOptionsActionDescription: t("player.fullscreen"),
         onSecondaryButton: full ? undefined : remove,
         onSecondaryActionDescription: onDelete && !full ? t("delete") : undefined,
@@ -1147,14 +1534,14 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
     page ? SP_REACTDOM.createPortal(h("div", {
         ref: fullSlot,
         style: { position: "fixed", inset: 0, zIndex: 10000, background: "#000", display: full ? "block" : "none" },
-    }), page.body) : null, h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginTop: "8px" } }, h("div", { style: NOTE }, failed ? t("player.error") : t("player.hint")), 
+    }), page.body) : null, h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginTop: "8px" } }, h("div", { style: notice ? { ...NOTE, color: ERROR_COLOR } : NOTE }, notice || t(failed ? "player.error" : skipped ? "player.skipped" : "player.hint")), 
     // Hidden but kept while full: removing it shortened the modal, which
     // moved the video up and down while Steam's focus ring stayed where it
     // was. Up and down are blocked while full, so focus cannot reach it.
-    onDelete ? h(DFL.DialogButton, {
-        style: { width: "auto", minWidth: "100px", flex: "0 0 auto", visibility: full ? "hidden" : "visible" },
-        onClick: remove,
-    }, t("delete")) : null));
+    h(DFL.DialogButton, {
+        style: { ...PLAYER_BUTTON, minWidth: "100px", visibility: full ? "hidden" : "visible" },
+        onClick: options,
+    }, t("options"))));
 }
 
 // Layer 6: the recordings list, and the ways into the player.
@@ -1193,14 +1580,30 @@ function openLastRecording(path) {
 const ALBUM_CSS = `
 .sr-card { box-sizing: border-box; border-radius: 6px; padding: 4px; outline: 2px solid transparent; }
 .sr-card.gpfocus { outline-color: #ffffff; background: rgba(255, 255, 255, 0.08); }
+.sr-card.sr-selected { outline-color: #1a9fff; background: rgba(26, 159, 255, 0.16); }
+.sr-card.sr-selected.gpfocus { outline-color: #ffffff; }
 .sr-thumb { position: relative; aspect-ratio: 16 / 10; background: #23262e; border-radius: 4px; overflow: hidden; }
 .sr-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .sr-duration { position: absolute; right: 4px; bottom: 4px; padding: 0 4px; border-radius: 3px;
   background: rgba(0, 0, 0, 0.75); color: #fff; font-size: 11px; line-height: 16px; }
+.sr-check { position: absolute; left: 4px; top: 4px; width: 20px; height: 20px; box-sizing: border-box;
+  border-radius: 50%; border: 2px solid #fff; background: rgba(0, 0, 0, 0.45);
+  color: #fff; font-size: 13px; line-height: 16px; text-align: center; font-weight: bold; }
+.sr-card.sr-selected .sr-check { background: #1a9fff; border-color: #1a9fff; }
+.sr-recovering { display: flex; align-items: center; justify-content: center; color: #8b929a; font-size: 13px; }
 .sr-caption { font-size: 12px; line-height: 16px; margin-top: 4px; color: #dcdedf; }
 .sr-caption span { color: #8b929a; }
+.sr-head { display: flex; align-items: center; gap: 12px; height: 40px; margin-bottom: 12px; }
+.sr-actions { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.sr-fit { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sr-bar { height: 6px; border-radius: 3px; background: #3d4450; overflow: hidden; margin-top: 4px; }
+.sr-bar div { height: 100%; background: #1a9fff; }
 `;
-function AlbumCard({ item, baseUrl, columns, infos, onOpen, onDelete }) {
+// The title line keeps one height whether it holds the selection's buttons, a
+// running copy or move, or the hint: the cards below never move, and Steam's
+// focus box stays on the card it was on.
+const ACTION_BUTTON = { width: "auto", minWidth: "72px", flex: "0 0 auto", height: "36px", minHeight: 0, padding: "0 14px" };
+function AlbumCard({ item, baseUrl, columns, infos, selecting, selected, onOpen, onDelete, onSelect, onCancel, onButtonDown }) {
     const [info, setInfo] = SP_REACT.useState(infos[item.name] ?? null);
     const duration = info?.duration;
     const name = encodeURIComponent(item.name);
@@ -1211,25 +1614,157 @@ function AlbumCard({ item, baseUrl, columns, infos, onOpen, onDelete }) {
         .then((known) => { infos[item.name] = known; setInfo(known); }).catch(() => { });
     const [date, method] = recordingLabel(item).split(" · ");
     return h(DFL.Focusable, {
-        className: "sr-card",
+        className: selected ? "sr-card sr-selected" : "sr-card",
         // The cards and the gaps between them fill the row exactly, so it stays
         // centered; a last row that is short keeps the same card size.
         style: { flex: `0 0 calc((100% - ${(columns - 1) * ALBUM_GAP}px) / ${columns})` },
-        onActivate: onOpen,
-        onSecondaryButton: onDelete,
-        onSecondaryActionDescription: t("delete"),
-    }, h("div", { className: "sr-thumb" }, h("img", { src: `${baseUrl}thumb/${name}`, loading: "lazy", onLoad }), duration ? h("div", { className: "sr-duration" }, durationLabel(duration)) : null), h("div", { className: "sr-caption" }, date || item.name, h("br"), h("span", null, [method, sizeLabel(item.size)].filter(Boolean).join(" · "))));
+        // The menu button starts and ends a selection. While selecting, A picks the
+        // card and B leaves the selection, not the list.
+        onActivate: selecting ? onSelect : onOpen,
+        onOKActionDescription: selecting ? t("select") : t("play"),
+        onSecondaryButton: selecting ? undefined : onDelete,
+        onSecondaryActionDescription: selecting ? undefined : t("delete"),
+        onMenuButton: selecting ? onCancel : onSelect,
+        onMenuActionDescription: t("options"),
+        onCancelButton: onCancel,
+        onButtonDown,
+    }, h("div", { className: "sr-thumb" }, h("img", { src: `${baseUrl}thumb/${name}`, loading: "lazy", onLoad }), selecting ? h("div", { className: "sr-check" }, selected ? "✓" : "") : null, duration ? h("div", { className: "sr-duration" }, durationLabel(duration)) : null), h("div", { className: "sr-caption" }, date || item.name, h("br"), h("span", null, [method, sizeLabel(item.size)].filter(Boolean).join(" · "))));
+}
+// A capture left on a drive that was pulled out (the backend's leftover_captures):
+// shown first, being saved, waiting for the recording now to end, or failed.
+// Nothing to play or pick; only a failed one can be deleted, with X.
+function RecoveringCard({ item, columns, onCancel, onButtonDown, onDelete }) {
+    const [date] = recordingLabel(item).split(" · ");
+    const failed = item.status === "failed";
+    const label = t(failed ? "recovering.failed" : item.status === "waiting" ? "recovering.waiting" : "recovering");
+    return h(DFL.Focusable, {
+        className: "sr-card",
+        style: { flex: `0 0 calc((100% - ${(columns - 1) * ALBUM_GAP}px) / ${columns})` },
+        onActivate: () => { },
+        onSecondaryButton: failed ? onDelete : undefined,
+        onSecondaryActionDescription: failed ? t("delete") : undefined,
+        onCancelButton: onCancel,
+        onButtonDown,
+    }, h("div", { className: "sr-thumb sr-recovering", style: failed ? { color: ERROR_COLOR } : undefined }, label), h("div", { className: "sr-caption" }, date || item.name, h("br"), h("span", null, label)));
 }
 function RecordingsModal({ data, closeModal }) {
     const [items, setItems] = SP_REACT.useState(data?.items ?? []);
+    const [recovering, setRecovering] = SP_REACT.useState(data?.recovering ?? []);
     const baseUrl = data?.base_url ?? "";
     // Each recording's meta by name, filled by the cards and the player.
     const infos = SP_REACT.useRef({}).current;
+    // The menu button starts a selection of recordings to copy or move; B or the
+    // menu button again ends it.
+    const [selecting, setSelecting] = SP_REACT.useState(false);
+    const [selected, setSelected] = SP_REACT.useState(() => new Set());
+    // Why the last copy or move did not start.
+    const [notice, setNotice] = SP_REACT.useState("");
+    const state = useTransferState();
+    const transfer = state?.transfer;
+    const line = transferLine(transfer);
     const remove = (item) => confirmDelete(item, (left) => setItems(left ?? items.filter((i) => i.name !== item.name)));
     const play = (item) => {
         guardOpenEcho();
         DFL.showModal(h(PlayerModal, { items, baseUrl, infos, index: items.indexOf(item), onDelete: remove }));
     };
+    const endSelection = () => {
+        setSelecting(false);
+        setSelected(new Set());
+    };
+    const select = (item) => {
+        setSelecting(true);
+        setNotice("");
+        setSelected((last) => toggleSelected(last, item.name));
+    };
+    const onCancel = (event) => {
+        if (!selecting)
+            return false;
+        event?.stopPropagation?.();
+        endSelection();
+        return true;
+    };
+    const names = selectedNames(items, selected);
+    const start = (mode) => {
+        setNotice("");
+        chooseTransfer(names, mode, state?.transfer_start || state?.output_dir || "").then((started) => {
+            if (started?.error)
+                setNotice(t(`err.${started.error}`));
+            else if (started)
+                endSelection();
+        });
+    };
+    // Deletes the selection after asking, one by one, then reads the list again.
+    const removeSelected = () => {
+        const doomed = names;
+        guardOpenEcho();
+        DFL.showModal(h(GuardedConfirmModal, {
+            strTitle: t("delete.many.title", { count: doomed.length }),
+            strDescription: t("delete.many.body"),
+            strOKButtonText: t("delete"),
+            onOK: () => doomed.reduce((done, name) => done.then(() => deleteRecording(name).catch(() => null)), Promise.resolve())
+                .then(() => listRecordings())
+                .then((next) => {
+                if (next?.items)
+                    setItems(next.items);
+                endSelection();
+            })
+                .catch(() => { }),
+        }));
+    };
+    // A page at a time; the player still gets every recording.
+    const [page, setPage] = SP_REACT.useState(0);
+    const pages = pageCount(items.length);
+    const current = clampPage(page, items.length);
+    const shown = items.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE);
+    // Steam keeps focus and the scroll where they were on the new page.
+    const turnPage = (by) => setPage(clampPage(current + by, items.length));
+    const onButtonDown = (event) => {
+        const button = event?.detail?.button;
+        if (button === DFL.GamepadButton.BUMPER_LEFT)
+            turnPage(-1);
+        else if (button === DFL.GamepadButton.BUMPER_RIGHT)
+            turnPage(1);
+    };
+    // A capture that could not be recovered goes after asking.
+    const removeLeftover = (item) => {
+        guardOpenEcho();
+        DFL.showModal(h(GuardedConfirmModal, {
+            strTitle: t("recovering.delete.title"),
+            strDescription: t("recovering.delete.body"),
+            strOKButtonText: t("delete"),
+            onOK: () => deleteLeftover(item.folder).then((next) => {
+                if (next?.items)
+                    setItems(next.items);
+                if (next?.recovering)
+                    setRecovering(next.recovering);
+            }).catch(() => { }),
+        }));
+    };
+    // Read again when a save ends (finished counts it, status leaves "saving")
+    // while captures are being recovered: each comes in as its recording.
+    SP_REACT.useEffect(() => {
+        if (!recovering.length || !state || state.status === "saving")
+            return;
+        listRecordings().then((next) => {
+            if (!next?.items)
+                return;
+            setItems(next.items);
+            setRecovering(next.recovering ?? []);
+        }).catch(() => { });
+    }, [state?.status, state?.finished]);
+    // A move takes recordings out of the save folder: the list follows each one.
+    const moved = transfer?.mode === "move" ? `${transfer.id}:${transfer.done}:${transfer.running}` : "";
+    SP_REACT.useEffect(() => {
+        if (!moved)
+            return;
+        listRecordings().then((next) => {
+            const left = next?.items;
+            if (!left)
+                return;
+            setItems(left);
+            setSelected((last) => new Set(selectedNames(left, last)));
+        }).catch(() => { });
+    }, [moved]);
     SP_REACT.useEffect(markModalShown, []);
     const title = SP_REACT.useRef(null);
     const [columns, setColumns] = SP_REACT.useState(ALBUM_COLUMNS);
@@ -1242,19 +1777,35 @@ function RecordingsModal({ data, closeModal }) {
     }, []);
     // Rows of cards, so up/down and left/right move like a grid.
     const rows = [];
-    for (let i = 0; i < items.length; i += columns)
-        rows.push(items.slice(i, i + columns));
-    return h(DFL.ModalRoot, { closeModal }, h("style", null, ALBUM_CSS), h("div", { ref: title, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("recordings")), 
-    // Steam's footer already shows A, X and B; only an empty folder needs a line.
-    items.length ? null : h("div", { style: { ...NOTE, marginBottom: "10px" } }, t("recordings.empty")), ...rows.map((row) => h(DFL.Focusable, {
+    const cards = current === 0 ? [...recovering.map((item) => ({ ...item, recovering: true })), ...shown] : shown;
+    for (let i = 0; i < cards.length; i += columns)
+        rows.push(cards.slice(i, i + columns));
+    const button = (label, onClick, disabled = false) => h(DFL.DialogButton, { style: ACTION_BUTTON, onClick, disabled, onCancelButton: onCancel }, label);
+    return h(DFL.ModalRoot, { closeModal }, h("style", null, ALBUM_CSS), h("div", { ref: title, className: "sr-head" }, h("div", { className: DFL.staticClasses.Title, style: { ...MODAL_TITLE, marginBottom: 0, flex: "0 0 auto" } }, t("recordings")), selecting ? h(DFL.Focusable, { className: "sr-actions", "flow-children": "row", onCancelButton: onCancel }, h("div", { className: "sr-fit", style: NOTE }, t("select.count", { count: names.length })), button(t("copy"), () => start("copy"), !names.length || !!line), button(t("move"), () => start("move"), !names.length || !!line), button(t("delete"), removeSelected, !names.length || !!line), 
+    // This page: all of it, or, when it all is, none of it.
+    button(t("select.all"), () => setSelected((last) => togglePage(last, shown.map((item) => item.name)))))
+        : items.length ? h("div", { className: "sr-actions" }, line ? h("div", { style: { flex: "0 1 260px", minWidth: 0 } }, h("div", { className: "sr-fit", style: { ...NOTE, fontVariantNumeric: "tabular-nums" } }, t(line.key, line.values)), h("div", { className: "sr-bar" }, h("div", { style: { width: `${line.values.percent}%` } })))
+            : pages > 1 ? h("div", { className: "sr-fit", style: { ...NOTE, fontVariantNumeric: "tabular-nums" } }, t("page.hint", { page: current + 1, pages })) : null) : null), 
+    // Steam's footer already shows A, X, the menu button and B; only an empty
+    // folder needs a line.
+    items.length || recovering.length ? null : h("div", { style: { ...NOTE, marginBottom: "10px" } }, t("recordings.empty")), notice ? h("div", { style: { ...NOTE, color: ERROR_COLOR, marginBottom: "10px" } }, notice) : null, ...rows.map((row) => h(DFL.Focusable, {
         key: row[0].name,
         "flow-children": "row",
         style: { display: "flex", gap: `${ALBUM_GAP}px`, marginBottom: `${ALBUM_GAP}px` },
-    }, ...row.map((item) => h(AlbumCard, {
-        key: item.name, item, baseUrl, columns, infos,
+    }, ...row.map((item) => item.recovering ? h(RecoveringCard, { key: item.name, item, columns, onCancel, onButtonDown, onDelete: () => removeLeftover(item) }) : h(AlbumCard, {
+        key: item.name, item, baseUrl, columns, infos, selecting,
+        selected: selected.has(item.name),
         onOpen: () => play(item),
         onDelete: () => remove(item),
-    })))));
+        onSelect: () => select(item),
+        onCancel,
+        onButtonDown,
+    })))), pages > 1 ? h(DFL.Focusable, {
+        "flow-children": "row",
+        style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "12px" },
+        onCancelButton: onCancel,
+        onButtonDown,
+    }, h(DFL.DialogButton, { style: ACTION_BUTTON, disabled: current === 0, onClick: () => turnPage(-1) }, t("page.prev")), h("div", { style: { ...NOTE, fontVariantNumeric: "tabular-nums" } }, t("page.count", { page: current + 1, pages })), h(DFL.DialogButton, { style: ACTION_BUTTON, disabled: current === pages - 1, onClick: () => turnPage(1) }, t("page.next"))) : null);
 }
 
 // Layer 6: the color test pattern.
@@ -1488,7 +2039,6 @@ function saveSlider(key, save, value, current, setS) {
     }), SLIDER_SAVE_MS);
 }
 // Decky's folder picker (FileSelectionType.FOLDER); missing on old Decky versions.
-const FOLDER_PICKER = 1;
 const POLL_MS = 1000;
 const TICK_MS = 250;
 function Note({ color, children }) {
@@ -1497,6 +2047,9 @@ function Note({ color, children }) {
 // Steam's color for a disabled Field's description (read from its stylesheet,
 // 2026-11-19); a note under a disabled dropdown matches the toggles' own lines.
 const DISABLED_NOTE_COLOR = "rgb(103, 112, 123)";
+// Errors of a save folder whose drive is gone, under which Mount Again shows
+// when the folder is on a card or USB drive (the state's output_removable).
+const DRIVE_ERRORS = ["drive_removed", "output_missing", "remount_failed"];
 function OptionNote({ divider, disabled, children }) {
     return h("div", { style: {
             ...NOTE,
@@ -1556,6 +2109,12 @@ function App() {
     // Where the top block rests below the scroller's top edge, measured unpinned.
     const [pinOffset, setPinOffset] = SP_REACT.useState(null);
     const [toolsOpen, setToolsOpen] = SP_REACT.useState(loadToolsOpen);
+    // Mount Again is running; the button stays off until it answers.
+    const [remounting, setRemounting] = SP_REACT.useState(false);
+    const remount = () => {
+        setRemounting(true);
+        remountSaveFolder().then(setS).catch(() => { }).finally(() => setRemounting(false));
+    };
     const toggleTools = SP_REACT.useCallback(() => setToolsOpen((open) => {
         saveToolsOpen(!open);
         return !open;
@@ -1658,6 +2217,8 @@ function App() {
     const keepHighlights = s.prefs.hdr_paper_white === paperWhiteOn;
     const showRgb10Retry = idle && method === "kms" && s.hdr_rgb10_failed;
     const hdrNarrow = method === "kms" && s.original_color && s.original_color_warning === "hdr_narrow";
+    // The same monitor with an HDR game in front: its picture keeps its colors.
+    const hdrNarrowGame = method === "kms" && s.original_color && s.original_color_warning === "hdr_narrow.game";
     const changeHdrPeak = (value) => saveSlider("hdr_peak", setHdrPeak, value, s, setS);
     const toggle = () => {
         if (Date.now() - panelShownAt < RECORD_GUARD_MS)
@@ -1669,6 +2230,7 @@ function App() {
         return (recording ? stopRecording() : startRecording()).then(setS).catch(() => { });
     };
     const accent = capturing ? RECORDING_COLOR : IDLE_COLOR;
+    const transfer = transferLine(s.transfer);
     return ScrollPanel(
     // While recording, the status card and the stop button stay pinned at the
     // top of the panel; the rest scrolls under them.
@@ -1676,7 +2238,9 @@ function App() {
     // On its own line: appended above it wrapped next to the timer.
     capturing && ["plain", "external", "external_sdr"].includes(s.hdr) ? h(Note, null, t(`hdr.${s.hdr}`)) : null, s.compare_step ? h(Note, null, t("compare.step", {
         index: s.compare_index, steps: s.compare_steps, method: t(`method.${s.compare_step}`),
-    })) : null)), capturing ? h("div", { style: { fontSize: "22px", fontWeight: "bold", fontVariantNumeric: "tabular-nums", color: RECORDING_COLOR } }, formatTime(Math.floor(elapsed))) : null)), 
+    })) : null, 
+    // A copy or move runs beside a recording or on its own.
+    transfer ? h(Note, null, t(transfer.key, transfer.values)) : null)), capturing ? h("div", { style: { fontSize: "22px", fontWeight: "bold", fontVariantNumeric: "tabular-nums", color: RECORDING_COLOR } }, formatTime(Math.floor(elapsed))) : null)), 
     // Idle, the option below closes the group with its line; while capturing
     // it is hidden, and the stop button takes the line.
     Row(h(Slot, { id: "toggle" }, h(DFL.ButtonItem, { layout: "below", bottomSeparator: capturing ? "standard" : "none", disabled: (!idle && !recording) || (idle && !!s.compare_step), onClick: toggle }, t(capturing ? "action.stop" : "action.start")))), 
@@ -1687,7 +2251,7 @@ function App() {
         disabled: !idle,
         checked: !!s.prefs.close_on_start,
         onChange: (enabled) => setCloseOnStart(enabled).then(setS),
-    }))), s.error ? Row(h(Note, { color: ERROR_COLOR }, t(`err.${s.error}`) + (s.error_detail ? ` (${s.error_detail})` : ""))) : null, s.error ? Row(h(DFL.ButtonItem, { layout: "below", onClick: () => clearError().then(setS) }, t("dismiss"))) : null, 
+    }))), s.error ? Row(h(Note, { color: ERROR_COLOR }, t(`err.${s.error}`) + (s.error_detail ? ` (${s.error_detail})` : ""))) : null, DRIVE_ERRORS.includes(s.error) && idle && s.output_removable ? Row(h(DFL.ButtonItem, { layout: "below", disabled: remounting, onClick: remount }, t("remount"))) : null, s.error ? Row(h(DFL.ButtonItem, { layout: "below", onClick: () => clearError().then(setS) }, t("dismiss"))) : null, 
     // 10-bit HDR input failed: recordings use NV12 until this retry. Under the
     // start button, where it is seen before recording; hidden while capturing.
     showRgb10Retry ? Row(h(Note, { color: ERROR_COLOR }, t("hdr.rgb10.failed"))) : null, showRgb10Retry ? Row(h(Slot, { id: "rgb10Retry" }, h(DFL.ButtonItem, {
@@ -1707,7 +2271,7 @@ function App() {
         label: t("original.label"),
         // An HDR output gamescope treats as narrow gamut: no setting gives the
         // original colors, on or off, so the warning comes first.
-        description: hdrNarrow ? h("div", null, h("div", { style: { color: WARN_COLOR, marginBottom: "4px" } }, t("original.warn.hdr_narrow")), t(`original.note.${s.original_color}`)) : t(`original.note.${s.original_color}`),
+        description: hdrNarrow || hdrNarrowGame ? h("div", null, h("div", { style: { color: hdrNarrow ? WARN_COLOR : undefined, marginBottom: "4px" } }, t(hdrNarrow ? "original.warn.hdr_narrow" : "original.warn.hdr_narrow.game")), t(`original.note.${s.original_color}`)) : t(`original.note.${s.original_color}`),
         bottomSeparator: hdrNarrow ? "none" : "standard",
         disabled: !idle,
         checked: s.prefs.kms_original_color,
@@ -1796,20 +2360,23 @@ function App() {
             DFL.Navigation?.CloseSideMenus?.();
             startComparison().then(setS).catch(() => { });
         },
-    }, t("compare"))), Row(h(OptionNote, { divider: true, disabled: !idle || !!s.compare_step }, t("compare.note"))), Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: showTestPattern }, t("pattern"))), Row(h(OptionNote, { divider: true }, t("pattern.note")))) : null), h(DFL.PanelSection, { title: t("section.saved") }, ScrollGroup(InfoRow({ key: "folder" }, h(Note, null, s.output_dir), s.free_gb !== null ? h(Note, null, t("free", { gb: s.free_gb })) : null), 
-    // The picker is a modal too. Browsing can outlast MENU_RETURN_MS, so
-    // the return is marked again when it closes, keeping the first scroll.
-    openFilePicker ? Row(h(Slot, { key: "change", id: "change", menu: true }, h(DFL.ButtonItem, {
+    }, t("compare"))), Row(h(OptionNote, { divider: true, disabled: !idle || !!s.compare_step }, t("compare.note"))), Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: showTestPattern }, t("pattern"))), Row(h(OptionNote, { divider: true }, t("pattern.note")))) : null), h(DFL.PanelSection, { title: t("section.saved") }, ScrollGroup(InfoRow({ key: "folder" }, h(Note, null, s.output_dir), s.free_gb !== null ? h(Note, null, t("free", { gb: s.free_gb })) : null, 
+    // FAT32 holds no file of 4 GiB: a long recording stops there.
+    s.output_fat32 ? h("div", { style: { ...NOTE, color: WARN_COLOR } }, t("folder.fat32")) : null), 
+    // The drive choice and the picker are modals too. Browsing can outlast
+    // MENU_RETURN_MS, so the return is marked again when they close,
+    // keeping the first scroll.
+    typeof openFilePicker === "function" ? Row(h(Slot, { key: "change", id: "change", menu: true }, h(DFL.ButtonItem, {
         layout: "below",
         bottomSeparator: "none",
         disabled: !idle || !!s.compare_step,
-        onClick: () => fitFilePicker(openFilePicker(FOLDER_PICKER, s.output_dir, false, true))
+        onClick: () => pickFolder(s.output_dir)
             .finally(() => {
             if (menuOpenId !== "change")
                 return;
             restartMenuReturn();
         })
-            .then((picked) => (picked?.realpath || picked?.path ? setOutputDir(picked.realpath || picked.path).then(setS) : null))
+            .then((folder) => (folder ? setOutputDir(folder).then(setS) : null))
             .catch(() => { }),
     }, t("folder.change")))) : null, s.output_dir_custom ? Row(h(DFL.ButtonItem, {
         key: "default",

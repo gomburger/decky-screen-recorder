@@ -100,3 +100,61 @@ test("times, rates, sizes and names are written as shown", () => {
     assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_kms.mp4" }), "2026-11-19 04:20:29 · KMS");
     assert.equal(pure.recordingLabel({ name: "other.mp4" }), "other.mp4");
 });
+
+test("a running copy or move reads as a line; none runs, none shows", () => {
+    assert.equal(pure.transferLine(null), null);
+    assert.equal(pure.transferLine({ running: false, mode: "copy", total: 2, index: 2, percent: 100 }), null);
+    assert.deepEqual(pure.transferLine({ running: true, mode: "copy", total: 5, index: 1, percent: 43 }),
+        { key: "transfer.copy.running", values: { index: 2, total: 5, percent: 43 } });
+    // The index never passes the total, between the last file and the end.
+    assert.deepEqual(pure.transferLine({ running: true, mode: "move", total: 2, index: 2, percent: 100 }).values,
+        { index: 2, total: 2, percent: 100 });
+    for (const key of ["transfer.copy.running", "transfer.move.running"]) {
+        assert.ok(STRINGS.en[key] && STRINGS.ko[key], key);
+    }
+});
+
+test("the selection keeps the list's order and toggles", () => {
+    const items = [{ name: "c" }, { name: "b" }, { name: "a" }];
+    let selected = pure.toggleSelected(new Set(), "a");
+    selected = pure.toggleSelected(selected, "c");
+    assert.deepEqual(pure.selectedNames(items, selected), ["c", "a"]);
+    selected = pure.toggleSelected(selected, "c");
+    assert.deepEqual(pure.selectedNames(items, selected), ["a"]);
+    // A name no longer in the list is left out.
+    assert.deepEqual(pure.selectedNames(items.slice(0, 2), new Set(["a", "b"])), ["b"]);
+});
+
+test("the list pages 100 recordings at a time", () => {
+    assert.equal(pure.pageCount(0), 1);
+    assert.equal(pure.pageCount(100), 1);
+    assert.equal(pure.pageCount(101), 2);
+    // A page gone after deletes falls back to the last one there.
+    assert.equal(pure.clampPage(2, 150), 1);
+    assert.equal(pure.clampPage(-1, 150), 0);
+});
+
+test("Select All takes the page, or takes it out when all of it is in", () => {
+    const other = new Set(["x"]);
+    let selected = pure.togglePage(other, ["a", "b"]);
+    assert.deepEqual([...selected].sort(), ["a", "b", "x"]);
+    selected = pure.togglePage(selected, ["a", "b"]);
+    assert.deepEqual([...selected], ["x"]);
+    assert.deepEqual([...pure.togglePage(new Set(["a"]), ["a", "b"])].sort(), ["a", "b"]);
+});
+
+test("a damaged stretch is skipped further each time it fails again", () => {
+    let skip = pure.skipPast(62.13, 130, null);
+    assert.deepEqual(skip, { target: 63.13, tries: 1 });
+    for (const target of [65.13, 69.13, 77.13]) {
+        skip = pure.skipPast(skip.target, 130, skip);
+        assert.ok(Math.abs(skip.target - target) < 1e-9, `${skip.target}`);
+    }
+    assert.equal(pure.skipPast(skip.target, 130, skip).tries, 5);
+    assert.equal(pure.skipPast(93.13, 130, { target: 93.13, tries: 5 }), null);
+    // Played well past the last skip: a new damaged spot starts over at 1 s.
+    assert.deepEqual(pure.skipPast(100, 130, skip), { target: 101, tries: 1 });
+    // No skipping past the end.
+    assert.equal(pure.skipPast(129.5, 130, null), null);
+    assert.equal(pure.skipPast(10, NaN, null), null);
+});

@@ -8,9 +8,9 @@ A Decky Loader plugin that records the SteamOS Game Mode screen from the Quick A
 
 ## Features
 
-1. **Records the whole screen as it is**: UI, overlays and the cursor, everything on screen, on the device itself without a capture card.
-2. **HDR games keep their look**: Recorded as SDR video with their highlights and colors preserved.
-3. **From recording to playback inside Steam**: Record from the Quick Access menu, and play recordings right away from the Recordings list with the controller.
+- **Records the whole screen as it is**: UI, overlays and the cursor, everything on screen, on the device itself without a capture card.
+- **HDR games keep their look**: Recorded as SDR video with their highlights and colors preserved.
+- **From recording to playback inside Steam**: Record from the Quick Access menu, and play recordings right away from the Recordings list with the controller.
 
 ## Requirements
 
@@ -30,7 +30,7 @@ Install updates the same way. Your settings are kept.
 1. Open **Decky → Screen Recorder** in the Quick Access menu.
 2. Press **Start Recording**. The recording card shows the elapsed time.
 3. Open the Quick Access menu again and press **Stop and Save**.
-4. Recordings are saved to `~/Videos/ScreenRecorder` as `Recording_<date-time>_<method>.mp4`.
+4. Recordings are saved to `~/Videos/ScreenRecorder` (can be changed) as `Recording_<date-time>_<method>.mp4`.
 
 ## Capture Methods
 
@@ -56,11 +56,11 @@ Choose one from the **Capture Method** dropdown. The default is KMS.
 - **Record in Mono** (on by default): Combines the microphone channels into one, heard equally on both sides.
 - **Save as Separate Track** (off by default): Saves the microphone as a second audio track instead of mixing it into the game audio.
 
-**Change Save Folder**: Pick another folder, such as one on a microSD card. **Use Default Folder** goes back to `~/Videos/ScreenRecorder`.
+**Change Save Folder**: Choose a drive (internal, microSD or USB), then a folder. Drives Game Mode does not mount, such as exFAT, are mounted for you. **Use Default Folder** goes back to `~/Videos/ScreenRecorder`.
 
 **Last recording**: Press it to play the most recent recording right away.
 
-**Recordings**: Shows the recordings in the save folder as an album with thumbnails and durations. Thumbnails are made and saved when you open the list. Choose a recording to play it, and delete it with the X or the player's **Delete** button. A microphone saved as a separate track is not played.
+**Recordings**: Shows the save folder's recordings with thumbnails. Choose one to play it. Copy, move or delete with the menu button (☰), or with **Options** in the player. A microphone saved as a separate track is not played.
 
 ## HDR
 
@@ -76,7 +76,8 @@ When you record an HDR game with KMS, the plugin converts it to SDR itself, easi
 | Symptom | What to try |
 |---|---|
 | "KMS capture got no picture from this display" | Switch **Capture Method** to **PipeWire**. |
-| "Can't save to that folder", or recording does not start | Check that the microSD card is inserted, or press **Use Default Folder**. |
+| "Can't save to that folder", "The save folder's drive was not found", or recording does not start | Check that the microSD card or USB drive is connected, or press **Use Default Folder**. |
+| "The save folder's drive was disconnected, so recording stopped" | Connect it again (press **Mount Again** if needed). The recording so far is saved as `Recording_<date-time>_recovered.mp4`. |
 | The game and Steam close when a PipeWire recording ends | Switch **Capture Method** to **KMS**. |
 | MangoHud is missing from PipeWire recordings | PipeWire does not record MangoHud. Use **KMS**. |
 | The mouse cursor is missing from PipeWire recordings | PipeWire only records a cursor the game draws itself. Use **KMS** to record the cursor. |
@@ -90,10 +91,12 @@ When you record an HDR game with KMS, the plugin converts it to SDR itself, easi
 - HDR recording with KMS uses RADV's experimental Vulkan H.264 encoder. SteamOS updates may change how it behaves.
 - Tested on Steam Deck OLED (SteamOS 3.9) and a few external monitors. Other devices and displays may behave differently.
 - While recording with KMS, gamescope's forced composition may lower performance slightly.
+- FAT32 drives cannot hold recordings over 4 GB.
+- Pulling out the save folder's drive while recording can lose or damage part of the recording.
 
 ## How It Works and Privacy
 
-The plugin records with the ffmpeg and GStreamer included in SteamOS. Video and audio are recorded by separate processes and then joined into one MP4. KMS capture needs root, so the plugin runs as root; audio and microphone recording, PipeWire capture, and joining the files run as the regular user.
+The plugin records with the ffmpeg and GStreamer included in SteamOS. Video and audio are recorded by separate processes and then joined into one MP4. KMS capture needs root, so the plugin runs as root; audio and microphone recording, PipeWire capture, joining the files, and copying or moving recordings run as the regular user.
 
 Recordings are saved only to the save folder on this device and are never sent anywhere. When you play one from the Recordings list, only that recording file is sent to the Steam UI, through an address reachable only from this device (127.0.0.1).
 
@@ -109,9 +112,9 @@ SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 
 
 ## 특징과 장점
 
-1. **화면 전체를 그대로 녹화**: UI, 오버레이, 커서까지 화면에 보이는 모든 것을 캡처카드 없이 기기 하나로 녹화합니다.
-2. **HDR 게임도 원래 느낌 그대로**: 밝은 부분과 색을 살려 SDR 영상으로 녹화합니다.
-3. **Steam 안에서 녹화부터 재생까지**: 빠른 메뉴에서 녹화하고, 녹화 목록에서 게임패드로 바로 재생합니다.
+- **화면 전체를 그대로 녹화**: UI, 오버레이, 커서까지 화면에 보이는 모든 것을 캡처카드 없이 기기 하나로 녹화합니다.
+- **HDR 게임도 원래 느낌 그대로**: 밝은 부분과 색을 살려 SDR 영상으로 녹화합니다.
+- **Steam 안에서 녹화부터 재생까지**: 빠른 메뉴에서 녹화하고, 녹화 목록에서 게임패드로 바로 재생합니다.
 
 ## 필요한 것
 
@@ -131,7 +134,7 @@ SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 
 1. 빠른 메뉴에서 **Decky → Screen Recorder**를 엽니다.
 2. **녹화 시작**을 누릅니다. 녹화 카드에 경과 시간이 표시됩니다.
 3. 다시 빠른 메뉴를 열고 **중지하고 저장**을 누릅니다.
-4. 녹화는 `~/Videos/ScreenRecorder`에 `Recording_날짜시간_방식.mp4`로 저장됩니다.
+4. 녹화는 `~/Videos/ScreenRecorder`(변경 가능)에 `Recording_날짜시간_방식.mp4`로 저장됩니다.
 
 ## 캡처 방식
 
@@ -157,11 +160,11 @@ SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 
 - **모노로 녹음** (기본 켜짐): 마이크 채널을 하나로 합쳐 양쪽에서 똑같이 들리게 합니다.
 - **별도 트랙으로 저장** (기본 꺼짐): 게임 소리와 섞지 않고 두 번째 오디오 트랙으로 저장합니다.
 
-**저장 위치 변경**: microSD 카드 같은 다른 폴더를 고릅니다. **기본 위치로 되돌리기**로 `~/Videos/ScreenRecorder`로 돌아갑니다.
+**저장 위치 변경**: 드라이브(내장, microSD, USB)를 고른 뒤 폴더를 고릅니다. 게임 모드가 마운트하지 않는 exFAT 같은 드라이브도 알아서 마운트합니다. **기본 위치로 되돌리기**로 `~/Videos/ScreenRecorder`로 돌아갑니다.
 
 **최근 녹화**: 마지막 녹화를 누르면 바로 재생합니다.
 
-**녹화 목록**: 저장 위치의 녹화를 썸네일과 재생 시간이 있는 앨범 형식으로 보여 줍니다. 썸네일은 목록을 열 때 만들어 저장해 둡니다. 녹화를 고르면 바로 재생하고, X나 재생 화면의 **삭제** 버튼으로 녹화를 지울 수 있습니다. 별도 트랙으로 저장한 마이크 소리는 재생되지 않습니다.
+**녹화 목록**: 저장 위치의 녹화를 썸네일과 함께 보여 줍니다. 녹화를 고르면 재생합니다. 메뉴 버튼(☰)이나 재생 화면의 **옵션**으로 복사, 이동, 삭제합니다. 별도 트랙으로 저장한 마이크 소리는 재생되지 않습니다.
 
 ## HDR
 
@@ -177,7 +180,8 @@ KMS로 HDR 게임을 녹화하면 플러그인이 SDR로 변환하며, 밝은 �
 | 증상 | 해 볼 것 |
 |---|---|
 | "KMS 캡처가 이 화면의 영상을 받지 못했습니다" | 캡처 방식을 **PipeWire**로 바꿔 녹화합니다. |
-| "그 폴더에는 저장할 수 없습니다" 또는 녹화가 시작되지 않음 | microSD 카드가 꽂혀 있는지 확인하거나 **기본 위치로 되돌리기**를 누릅니다. |
+| "그 폴더에는 저장할 수 없습니다", "저장 위치 드라이브를 찾을 수 없습니다" 또는 녹화가 시작되지 않음 | microSD 카드나 USB 드라이브가 연결되어 있는지 확인하거나 **기본 위치로 되돌리기**를 누릅니다. |
+| "저장 위치 드라이브 연결이 끊겨 녹화가 중단되었습니다" | 다시 연결합니다(필요하면 **다시 마운트**). 그때까지의 녹화는 `Recording_날짜시간_recovered.mp4`로 저장됩니다. |
 | PipeWire 녹화를 끝낼 때 게임과 Steam이 꺼짐 | 캡처 방식을 **KMS**로 바꿉니다. |
 | PipeWire 녹화에 MangoHud가 안 나옴 | PipeWire는 MangoHud를 녹화하지 않습니다. **KMS**를 씁니다. |
 | PipeWire 녹화에 마우스 커서가 안 나옴 | 게임 화면에 직접 그리는 커서가 아니면 PipeWire에는 녹화되지 않습니다. 커서까지 녹화하려면 **KMS**를 씁니다. |
@@ -191,10 +195,12 @@ KMS로 HDR 게임을 녹화하면 플러그인이 SDR로 변환하며, 밝은 �
 - KMS로 HDR을 녹화할 때는 RADV의 실험 기능인 Vulkan H.264 인코더를 사용합니다. SteamOS 업데이트로 동작이 달라질 수 있습니다.
 - Steam Deck OLED(SteamOS 3.9)와 외부 모니터 몇 대에서 확인했습니다. 다른 기기와 화면에서는 동작이 다를 수 있습니다.
 - KMS 녹화 중에는 gamescope 강제 합성 때문에 성능이 조금 떨어질 수 있습니다.
+- FAT32 드라이브에는 4GB가 넘는 녹화를 담을 수 없습니다.
+- 녹화 중 저장 위치 드라이브를 뽑으면 녹화 일부가 사라지거나 손상될 수 있습니다.
 
 ## 작동 방식과 개인정보
 
-SteamOS에 포함된 ffmpeg와 GStreamer로 녹화합니다. 영상과 소리는 별도 프로세스로 녹화한 뒤 하나의 MP4로 합칩니다. KMS 캡처에 root 권한이 필요해 플러그인이 root로 실행되며, 소리와 마이크 녹음, PipeWire 캡처, 파일 합치기는 일반 사용자 권한으로 실행합니다.
+SteamOS에 포함된 ffmpeg와 GStreamer로 녹화합니다. 영상과 소리는 별도 프로세스로 녹화한 뒤 하나의 MP4로 합칩니다. KMS 캡처에 root 권한이 필요해 플러그인이 root로 실행되며, 소리와 마이크 녹음, PipeWire 캡처, 파일 합치기, 녹화 복사와 이동은 일반 사용자 권한으로 실행합니다.
 
 녹화 파일은 이 기기의 저장 위치에만 저장하고 외부로 보내지 않습니다. 녹화 목록에서 재생할 때는 이 기기 안에서만 접속되는 주소(127.0.0.1)로 녹화 파일만 Steam 화면에 보냅니다.
 

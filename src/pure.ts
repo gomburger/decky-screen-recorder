@@ -64,6 +64,55 @@ export function videoLabel(info: any): string {
     return parts.join(" · ");
 }
 
+// The line for a copy or move that runs, as a string key and its values; null
+// when none runs. index counts from 1 and stops at total.
+export function transferLine(view: any): { key: string, values: Record<string, number> } | null {
+    if (!view?.running) return null;
+    const total = view.total ?? 0;
+    return {
+        key: `transfer.${view.mode === "move" ? "move" : "copy"}.running`,
+        values: { index: Math.min((view.index ?? 0) + 1, total), total, percent: view.percent ?? 0 },
+    };
+}
+
+// The list shows this many recordings at a time; the player steps through all.
+export const PAGE_SIZE = 100;
+
+export function pageCount(total: number): number {
+    return Math.max(1, Math.ceil(total / PAGE_SIZE));
+}
+
+// A page that is there: after deletes or a move the last one can be gone.
+export function clampPage(page: number, total: number): number {
+    return Math.min(Math.max(page, 0), pageCount(total) - 1);
+}
+
+// The selection with all of page added, or, when all of it was in, taken out;
+// the other pages' selection stays.
+export function togglePage(selected: Set<string>, page: string[]): Set<string> {
+    const next = new Set(selected);
+    const all = page.length > 0 && page.every((name) => next.has(name));
+    for (const name of page) {
+        if (all) next.delete(name);
+        else next.add(name);
+    }
+    return next;
+}
+
+// The selected names in the list's order (newest first), leaving out any no
+// longer in it.
+export function selectedNames(items: any[], selected: Set<string>): string[] {
+    return items.map((item) => item.name).filter((name) => selected.has(name));
+}
+
+// The selection with name added, or taken out when it was in.
+export function toggleSelected(selected: Set<string>, name: string): Set<string> {
+    const next = new Set(selected);
+    if (next.has(name)) next.delete(name);
+    else next.add(name);
+    return next;
+}
+
 export function durationLabel(seconds: number): string {
     if (!(seconds > 0)) return "";
     const total = Math.round(seconds);
@@ -153,4 +202,19 @@ export function readVarintFields(data: string | ArrayBuffer | Uint8Array): Recor
         else break;
     }
     return fields;
+}
+
+// A damaged stretch of a recording (a capture recovered from a pulled-out drive)
+// stops the browser's player for good with a decode error. The player loads the
+// file again past the spot: 1 s on, then twice as far each time it fails again
+// before getting beyond its last skip, as the browser can go back to a broken
+// packet seconds before the point asked for. null: give up and show the error.
+const SKIP_TRIES = 5;
+export interface Skip { target: number; tries: number }
+export function skipPast(at: number, duration: number, last: Skip | null): Skip | null {
+    const again = !!last && at <= last.target + 1;
+    const tries = again ? last!.tries + 1 : 1;
+    const target = (again ? Math.max(at, last!.target) : at) + 2 ** (tries - 1);
+    if (tries > SKIP_TRIES || !Number.isFinite(duration) || target >= duration) return null;
+    return { target, tries };
 }

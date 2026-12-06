@@ -14,6 +14,7 @@ import hmac
 import json
 import logging
 import os
+import pwd
 import re
 import secrets
 import shutil
@@ -56,6 +57,8 @@ KMS_FIRST_DATA_SEC = 4.0
 PROGRESS_NAME = "progress.txt"
 PROGRESS_RE = re.compile(r"^frame=\s*(\d+)\s*$", re.M)
 KMS_NO_FRAMES = "KMS capture got no frames"
+# The chosen save folder is not there, and no unmounted drive holds it.
+OUTPUT_MISSING = "save folder not found"
 COMPOSITE_SETTLE_SEC = 0.3
 # kmsgrab exits when the plane it picked changes, which happens when the screen
 # layout shifts during start, such as the Quick Access menu closing.
@@ -547,8 +550,12 @@ def mic_cmd(source, output, mono=False):
     return ffmpeg_base() + ["-f", "pulse", "-i", source] + channels + AUDIO_ARGS + FLUSH_ARGS + [output]
 
 
-def mux_cmd(video, audio, output, mic=None, mic_mode="mix", full_range=False):
-    """Mux video with game audio and/or microphone, mixed or as separate tracks."""
+def mux_cmd(video, audio, output, mic=None, mic_mode="mix", full_range=False, repair=False):
+    """Mux video with game audio and/or microphone, mixed or as separate tracks.
+    repair: encode the audio again rather than copy it. A capture left on a drive
+    that was pulled out can hold garbage in its audio (another file's clusters,
+    seen on exFAT), and the player stops for good at the first such packet; the
+    decoder drops them instead."""
     tracks = [path for path in (audio, mic) if path]
     command = ffmpeg_base() + ["-i", video]
     for path in tracks:
@@ -563,7 +570,7 @@ def mux_cmd(video, audio, output, mic=None, mic_mode="mix", full_range=False):
     else:
         for index in range(len(tracks)):
             command += ["-map", f"{index + 1}:a"]
-        command += ["-c", "copy"]
+        command += ["-c:v", "copy"] + (AUDIO_ARGS if repair and tracks else ["-c:a", "copy"])
         if len(tracks) == 2:
             command += [
                 # MP4 players read track names from handler_name.
@@ -703,7 +710,6 @@ def file_has_data(path):
 # 127.0.0.1 only, behind a random token, and only Recording_*.mp4 files from the
 # save folders. Ranges are supported, or the player cannot seek.
 RECORDING_NAME_RE = re.compile(r"^Recording_[0-9A-Za-z_.-]+\.mp4$")
-RECORDING_LIST_LIMIT = 100
 SERVE_CHUNK = 256 * 1024
 REQUEST_LIMIT = 8192
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
@@ -876,6 +882,14 @@ def delete_recording(name):
     except OSError:
         log.exception("could not delete %s", path)
         return False
+    forget_recording(path, jpeg, meta)
+    log.info("deleted %s", path)
+    return True
+
+
+def forget_recording(path, jpeg, meta):
+    """After a recording left the save folder (deleted or moved): its cached
+    thumbnail and the panel's last recording."""
     for cached in (jpeg, meta):
         try:
             os.remove(cached)
@@ -883,8 +897,6 @@ def delete_recording(name):
             pass
     if state.last_file == path:
         state.last_file = ""
-    log.info("deleted %s", path)
-    return True
 
 
 def recording_folders():
@@ -934,7 +946,9 @@ def refresh_latest(items=None):
 
 
 def list_recordings():
-    """Recordings in the current save folder, newest first."""
+    """All recordings in the current save folder, newest first. The list shows
+    them a page at a time; the player steps through them all. Thumbnails of
+    every one are kept (prune_thumbnails), not only of the newest."""
     folder = output_dir()
     items = []
     try:
@@ -950,7 +964,451 @@ def list_recordings():
             continue
         items.append({"name": name, "size": info.st_size, "mtime": int(info.st_mtime)})
     items.sort(key=lambda item: item["mtime"], reverse=True)
-    return items[:RECORDING_LIST_LIMIT]
+    return items
+
+
+# Copying or moving recordings to another folder (a microSD card, say), one job at
+# a time, file by file. Each copy is the user's dd into a hidden ".part" file
+# (copy_file), renamed when complete, so a stopped copy leaves nothing that looks finished;
+# its progress is that file's size, read every TRANSFER_POLL_SEC. A move within
+# one file system is a rename; across file systems it is a copy, then the original
+# is deleted. A name already in the folder gets "_2", "_3", ...: the list only
+# shows names that match RECORDING_NAME_RE, so "(2)" would hide it there.
+TRANSFER_MODES = ("copy", "move")
+TRANSFER_POLL_SEC = 0.5
+# Kept free on the destination beyond the files themselves.
+TRANSFER_SPARE_BYTES = 64 * 1024 ** 2
+
+
+def transfer_name(folder, name):
+    """name, or name with _2, _3, ... before .mp4, whichever is free in folder."""
+    stem, ext = os.path.splitext(name)
+    candidate, number = name, 1
+    while os.path.lexists(os.path.join(folder, candidate)):
+        number += 1
+        candidate = f"{stem}_{number}{ext}"
+    return candidate
+
+
+def same_device(path, folder):
+    try:
+        return os.stat(path).st_dev == os.stat(folder).st_dev
+    except OSError:
+        return False
+
+
+def transfer_view():
+    """The job for the frontend, or None when there has been none."""
+    job = state.transfer
+    if job is None:
+        return None
+    done = job["bytes_done"] + job["current_bytes"]
+    return {
+        "id": job["id"], "mode": job["mode"], "folder": job["folder"], "running": job["running"],
+        "total": job["total"], "index": job["index"], "done": job["done"], "failed": job["failed"],
+        "error": job["error"], "cancelled": job["cancel"], "percent": min(100, int(done * 100 / job["bytes_total"])) if job["bytes_total"] else 0,
+    }
+
+
+# Where SteamOS (udisks) mounts microSD cards and USB drives for the user.
+MEDIA_ROOTS = ("/run/media/", "/media/")
+MOUNTS_FILE = "/proc/self/mounts"
+
+
+def unescape_mount(field):
+    """A path from the mounts table, where spaces and the like are octal escapes."""
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), field)
+
+
+def inside(path, folder):
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+# SteamOS mounts only ext4 cards and drives in game mode (steamos-automount.sh:
+# Steam libraries need symlinks); recordings need none, so these are offered
+# for mounting too.
+MOUNTABLE_FSTYPES = {"exfat", "vfat", "ntfs", "ntfs3", "ext4", "btrfs", "f2fs"}
+# udev hands only these to SteamOS's automount (99-holo-automount.rules).
+DRIVE_NAME_RE = re.compile(r"^(mmcblk\d+(p\d+)?|sd[a-z]+\d*)$")
+
+
+def unmounted_drives(devices):
+    """Cards and USB drives that hold a file system but are not mounted, from
+    lsblk's list: [{device, name, kind, size, fstype}]."""
+    found = []
+    for device in devices:
+        name = device.get("name") or ""
+        hotplug = device.get("hotplug") in (True, 1, "1", "true")
+        if (not DRIVE_NAME_RE.match(name) or not hotplug or device.get("mountpoint")
+                or device.get("mountpoints") not in (None, [], [None])
+                or (device.get("fstype") or "") not in MOUNTABLE_FSTYPES):
+            continue
+        found.append({
+            "device": device.get("path") or f"/dev/{name}",
+            "name": device.get("label") or name,
+            "kind": "sd" if name.startswith("mmcblk") else "usb",
+            "size": int(device.get("size") or 0),
+            "fstype": device["fstype"],
+            "uuid": device.get("uuid") or "",
+        })
+    return found
+
+
+def drive_for_folder(folder, unmounted):
+    """The unmounted drive folder would be on once mounted, or None. udisks
+    mounts a drive at /run/media/<user>/<label>, or its UUID without a label
+    (SteamOS's older /run/media/<name> links point there too)."""
+    for root in MEDIA_ROOTS:
+        if not folder.startswith(root):
+            continue
+        parts = folder[len(root):].split("/")
+        for drive in unmounted:
+            names = {drive["name"], drive.get("uuid")} - {None, ""}
+            if parts[0] in names or (len(parts) > 1 and parts[1] in names):
+                return drive
+    return None
+
+
+async def mount_save_folder(folder):
+    """Mount the card or USB drive the save folder is on, when game mode left
+    it unmounted (exFAT, say); True when the folder is there afterwards."""
+    drive = drive_for_folder(folder, unmounted_drives(await block_devices()))
+    if drive is None:
+        return False
+    log.info("mounting %s for the save folder %s", drive["device"], folder)
+    await mount_drive(drive["device"])
+    return os.path.isdir(folder)
+
+
+async def block_devices():
+    """lsblk's block devices, flat, or [] when it cannot be read."""
+    process = await asyncio.create_subprocess_exec(
+        "lsblk", "-J", "-b", "-l", "-o", "PATH,NAME,LABEL,UUID,FSTYPE,SIZE,HOTPLUG,TYPE,MOUNTPOINT",
+        env=clean_env(), stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), 5)
+        return json.loads(output or b"{}").get("blockdevices") or []
+    except (asyncio.TimeoutError, ValueError):
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        return []
+
+
+async def udisks_mount(name, user):
+    """Ask udisks to mount /dev/name for user, as SteamOS's automount does;
+    the mount point, or "" when it failed."""
+    process = await asyncio.create_subprocess_exec(
+        "busctl", "call", "--allow-interactive-authorization=false", "--expect-reply=true", "--json=short",
+        "org.freedesktop.UDisks2", f"/org/freedesktop/UDisks2/block_devices/{name}",
+        "org.freedesktop.UDisks2.Filesystem", "Mount", "a{sv}", "3",
+        "as-user", "s", user, "auth.no_user_interaction", "b", "true", "options", "s", "noatime",
+        env=clean_env(), stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        output, error = await asyncio.wait_for(process.communicate(), 30)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        return ""
+    if process.returncode != 0:
+        log.error("mounting /dev/%s failed: %s", name, error.decode("utf-8", "replace").strip())
+        return ""
+    try:
+        return json.loads(output)["data"][0]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return ""
+
+
+async def mount_drive(device):
+    """Mount a card or USB drive that list_drives offered as not mounted; its
+    mount point, or "" when it could not be mounted."""
+    offered = {drive["device"]: drive for drive in unmounted_drives(await block_devices())}
+    if device not in offered:
+        return ""
+    name = os.path.basename(device)
+    try:
+        user = pwd.getpwuid(user_ids()[0]).pw_name
+    except (KeyError, OSError):
+        return ""
+    path = await udisks_mount(name, user)
+    if not path or not os.path.isdir(path):
+        return ""
+    # As SteamOS does: the user must be able to write at the top.
+    if await check_output_dir(path):
+        try:
+            os.chmod(path, 0o777)
+        except OSError:
+            pass
+    log.info("mounted %s (%s) at %s", device, offered[device]["fstype"], path)
+    return path
+
+
+def drive_choices(start="", unmounted=()):
+    """The drives a folder picker can start on: the internal one, and each
+    microSD card or USB drive mounted for the user, with its free space. Each
+    starts at start when start is on it (the last folder), else at its top
+    (for the internal drive: the home folder). unmounted, from unmounted_drives,
+    are passed on to be offered for mounting."""
+    start = os.path.realpath(start) if isinstance(start, str) and start else ""
+    drives = []
+    try:
+        with open(MOUNTS_FILE, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        source, path = unescape_mount(fields[0]), unescape_mount(fields[1])
+        if not path.startswith(MEDIA_ROOTS) or any(drive["path"] == path for drive in drives):
+            continue
+        try:
+            free = shutil.disk_usage(path).free
+        except OSError:
+            continue
+        drives.append({
+            "path": path, "name": os.path.basename(path),
+            "kind": "sd" if os.path.basename(source).startswith("mmcblk") else "usb",
+            "free": free, "start": start if start and os.path.isdir(start) and inside(start, path) else path,
+        })
+    drives.sort(key=lambda drive: drive["path"])
+    on_external = start and any(inside(start, drive["path"]) for drive in drives)
+    try:
+        internal_free = shutil.disk_usage(USER_HOME).free
+    except OSError:
+        internal_free = None
+    return {
+        "internal": {
+            "path": USER_HOME, "free": internal_free,
+            "start": start if start and os.path.isdir(start) and not on_external else USER_HOME,
+        },
+        "drives": drives,
+        "unmounted": list(unmounted),
+    }
+
+
+# FAT32 holds no file of 4 GiB or more: a copy there failed only when it got
+# that far, and a recording saved there stops at it.
+FAT_FSTYPES = {"vfat", "msdos", "fat"}
+FAT_FILE_LIMIT = 4 * 1024 ** 3 - 1
+
+
+def folder_mount(folder):
+    """(source, file system type) of the mount that holds folder, or ("", "")."""
+    try:
+        folder = os.path.realpath(folder)
+        with open(MOUNTS_FILE, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except (OSError, TypeError, ValueError):
+        return "", ""
+    best, found = "", ("", "")
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        path = unescape_mount(fields[1])
+        if inside(folder, path) and len(path) >= len(best):
+            best, found = path, (unescape_mount(fields[0]), fields[2])
+    return found
+
+
+def folder_fstype(folder):
+    """The file system type of the mount that holds folder, or "" if unknown."""
+    return folder_mount(folder)[1]
+
+
+def drive_gone(folder):
+    """Whether folder's card or USB drive was pulled out: the folder is gone,
+    or its mount is still there but its device is not (until it is unmounted)."""
+    if not os.path.isdir(folder):
+        return True
+    source = folder_mount(folder)[0]
+    return source.startswith("/dev/") and not os.path.exists(source)
+
+
+def on_fat(folder):
+    return folder_fstype(folder) in FAT_FSTYPES
+
+
+def transfer_start_dir():
+    """Where the folder picker for a copy or move opens: the last folder while it
+    is there (a card can be taken out), else the save folder."""
+    folder = state.prefs.get("transfer_dir") or ""
+    return folder if folder and os.path.isdir(folder) else output_dir()
+
+
+async def check_transfer(names, folder, mode):
+    """Paths to transfer, or an error code: why the job cannot start."""
+    if mode not in TRANSFER_MODES or not isinstance(folder, str) or not folder:
+        return "transfer_invalid"
+    if not isinstance(names, list) or not names or not all(isinstance(name, str) for name in names):
+        return "transfer_invalid"
+    if state.transfer is not None and state.transfer["running"]:
+        return "transfer_busy"
+    folder = os.path.realpath(folder)
+    if folder in {os.path.realpath(path) for path in recording_folders()}:
+        return "transfer_same_folder"
+    if await check_output_dir(folder):
+        return "transfer_not_writable"
+    paths = [path for path in dict.fromkeys(map(find_recording, names)) if path]
+    if not paths:
+        return "transfer_invalid"
+    written = [path for path in paths if mode == "copy" or not same_device(path, folder)]
+    try:
+        # A recording deleted meanwhile has no size.
+        sizes = [os.path.getsize(path) for path in written]
+    except OSError:
+        return "transfer_invalid"
+    if on_fat(folder) and any(size > FAT_FILE_LIMIT for size in sizes):
+        return "transfer_too_large"
+    needed = sum(sizes)
+    try:
+        free = shutil.disk_usage(folder).free
+    except OSError:
+        return "transfer_not_writable"
+    if needed and needed + TRANSFER_SPARE_BYTES > free:
+        return "transfer_no_space"
+    return paths
+
+
+# Each block reaches the drive before the next is written (oflag=dsync). cp
+# only filled the page cache: on a USB drive or card the copy showed 100 % and
+# done while most of it was still being written, and a move to it deleted the
+# original before that. Now the .part file's size is what is on the drive.
+COPY_BLOCK = "8M"
+
+
+async def copy_file(job, path, target):
+    """Copy path to target as the user, through a hidden .part file, written
+    through to the drive and with path's mtime. False if it failed or the job
+    was cancelled; the .part file is gone either way."""
+    folder = os.path.dirname(target)
+    part = os.path.join(folder, f".{os.path.basename(target)}.part")
+    process = await asyncio.create_subprocess_exec(
+        *as_user(["dd", f"if={path}", f"of={part}", f"bs={COPY_BLOCK}", "oflag=dsync", "status=none"]), env=clean_env(),
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    job["process"] = process
+    try:
+        while True:
+            try:
+                await asyncio.wait_for(asyncio.shield(process.wait()), TRANSFER_POLL_SEC)
+                break
+            except asyncio.TimeoutError:
+                try:
+                    job["current_bytes"] = os.path.getsize(part)
+                except OSError:
+                    pass
+                publish()
+        if process.returncode == 0 and not job["cancel"] and not os.path.lexists(target):
+            code, output = await run_user(["touch", "-c", "-r", path, "--", part])
+            if code != 0:
+                log.warning("could not keep the time of %s: %s", path, output.strip())
+            os.rename(part, target)
+            # The new name too, before the copy counts as done (and a move
+            # deletes the original).
+            code, output = await run_user(["sync", "--", folder], timeout=120)
+            if code != 0:
+                log.warning("could not sync %s: %s", folder, output.strip())
+            return True
+        if process.returncode and not job["cancel"]:
+            log.error("copying %s failed: %s", path, (await process.stderr.read()).decode("utf-8", "replace").strip())
+        return False
+    finally:
+        job["process"] = None
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+
+
+async def move_file(path, target):
+    """Rename path to target as the user, within one file system."""
+    code, output = await run_user(["mv", "-n", "--", path, target], timeout=30)
+    if code != 0 or os.path.exists(path) or not os.path.exists(target):
+        log.error("moving %s failed: %s", path, output.strip())
+        return False
+    return True
+
+
+async def run_transfer(job, paths):
+    """Copy or move each of paths in turn. Whatever goes wrong with one file
+    counts as its failure; the job always ends, or no other could start."""
+    try:
+        for index, path in enumerate(paths):
+            if job["cancel"]:
+                break
+            job.update(index=index, current_bytes=0)
+            publish()
+            ok, size = False, 0
+            try:
+                size = os.path.getsize(path) if os.path.exists(path) else 0
+                target = os.path.join(job["folder"], transfer_name(job["folder"], os.path.basename(path)))
+                jpeg, meta = thumb_paths(path) if os.path.exists(path) else ("", "")
+                if job["mode"] == "move" and same_device(path, job["folder"]):
+                    ok = await move_file(path, target)
+                else:
+                    ok = await copy_file(job, path, target)
+                    if ok and job["mode"] == "move":
+                        os.remove(path)
+                if ok and job["mode"] == "move":
+                    forget_recording(path, jpeg, meta)
+            except Exception:
+                log.exception("could not %s %s", job["mode"], path)
+                ok = False
+            if ok:
+                job["done"] += 1
+                log.info("%s %s to %s", "moved" if job["mode"] == "move" else "copied", path, target)
+            elif not job["cancel"]:
+                job["failed"] += 1
+                job["error"] = "transfer_failed"
+            job["bytes_done"] += size
+            job["current_bytes"] = 0
+    finally:
+        job.update(running=False, index=len(paths) if not job["cancel"] else job["index"])
+        if job["mode"] == "move":
+            refresh_latest()
+        publish()
+
+
+async def start_transfer(names, folder, mode):
+    """Start copying or moving recordings; "" if it started, else an error code."""
+    checked = await check_transfer(names, folder, mode)
+    if isinstance(checked, str):
+        return checked
+    try:
+        bytes_total = sum(os.path.getsize(path) for path in checked)
+    except OSError:
+        return "transfer_invalid"
+    folder = os.path.realpath(folder)
+    state.prefs["transfer_dir"] = folder
+    save_prefs()
+    state.transfer = {
+        "id": (state.transfer["id"] + 1) if state.transfer else 1,
+        "mode": mode, "folder": folder, "running": True, "cancel": False, "process": None,
+        "total": len(checked), "index": 0, "done": 0, "failed": 0, "error": "",
+        "bytes_total": bytes_total, "bytes_done": 0, "current_bytes": 0,
+    }
+    state.transfer_task = asyncio.create_task(run_transfer(state.transfer, checked))
+    publish()
+    return ""
+
+
+async def cancel_transfer():
+    """Stop the job after its current file; that file's .part copy is removed."""
+    job, task = state.transfer, state.transfer_task
+    if job is None or not job["running"]:
+        return
+    job["cancel"] = True
+    if job["process"] is not None and job["process"].returncode is None:
+        job["process"].kill()
+    if task is not None:
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def parse_range(header, size):
@@ -1098,7 +1556,7 @@ class State:
         self.latest_file = ""
         self.finished = 0
         self.prefs = {
-            # PipeWire by default: it needs no forced composition or display changes.
+            # KMS by default: everything on screen, cursor and overlays too.
             "method": "kms", "quality": DEFAULT_PRESET, "custom_mbps": DEFAULT_CUSTOM_MBPS,
             "kms_original_color": True, "fps": FRAMERATE,
             # None: the display's own peak.
@@ -1111,6 +1569,8 @@ class State:
             "close_on_start": False,
             # Where recordings go; empty means OUTPUT_DIR.
             "output_dir": "",
+            # The folder recordings were last copied or moved to, where the picker opens.
+            "transfer_dir": "",
         }
         self.lock = asyncio.Lock()
         self.compare_step = ""
@@ -1121,12 +1581,27 @@ class State:
         # The "Record original colors" description, from refresh_original_note;
         # None until it first runs.
         self.original_note = None
-        # "hdr_narrow" when SDR content cannot record in its original colors at all
+        # "hdr_narrow" when SDR content cannot record in its original colors at all,
+        # "hdr_narrow.game" when only SDR layers over an HDR game are affected
         # (refresh_original_note), else "".
         self.original_warning = ""
+        # Whether the save folder was there when last looked at while idle
+        # (notice_save_folder_back); None before that. False after its drive was
+        # pulled out mid-recording.
+        self.output_present = None
+        # Capture folders recover_leftovers could not save, until one is saved
+        # or deleted (leftover_captures).
+        self.recover_failed = set()
+        # The copy or move job (start_transfer) and its task; None before the first.
+        self.transfer = None
+        self.transfer_task = None
         self.reset_capture()
 
     def reset_capture(self):
+        # Whether the capture is written through every SYNC_EVERY_SEC (on a card
+        # or USB drive), and the thread doing it now.
+        self.write_through = False
+        self.sync_task = None
         self.video = None
         self.feeder = None
         self.audio = None
@@ -1186,6 +1661,8 @@ def load_prefs():
         state.prefs["close_on_start"] = saved["close_on_start"]
     if isinstance(saved.get("output_dir"), str) and os.path.isabs(saved["output_dir"]):
         state.prefs["output_dir"] = saved["output_dir"]
+    if isinstance(saved.get("transfer_dir"), str) and os.path.isabs(saved["transfer_dir"]):
+        state.prefs["transfer_dir"] = saved["transfer_dir"]
 
 
 def save_prefs():
@@ -1571,19 +2048,26 @@ async def refresh_original_note():
     output_hdr = external_display() and await read_root_prop(HDR_OUTPUT_PROP) == "1"
     wideness = await read_root_prop(GAMUT_WIDENESS_PROP)
     state.original_note = original_color_note(output_hdr, wideness)
-    state.original_warning = original_color_warning(output_hdr)
+    app_hdr = output_hdr and await read_root_prop(HDR_APP_PROP) == "1"
+    state.original_warning = original_color_warning(output_hdr, app_hdr)
 
 
-def original_color_warning(output_hdr):
-    """"hdr_narrow" on an HDR output that gamescope treats as narrow gamut, else "".
+def original_color_warning(output_hdr, app_hdr=False):
+    """"hdr_narrow" on an HDR output that gamescope treats as narrow gamut, else "";
+    "hdr_narrow.game" there while the focused game renders in HDR.
 
     There no vibrancy is BT.709: 0 takes the display's EDID primaries, 0.5-1 a
     generic wide gamut, and colors over 70% saturation are blended toward their
     unconverted values, which in the BT.2020 output pushes them toward its
     primaries (buildSDRColorimetry, gamescope 3.16.30.1). Both 0 and 1 recorded
     off colors on such a monitor (2026-12-04), so the panel suggests turning HDR off.
+    An HDR game's own picture is HDR10 already and skips that conversion; only
+    SDR layers over it (overlay, notifications) are off, and turning HDR off is
+    no advice there.
     """
-    return "hdr_narrow" if output_hdr and lit_display_wide() is False else ""
+    if not output_hdr or lit_display_wide() is not False:
+        return ""
+    return "hdr_narrow.game" if app_hdr else "hdr_narrow"
 
 
 def free_gb():
@@ -1626,6 +2110,7 @@ def watch_state():
         "error": state.error,
         "error_count": state.error_count,
         "compare_step": state.compare_step,
+        "transfer": transfer_view(),
     }
 
 
@@ -1690,6 +2175,12 @@ def snapshot():
         "hdr_rgb10_failed": _rgb10_order == "",
         "output_dir": output_dir(),
         "output_dir_custom": bool(state.prefs.get("output_dir")),
+        # Recordings past 4 GiB cannot be saved there (FAT_FILE_LIMIT).
+        "output_fat32": on_fat(output_dir()),
+        # On a card or USB drive: Mount Again can help when it is missing.
+        "output_removable": output_dir().startswith(MEDIA_ROOTS),
+        "transfer": transfer_view(),
+        "transfer_start": transfer_start_dir(),
     }
 
 
@@ -2005,15 +2496,20 @@ async def start_recording(method=None):
             target = output_dir()
             if state.prefs.get("output_dir"):
                 # Never create a chosen folder: a missing card would put the
-                # recording on the internal drive under its mount point.
-                if not os.path.isdir(target):
-                    raise RuntimeError(f"save folder not found: {target}")
+                # recording on the internal drive under its mount point. A
+                # card or drive game mode did not mount is mounted first.
+                # Its mount can outlast a pulled-out drive for a moment.
+                if (not os.path.isdir(target) or drive_gone(target)) and not await mount_save_folder(target):
+                    raise RuntimeError(OUTPUT_MISSING)
             else:
                 os.makedirs(target, exist_ok=True)
                 own_path(target)
             work_dir = os.path.join(target, time.strftime(".rec-%Y%m%d-%H%M%S"))
             os.makedirs(work_dir)
             own_path(work_dir)
+            if on_removable(work_dir):
+                # The folder itself first: without it nothing is found again.
+                await asyncio.to_thread(sync_capture, work_dir)
             # Only an external display: a built-in panel may report HDR output while
             # its buffer holds SDR (HDR_OUTPUT_PROP), so there only HDR games go to PQ.
             output_hdr = external_display() and await read_root_prop(HDR_OUTPUT_PROP) == "1"
@@ -2078,12 +2574,18 @@ async def start_recording(method=None):
                                                                     state.prefs["mic_mono"], hdr, fps)
         except Exception as error:
             log.exception("start failed")
+            # A card or USB drive pulled out between the check above and the
+            # capture's first files: its mount goes, and the capture folder with
+            # it. Told as the missing drive it is, not as the file error it gave.
+            pulled = bool(work_dir) and on_removable(work_dir) and drive_gone(os.path.dirname(work_dir))
             if forced_composite:
                 await restore_display(panel_saved)
             if work_dir:
                 await asyncio.to_thread(shutil.rmtree, work_dir, True)
             if str(error) == KMS_NO_FRAMES:
                 fail("kms_no_frames")
+            elif str(error) == OUTPUT_MISSING or pulled:
+                fail("output_missing", output_dir())
             else:
                 fail("start_failed", str(error))
             state.status = "idle"
@@ -2092,6 +2594,7 @@ async def start_recording(method=None):
         state.video, state.feeder, state.audio, state.mic = video, feeder, audio, mic
         state.mic_mode = state.prefs["mic_mode"]
         state.work_dir, state.method, state.kbps, state.size = work_dir, method, kbps, size
+        state.write_through = on_removable(work_dir)
         state.panel_saved = panel_saved
         state.hdr = hdr
         state.fps = fps
@@ -2108,21 +2611,79 @@ async def start_recording(method=None):
         log.info("recording: %s %sx%s %s fps %s kbps%s", method, size[0], size[1], fps, kbps, f" {hdr}" if hdr else "")
 
 
+# A capture on a card or USB drive is written through this often. The kernel
+# keeps writes for up to 30 s (vm.dirty_expire_centisecs) before they reach the
+# drive: a 10 s recording pulled out left not even its folder on an exFAT
+# stick. Measured on one (2026-12-06): 65-74 ms per 7.5 MB, in a thread, with
+# writes stalled at most 0.4 ms meanwhile.
+SYNC_EVERY_SEC = 5
+
+
+def on_removable(folder):
+    """Whether folder is on a card or USB drive (mounted under /run/media)."""
+    return os.path.realpath(folder).startswith(MEDIA_ROOTS)
+
+
+def sync_capture(work_dir):
+    """Write a capture folder's files, the folder and its parent through to the
+    drive, so a pulled drive loses only what came after."""
+    try:
+        names = os.listdir(work_dir)
+    except OSError:
+        return
+    for path in [os.path.join(work_dir, name) for name in names] + [work_dir, os.path.dirname(work_dir)]:
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+# How long a stopped sound process waits to be told of, for a drive pulled out.
+SOUND_STOP_GRACE_SEC = 0.5
+
 async def monitor_capture():
     """Save what exists if the capture dies, for example when gamescope restarts.
 
     A sound process that stops does not end the recording, but is reported.
     """
+    ticks = 0
     while state.status == "recording":
         await asyncio.sleep(1)
         if state.status != "recording":
             return
-        if state.audio is not None and state.audio.returncode is not None and not state.audio_lost:
-            state.audio_lost = True
-            fail("audio_stopped")
-        if state.mic is not None and state.mic.returncode is not None and not state.mic_lost:
-            state.mic_lost = True
-            fail("mic_stopped")
+        ticks += 1
+        if (state.write_through and ticks % SYNC_EVERY_SEC == 0
+                and (state.sync_task is None or state.sync_task.done())):
+            # In a thread, not awaited: a slow drive must not hold up the watch.
+            state.sync_task = asyncio.create_task(asyncio.to_thread(sync_capture, state.work_dir))
+        # The save folder's card or drive was pulled out: nothing more can be
+        # written, and nothing can be saved until it is back.
+        if state.work_dir and drive_gone(state.work_dir):
+            await finish_recording("drive_removed")
+            return
+        audio_stopped = state.audio is not None and state.audio.returncode is not None and not state.audio_lost
+        mic_stopped = state.mic is not None and state.mic.returncode is not None and not state.mic_lost
+        if audio_stopped or mic_stopped:
+            # A pulled-out drive ends the sound first, its device going a moment
+            # later (34 ms on Deck): look again before telling of the sound.
+            await asyncio.sleep(SOUND_STOP_GRACE_SEC)
+            if state.status != "recording":
+                return
+            if state.work_dir and drive_gone(state.work_dir):
+                await finish_recording("drive_removed")
+                return
+            if audio_stopped:
+                state.audio_lost = True
+                fail("audio_stopped")
+            if mic_stopped:
+                state.mic_lost = True
+                fail("mic_stopped")
         feeder_gone = state.feeder is not None and state.feeder.returncode is not None
         if state.video is not None and (state.video.returncode is not None or feeder_gone):
             await finish_recording("capture_stopped")
@@ -2153,22 +2714,42 @@ async def finish_recording(error=""):
         finally:
             if method == "kms":
                 await restore_display(state.panel_saved)
-        try:
-            output = await mux_recording(work_dir, method, state.mic_mode)
-            state.last_file = output
-            state.finished += 1
-            if error:
-                fail(error, detail)
-        except Exception as mux_error:
-            log.exception("save failed")
-            fail("save_failed", f"{mux_error} ({work_dir})")
+        if error == "drive_removed" or (error and drive_gone(work_dir)):
+            # What was written stays on the drive, saved when it is back
+            # (notice_save_folder_back, recover_leftovers).
+            state.output_present = False
+            fail("drive_removed", work_dir)
+        else:
+            try:
+                output = await mux_recording(work_dir, method, state.mic_mode)
+                state.last_file = output
+                state.finished += 1
+                if error:
+                    fail(error, detail)
+            except Exception as mux_error:
+                log.exception("save failed")
+                fail("save_failed", f"{mux_error} ({work_dir})")
         state.reset_capture()
         refresh_latest()
         state.status = "idle"
         publish()
 
 
-async def mux_recording(work_dir, method, mic_mode="mix", stamp=None):
+# What ffmpeg says for a packet its decoder refuses (8.x, and older versions).
+DECODE_ERROR_RE = re.compile(r"Error (submitting packet to decoder|while decoding stream)")
+
+
+async def audio_broken(path):
+    """True when the decoder refuses some of an audio file's packets. Reads the
+    whole file, which takes a moment, so only for recovered captures."""
+    command = ffmpeg_base() + ["-i", path, "-map", "0:a", "-f", "null", "-"]
+    _, output = await run_user(command, timeout=MUX_TIMEOUT_SEC)
+    return bool(DECODE_ERROR_RE.search(output))
+
+
+async def mux_recording(work_dir, method, mic_mode="mix", stamp=None, repair=False):
+    """repair: for a recovered capture, encode the audio again (mux_cmd) when
+    some of it is broken; copied as it is otherwise."""
     video = os.path.join(work_dir, "video.mkv")
     audio = os.path.join(work_dir, "audio.mka")
     mic = os.path.join(work_dir, "mic.mka")
@@ -2183,7 +2764,12 @@ async def mux_recording(work_dir, method, mic_mode="mix", stamp=None):
     with_audio = audio if file_has_data(audio) else None
     with_mic = mic if file_has_data(mic) else None
     full_range = os.path.exists(os.path.join(work_dir, FULL_RANGE_MARK))
-    command = mux_cmd(video, with_audio, output, with_mic, mic_mode, full_range)
+    if repair:
+        broken = [path for path in (with_audio, with_mic) if path and await audio_broken(path)]
+        repair = bool(broken)
+        if broken:
+            log.info("broken audio, encoding it again: %s", ", ".join(broken))
+    command = mux_cmd(video, with_audio, output, with_mic, mic_mode, full_range, repair)
     code, message = await run_user(command, timeout=MUX_TIMEOUT_SEC)
     if code != 0:
         raise RuntimeError(message.strip()[-200:] or f"ffmpeg exited with {code}")
@@ -2242,16 +2828,87 @@ async def recover_leftovers():
                     continue
                 try:
                     state.last_file = await mux_recording(
-                        work_dir, "recovered", state.prefs["mic_mode"], name[len(".rec-"):])
+                        work_dir, "recovered", state.prefs["mic_mode"], name[len(".rec-"):], repair=True)
                     state.finished += 1
+                    state.recover_failed.discard(work_dir)
                     log.info("recovered %s", state.last_file)
                 except Exception as error:
                     log.exception("could not recover %s", work_dir)
+                    state.recover_failed.add(work_dir)
                     fail("save_failed", f"{error} ({work_dir})")
         finally:
             refresh_latest()
             state.status = "idle"
             publish()
+
+
+async def ensure_save_folder():
+    """True when the save folder is there. A card or USB drive the folder is on
+    is mounted first when game mode left it unmounted (exFAT, say), and what a
+    capture left there starts being saved. Not waited for: a long capture on a
+    slow drive takes minutes; the list shows it as being recovered meanwhile
+    (leftover_captures)."""
+    folder = output_dir()
+    if os.path.isdir(folder) and not drive_gone(folder):
+        return True
+    if not folder.startswith(MEDIA_ROOTS) or not await mount_save_folder(folder):
+        return False
+    if state.status == "idle":
+        state.output_present = True
+        asyncio.create_task(recover_leftovers())
+    return True
+
+
+LEFTOVER_NAME_RE = re.compile(r"^\.rec-[0-9A-Za-z_.-]+$")
+
+
+def leftover_captures():
+    """Captures in the save folder still to be saved (recover_leftovers), for
+    the list, as the recordings they will become; not the one recording now.
+    Each is "recovering", "waiting" (recovery runs only while idle) or "failed"
+    (it could not be saved; the list offers to delete it)."""
+    folder = output_dir()
+    current = os.path.basename(state.work_dir or "")
+    try:
+        names = sorted(os.listdir(folder), reverse=True)
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        work_dir = os.path.join(folder, name)
+        if not LEFTOVER_NAME_RE.match(name) or name == current or not file_has_data(os.path.join(work_dir, "video.mkv")):
+            continue
+        status = ("failed" if work_dir in state.recover_failed
+                  else "recovering" if state.status in ("idle", "saving") else "waiting")
+        found.append({"name": f"Recording_{name[len('.rec-'):]}_recovered.mp4", "folder": name, "status": status})
+    return found
+
+
+def delete_leftover(name):
+    """Delete a capture the list shows as failed to recover; False otherwise."""
+    if not isinstance(name, str) or not LEFTOVER_NAME_RE.match(name):
+        return False
+    work_dir = os.path.join(output_dir(), name)
+    if work_dir not in state.recover_failed or not os.path.isdir(work_dir):
+        return False
+    shutil.rmtree(work_dir, True)
+    state.recover_failed.discard(work_dir)
+    log.info("deleted the capture that could not be recovered: %s", work_dir)
+    return not os.path.exists(work_dir)
+
+
+def notice_save_folder_back():
+    """While idle: when the save folder comes back (its drive plugged in again
+    after it was pulled out, or after a start without it), save what a capture
+    left there. Asked with each state the panel reads."""
+    if state.status != "idle":
+        return
+    folder = output_dir()
+    present = os.path.isdir(folder) and not drive_gone(folder)
+    if present and state.output_present is False:
+        log.info("the save folder %s is back; saving what was left there", folder)
+        asyncio.create_task(recover_leftovers())
+    state.output_present = present
 
 
 class Plugin:
@@ -2268,21 +2925,36 @@ class Plugin:
         if state is not None:
             # Also keeps a running comparison from starting its next step.
             state.compare_cancel = True
+            await cancel_transfer()
             await finish_recording()
 
     async def get_state(self):
         await refresh_original_note()
+        notice_save_folder_back()
         return snapshot()
 
     async def list_recordings(self):
         """The save folder's recordings and the address the player loads them from.
 
-        Thumbnails are made only now, as the list asks for them; stale ones go.
+        Thumbnails are made only now, as the list asks for them; stale ones go,
+        but not while the save folder is missing (its drive out): its recordings
+        are only away, and would need theirs made again.
         """
+        present = await ensure_save_folder()
         items = list_recordings()
         refresh_latest(items)
-        await asyncio.to_thread(prune_thumbnails, [item["name"] for item in items])
-        return {"base_url": await recording_server.start(), "items": items}
+        if present:
+            await asyncio.to_thread(prune_thumbnails, [item["name"] for item in items])
+        leftovers = leftover_captures()
+        # Left while a recording ran (waiting then): saved now that it is idle.
+        if state.status == "idle" and any(item["status"] == "recovering" for item in leftovers):
+            asyncio.create_task(recover_leftovers())
+        return {"base_url": await recording_server.start(), "items": items, "recovering": leftovers}
+
+    async def delete_leftover(self, name):
+        """Delete a capture that could not be recovered; the list as it is then."""
+        deleted = await asyncio.to_thread(delete_leftover, name)
+        return {"deleted": deleted, "items": list_recordings(), "recovering": leftover_captures()}
 
     async def delete_recording(self, name):
         deleted = isinstance(name, str) and await asyncio.to_thread(delete_recording, name)
@@ -2290,11 +2962,47 @@ class Plugin:
         refresh_latest(items)
         return {"deleted": bool(deleted), "items": items}
 
+    async def transfer_recordings(self, names, folder, mode):
+        """Copy or move recordings to folder (mode "copy" or "move"), in the
+        background; the state's transfer follows it. error is why it did not start."""
+        error = await start_transfer(names, folder, mode)
+        # The job's id, which the player waits on to close after a move.
+        job_id = state.transfer["id"] if not error and state.transfer else None
+        return {"error": error, "id": job_id, "state": snapshot()}
+
+    async def list_drives(self, start=""):
+        """The internal drive and the mounted microSD cards and USB drives, for
+        the folder pickers; start is the folder the picker would open on."""
+        return drive_choices(start, unmounted_drives(await block_devices()))
+
+    async def mount_drive(self, device):
+        """Mount a card or USB drive list_drives showed as not mounted; the
+        folder it is mounted on, or "" when that failed."""
+        return {"path": await mount_drive(device)}
+
+    async def cancel_transfer(self):
+        await cancel_transfer()
+        return snapshot()
+
     async def retry_rgb10(self):
         """Check 10-bit HDR input again at the next HDR recording."""
         global _rgb10_order
         if state.status == "idle":
             _rgb10_order = None
+        return snapshot()
+
+    async def remount_save_folder(self):
+        """The panel's Mount Again under a pulled-out or missing drive's error:
+        mounts the save folder's drive (mount_save_folder) and saves what a
+        capture left there, or says the drive is still not found."""
+        if state.status != "idle":
+            return snapshot()
+        if await ensure_save_folder():
+            state.error = ""
+            state.error_detail = ""
+            notice_save_folder_back()
+        else:
+            fail("remount_failed", output_dir())
         return snapshot()
 
     async def clear_error(self):

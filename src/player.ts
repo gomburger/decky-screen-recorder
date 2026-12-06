@@ -1,17 +1,21 @@
-// Layer 6: the player and the delete confirmation.
+// Layer 6: the player, the delete confirmation, and copying or moving recordings.
 
+import { openFilePicker } from "@decky/api";
 import { DialogButton, Focusable, GamepadButton, ModalRoot, showModal, staticClasses } from "@decky/ui";
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { deleteRecording } from "./backend";
+import { cancelTransfer, deleteRecording, getState, listDrives, listenState, mountDrive, transferRecordings } from "./backend";
 import { GuardedConfirmModal, guardOpenEcho, markModalShown } from "./focus";
-import { pixelExactBox, recordingLabel, videoLabel } from "./pure";
-import { MODAL_TITLE, NOTE, h, t } from "./shared";
-import { fitPlayerDialog } from "./steam-internals";
+import { pixelExactBox, recordingLabel, skipPast, transferLine, videoLabel } from "./pure";
+import type { Skip } from "./pure";
+import { ERROR_COLOR, FOLDER_PICKER, MODAL_TITLE, NOTE, h, t } from "./shared";
+import { fitFilePicker, fitPlayerDialog, narrowDialog } from "./steam-internals";
 
 // Recording list and player. The backend serves the files on 127.0.0.1 (Steam's
 // pages cannot open local files); Steam's browser engine plays the H.264/AAC MP4s.
 const SEEK_SECONDS = 5;
+// HTMLMediaElement's MediaError.MEDIA_ERR_DECODE.
+const MEDIA_ERR_DECODE = 3;
 
 // Asks first; resolves with the remaining items once the file is gone.
 export function confirmDelete(item: any, onDeleted: (items: any) => void) {
@@ -24,10 +28,173 @@ export function confirmDelete(item: any, onDeleted: (items: any) => void) {
     }));
 }
 
+const FSTYPE_NAMES: Record<string, string> = { exfat: "exFAT", vfat: "FAT32", ntfs: "NTFS", ntfs3: "NTFS" };
+const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+
+// The drives to pick a folder on: the internal one, then each microSD card or
+// USB drive, whose top is hard to find by browsing from the home folder. Game
+// mode mounts only ext4 ones; the others (exFAT and the like) are mounted here
+// when picked.
+function DriveModal({ drives, onPick, closeModal }: any) {
+    useEffect(markModalShown, []);
+    const [mounting, setMounting] = useState("");
+    const [notice, setNotice] = useState("");
+    const choose = (start: string) => {
+        onPick(start);
+        closeModal?.();
+    };
+    const mount = (drive: any) => {
+        if (mounting) return;
+        setMounting(drive.device);
+        setNotice("");
+        mountDrive(drive.device).then((result: any) => {
+            if (result?.path) choose(result.path);
+            else setNotice(t("drive.mount_failed"));
+        }).catch(() => setNotice(t("drive.mount_failed"))).finally(() => setMounting(""));
+    };
+    const button = (label: string, side: string, onClick: () => void) => h(DialogButton, {
+        style: { display: "flex", justifyContent: "space-between", gap: "12px", marginBottom: "8px" },
+        disabled: !!mounting,
+        onClick,
+    }, h("span", null, label), side ? h("span", { style: { color: "#8b929a" } }, side) : null);
+    const free = (bytes: any) => (bytes !== null && bytes !== undefined ? t("free", { gb: gb(bytes) }) : "");
+    const unmounted = drives.unmounted ?? [];
+    return h(ModalRoot, { closeModal },
+        h("div", { className: staticClasses.Title, style: MODAL_TITLE }, t("drive.title")),
+        h(Focusable, { "flow-children": "column" },
+            button(t("drive.internal"), free(drives.internal?.free), () => choose(drives.internal?.start)),
+            ...(drives.drives ?? []).map((drive: any) =>
+                button(`${t(`drive.${drive.kind}`)} · ${drive.name}`, free(drive.free), () => choose(drive.start))),
+            ...unmounted.map((drive: any) =>
+                button(`${t(`drive.${drive.kind}`)} · ${drive.name}`,
+                    mounting === drive.device ? t("drive.mounting") : t("drive.unmounted", { fstype: FSTYPE_NAMES[drive.fstype] ?? String(drive.fstype).toUpperCase() }),
+                    () => mount(drive)))),
+        notice ? h("div", { style: { ...NOTE, color: ERROR_COLOR } }, notice)
+        : drives.drives?.length || unmounted.length ? null : h("div", { style: NOTE }, t("drive.none")));
+}
+
+// Asks for the drive, then opens Decky's folder picker on it: on the last folder
+// when that is on the drive, else at its top. Resolves with the folder, or null
+// when either was closed.
+export function pickFolder(start: string): Promise<string | null> {
+    if (!openFilePicker) return Promise.resolve(null);
+    return listDrives(start).then((drives: any) => new Promise<string | null>((resolve) => {
+        let picked = false;
+        guardOpenEcho();
+        showModal(h(DriveModal, {
+            drives,
+            onPick: (from: string) => {
+                picked = true;
+                guardOpenEcho();
+                fitFilePicker(openFilePicker(FOLDER_PICKER, from, false, true))
+                    .then((result: any) => resolve(result?.realpath || result?.path || null))
+                    .catch(() => resolve(null));
+            },
+        }), undefined, { fnOnClose: () => { if (!picked) resolve(null); } });
+    })).catch(() => null);
+}
+
+// Picks a folder and copies or moves names there in the background, showing
+// its progress. Resolves with the job's id and "" when it started, why it did
+// not, or null when no folder was picked.
+export function chooseTransfer(names: string[], mode: "copy" | "move", start: string): Promise<{ error: string; id?: number } | null> {
+    if (!names.length) return Promise.resolve(null);
+    return pickFolder(start).then((folder) => {
+        if (!folder) return null;
+        return transferRecordings(names, folder, mode).then((result: any) => {
+            const error = result?.error ?? "";
+            if (!error) {
+                guardOpenEcho();
+                showModal(h(TransferModal, null));
+            }
+            return { error, id: result?.id ?? undefined };
+        });
+    }).catch(() => null);
+}
+
+// The running copy or move, then how it ended. B or Close leaves it running in
+// the background, where the panel's status card still shows it.
+function TransferModal({ closeModal }: any) {
+    useEffect(markModalShown, []);
+    const state = useTransferState();
+    const job = state?.transfer;
+    if (!job) return h(ModalRoot, { closeModal }, h("div", { style: NOTE }, t("status.loading")));
+    const line = transferLine(job);
+    const percent = job.running ? job.percent : (job.cancelled || job.failed ? job.percent : 100);
+    const title = job.running ? t(`transfer.${job.mode}.title`)
+        : job.failed ? t("transfer.failed") : job.cancelled ? t(`transfer.${job.mode}.cancelled`) : t(`transfer.${job.mode}.done`);
+    const detail = job.running ? t(line!.key, line!.values)
+        : job.failed ? t("transfer.failed.count", { failed: job.failed, total: job.total })
+        : t("transfer.count", { done: job.done, total: job.total });
+    return h(ModalRoot, { closeModal },
+        h("div", { className: staticClasses.Title, style: MODAL_TITLE }, title),
+        h("div", { style: { ...NOTE, fontVariantNumeric: "tabular-nums", color: job.failed && !job.running ? ERROR_COLOR : NOTE.color } }, detail),
+        h("div", { style: { height: "8px", borderRadius: "4px", background: "#3d4450", overflow: "hidden", margin: "10px 0" } },
+            h("div", { style: { height: "100%", width: `${percent}%`, background: "#1a9fff" } })),
+        h("div", { style: { ...NOTE, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, t("transfer.folder", { folder: job.folder })),
+        h(Focusable, { "flow-children": "row", style: { display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "16px" } },
+            job.running ? h(DialogButton, { style: PLAYER_BUTTON, onClick: () => { cancelTransfer().catch(() => {}); } }, t("transfer.cancel")) : null,
+            h(DialogButton, { style: PLAYER_BUTTON, onClick: () => closeModal?.() }, job.running ? t("transfer.hide") : t("ok"))));
+}
+
+// Copy, move or delete the recording the player shows.
+const OPTIONS_WIDTH = 360;
+
+function OptionsModal({ onChoose, canDelete, busy, closeModal }: any) {
+    useEffect(markModalShown, []);
+    const title = useRef<any>(null);
+    useLayoutEffect(() => narrowDialog(title.current, OPTIONS_WIDTH), []);
+    const choose = (action: string) => {
+        closeModal?.();
+        onChoose(action);
+    };
+    const button = (action: string, disabled = false) => h(DialogButton, {
+        style: { marginBottom: "8px" }, disabled, onClick: () => choose(action),
+    }, t(action));
+    return h(ModalRoot, { closeModal },
+        h("div", { ref: title, className: staticClasses.Title, style: MODAL_TITLE }, t("options")),
+        h(Focusable, { "flow-children": "column" },
+            button("copy", busy), button("move", busy), canDelete ? button("delete") : null),
+        busy ? h("div", { style: NOTE }, t("err.transfer_busy")) : null);
+}
+
+// With state events the job's progress comes twice a second; without them, or
+// when they stop, it is asked for this often while the job runs.
+const TRANSFER_ASK_MS = 1000;
+
+// The backend's state while a modal is open, for the copy or move job: told by
+// events, asked for while a job runs and no event came for a while.
+export function useTransferState() {
+    const [state, setState] = useState<any>(null);
+    const running = useRef(false);
+    useEffect(() => {
+        let alive = true;
+        let seq = -1;
+        let toldAt = 0;
+        const take = (next: any) => {
+            if (!alive || !next || next.seq < seq) return;
+            seq = next.seq ?? seq;
+            running.current = !!next.transfer?.running;
+            // Events carry less than an answer; what they leave out is kept.
+            setState((last: any) => ({ ...last, ...next }));
+        };
+        const ask = () => getState().then(take).catch(() => {});
+        ask();
+        const stop = listenState((next: any) => { toldAt = Date.now(); take(next); });
+        const timer = setInterval(() => {
+            if (running.current && Date.now() - toldAt >= TRANSFER_ASK_MS) ask();
+        }, TRANSFER_ASK_MS);
+        return () => { alive = false; stop(); clearInterval(timer); };
+    }, []);
+    return state;
+}
+
 // Height the player's title, hint/delete row, dialog padding and Steam's bars
 // take from the screen, measured on Deck (534 px tall). Only until the player
 // has measured what it really has: at 1500x844 it was 235.
 const PLAYER_CHROME = 222;
+
+const PLAYER_BUTTON = { width: "auto", minWidth: "80px", flex: "0 0 auto" };
 
 // Plays items[index]; L1 and R1 step to the previous and next recording in the
 // album's order (newest first), stopping at either end.
@@ -46,6 +213,9 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
     const [shown, setShown] = useState<any>(null);
     const [index, setIndex] = useState(startIndex);
     const [failed, setFailed] = useState(false);
+    // Damaged parts skipped in this recording (skipPast), and the last skip.
+    const [skipped, setSkipped] = useState(false);
+    const lastSkip = useRef<Skip | null>(null);
     const [full, setFull] = useState(false);
     // Tallest video box that keeps the dialog between Steam's top and bottom bars.
     const [boxMax, setBoxMax] = useState<any>(null);
@@ -75,6 +245,8 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
         const next = index + by;
         if (next < 0 || next >= items.length) return;
         setFailed(false);
+        setSkipped(false);
+        lastSkip.current = null;
         video.current?.pause();
         setIndex(next);
     };
@@ -112,6 +284,23 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
         return true;
     };
     const frameReady = () => setShown(url);
+    const onVideoError = (event: any) => {
+        const element = event?.target;
+        const skip = element?.error?.code === MEDIA_ERR_DECODE
+            ? skipPast(element.currentTime, element.duration, lastSkip.current) : null;
+        if (!skip) {
+            setFailed(true);
+            frameReady();
+            return;
+        }
+        lastSkip.current = skip;
+        setSkipped(true);
+        element.addEventListener("loadedmetadata", () => {
+            element.currentTime = skip.target;
+            element.play().catch(() => {});
+        }, { once: true });
+        element.load();
+    };
     const page = holder.current?.ownerDocument;
     const view = page?.defaultView;
     // Full screen draws a video that fits one pixel to one (pixelExactBox);
@@ -149,7 +338,7 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
         playsInline: true,
         onLoadedMetadata: sizeKnown,
         onLoadedData: frameReady,
-        onError: () => { setFailed(true); frameReady(); },
+        onError: onVideoError,
         style: { background: "#000", display: "block", ...placeVideo(url) },
     })];
     // Steam's window, not this plugin's context. Known from the second render
@@ -161,6 +350,33 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
         closeModal?.();
         onDelete(item);
     };
+    // Copy or move this recording. A move that went through closes the player,
+    // as its file has left the save folder; the list behind it follows.
+    const transferState = useTransferState();
+    const transfer = transferState?.transfer;
+    const [notice, setNotice] = useState("");
+    const [movingJob, setMovingJob] = useState<any>(null);
+    const options = () => {
+        if (full) return;
+        guardOpenEcho();
+        showModal(h(OptionsModal, {
+            canDelete: !!onDelete,
+            busy: !!transfer?.running,
+            onChoose: (action: string) => (action === "delete" ? remove() : startTransfer(action as "copy" | "move")),
+        }));
+    };
+    const startTransfer = (mode: "copy" | "move") => {
+        setNotice("");
+        chooseTransfer([item.name], mode, transferState?.transfer_start || transferState?.output_dir || "").then((started) => {
+            if (started?.error) setNotice(t(`err.${started.error}`));
+            else if (started && mode === "move" && started.id !== undefined) setMovingJob(started.id);
+        });
+    };
+    useEffect(() => {
+        if (movingJob === null || !transfer || transfer.id !== movingJob || transfer.running) return;
+        setMovingJob(null);
+        if (transfer.done) closeModal?.();
+    }, [movingJob, transfer?.id, transfer?.running]);
     // The video box gets what the rest of the dialog leaves between Steam's bars.
     // One pixel spare: offset sizes are whole pixels, and the title line is not
     // (35.33 px with its 20 and 16 px text), so the dialog ran a fraction of a pixel
@@ -207,6 +423,8 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
             onGamepadDirection: onDirection,
             onButtonDown,
             onOptionsButton: toggleFull,
+            onMenuButton: options,
+            onMenuActionDescription: full ? undefined : t("options"),
             onOptionsActionDescription: t("player.fullscreen"),
             onSecondaryButton: full ? undefined : remove,
             onSecondaryActionDescription: onDelete && !full ? t("delete") : undefined,
@@ -230,12 +448,13 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
             style: { position: "fixed", inset: 0, zIndex: 10000, background: "#000", display: full ? "block" : "none" },
         }), page.body) : null,
         h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginTop: "8px" } },
-            h("div", { style: NOTE }, failed ? t("player.error") : t("player.hint")),
+            h("div", { style: notice ? { ...NOTE, color: ERROR_COLOR } : NOTE },
+                notice || t(failed ? "player.error" : skipped ? "player.skipped" : "player.hint")),
             // Hidden but kept while full: removing it shortened the modal, which
             // moved the video up and down while Steam's focus ring stayed where it
             // was. Up and down are blocked while full, so focus cannot reach it.
-            onDelete ? h(DialogButton, {
-                style: { width: "auto", minWidth: "100px", flex: "0 0 auto", visibility: full ? "hidden" : "visible" },
-                onClick: remove,
-            }, t("delete")) : null));
+            h(DialogButton, {
+                style: { ...PLAYER_BUTTON, minWidth: "100px", visibility: full ? "hidden" : "visible" },
+                onClick: options,
+            }, t("options"))));
 }

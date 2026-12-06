@@ -22,7 +22,7 @@
 //
 // Steam's DOM
 // - The dialog around the player and the list: its scrolling ancestor and the
-//   DialogContent class, 660 px wide (fitPlayerDialog): Steam's own size and padding.
+//   DialogContent class, 660 px wide (fitPlayerDialog, narrowDialog): Steam's own size and padding.
 // - .deckyFilePicker and .Panel in Decky's folder picker (fitFilePicker): the picker
 //   keeps its height, and on Deck's screen its top and bottom may be cut off.
 // - findSP()'s page (guardOpenEcho in focus.ts; panel.ts; test-pattern.ts;
@@ -181,6 +181,17 @@ let playerFrame = 153;
 // `frameOf(dialog)` measures the dialog outside the video box; without it, the
 // player's last measure is used. Returns the box's height and an undo, or null.
 // Called from a layout effect, so the wider dialog is the first one painted.
+// A short modal (the player's options) narrower than Steam's 660 px, until the
+// function it returns puts the width back.
+export function narrowDialog(inner: any, width: number) {
+    let dialog = inner;
+    while (dialog && !dialog.classList?.contains("DialogContent")) dialog = dialog.parentElement;
+    if (!dialog) return undefined;
+    const saved = dialog.style.width;
+    dialog.style.width = `${width}px`;
+    return () => { dialog.style.width = saved; };
+}
+
 export function fitPlayerDialog(inner: any, frameOf?: (dialog: any) => number) {
     let scroller = inner;
     while (scroller && scroller.ownerDocument.defaultView.getComputedStyle(scroller).overflowY !== "auto") {

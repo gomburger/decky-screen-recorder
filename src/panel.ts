@@ -3,12 +3,13 @@
 import { ButtonItem, DropdownItem, Field, Navigation, PanelSection, PanelSectionRow, SliderField, ToggleField, findSP } from "@decky/ui";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { openFilePicker } from "@decky/api";
-import { clearError, getState, retryRgb10, setCustomMbps, setFps, setHdrPaperWhite, setHdrPeak, setKmsOriginalColor, setMethod, setMic, setMicMode, setMicMono, setCloseOnStart, setOutputDir, setQuality, startComparison, startRecording, stopRecording } from "./backend";
+import { clearError, getState, remountSaveFolder, retryRgb10, setCustomMbps, setFps, setHdrPaperWhite, setHdrPeak, setKmsOriginalColor, setMethod, setMic, setMicMode, setMicMono, setCloseOnStart, setOutputDir, setQuality, startComparison, startRecording, stopRecording } from "./backend";
 import { MENU_RETURN_MS, RECORD_GUARD_MS, ScrollGroup, ScrollPanel, Slot, TopGroup, findScroller, focusOnceShown, forgetMenu, menuOpenId, menuOpenedAt, menuScrollTop, notePanelShown, panelShownAt, panelTop, pinnedTopStyle, resetPanelScroll, restartMenuReturn, slotElements } from "./focus";
-import { basename, formatTime, mbps, withPendingPrefs } from "./pure";
+import { basename, formatTime, mbps, transferLine, withPendingPrefs } from "./pure";
+import { pickFolder } from "./player";
 import { openLastRecording, openRecordings } from "./recordings";
 import { CARD, DOT, ERROR_COLOR, FILE_NAME, IDLE_COLOR, NOTE, RECORDING_COLOR, WARN_COLOR, h, t } from "./shared";
-import { fitFilePicker, openHdrSettings, steamHdrEnabled } from "./steam-internals";
+import { openHdrSettings, steamHdrEnabled } from "./steam-internals";
 import { showTestPattern } from "./test-pattern";
 import { cachedState, notifyListIcon, rememberState, watchRecording } from "./watch";
 
@@ -33,7 +34,6 @@ function saveSlider(key: string, save: (value: number) => Promise<any>, value: n
     }), SLIDER_SAVE_MS);
 }
 // Decky's folder picker (FileSelectionType.FOLDER); missing on old Decky versions.
-const FOLDER_PICKER = 1;
 
 const POLL_MS = 1000;
 const TICK_MS = 250;
@@ -45,6 +45,9 @@ function Note({ color, children }: any) {
 // Steam's color for a disabled Field's description (read from its stylesheet,
 // 2026-11-19); a note under a disabled dropdown matches the toggles' own lines.
 const DISABLED_NOTE_COLOR = "rgb(103, 112, 123)";
+// Errors of a save folder whose drive is gone, under which Mount Again shows
+// when the folder is on a card or USB drive (the state's output_removable).
+const DRIVE_ERRORS = ["drive_removed", "output_missing", "remount_failed"];
 
 function OptionNote({ divider, disabled, children }: any) {
     return h("div", { style: {
@@ -111,6 +114,12 @@ export function App() {
     // Where the top block rests below the scroller's top edge, measured unpinned.
     const [pinOffset, setPinOffset] = useState<any>(null);
     const [toolsOpen, setToolsOpen] = useState(loadToolsOpen);
+    // Mount Again is running; the button stays off until it answers.
+    const [remounting, setRemounting] = useState(false);
+    const remount = () => {
+        setRemounting(true);
+        remountSaveFolder().then(setS).catch(() => {}).finally(() => setRemounting(false));
+    };
     const toggleTools = useCallback(() => setToolsOpen((open: boolean) => {
         saveToolsOpen(!open);
         return !open;
@@ -217,6 +226,8 @@ export function App() {
     const keepHighlights = s.prefs.hdr_paper_white === paperWhiteOn;
     const showRgb10Retry = idle && method === "kms" && s.hdr_rgb10_failed;
     const hdrNarrow = method === "kms" && s.original_color && s.original_color_warning === "hdr_narrow";
+    // The same monitor with an HDR game in front: its picture keeps its colors.
+    const hdrNarrowGame = method === "kms" && s.original_color && s.original_color_warning === "hdr_narrow.game";
     const changeHdrPeak = (value: number) => saveSlider("hdr_peak", setHdrPeak, value, s, setS);
     const toggle = () => {
         if (Date.now() - panelShownAt < RECORD_GUARD_MS) return undefined;
@@ -226,6 +237,7 @@ export function App() {
         return (recording ? stopRecording() : startRecording()).then(setS).catch(() => {});
     };
     const accent = capturing ? RECORDING_COLOR : IDLE_COLOR;
+    const transfer = transferLine(s.transfer);
 
     return ScrollPanel(
         // While recording, the status card and the stop button stay pinned at the
@@ -244,7 +256,9 @@ export function App() {
                         capturing && ["plain", "external", "external_sdr"].includes(s.hdr) ? h(Note, null, t(`hdr.${s.hdr}`)) : null,
                         s.compare_step ? h(Note, null, t("compare.step", {
                             index: s.compare_index, steps: s.compare_steps, method: t(`method.${s.compare_step}`),
-                        })) : null)),
+                        })) : null,
+                        // A copy or move runs beside a recording or on its own.
+                        transfer ? h(Note, null, t(transfer.key, transfer.values)) : null)),
                 capturing ? h("div", { style: { fontSize: "22px", fontWeight: "bold", fontVariantNumeric: "tabular-nums", color: RECORDING_COLOR } },
                     formatTime(Math.floor(elapsed))) : null)),
             // Idle, the option below closes the group with its line; while capturing
@@ -260,6 +274,7 @@ export function App() {
                 onChange: (enabled: boolean) => setCloseOnStart(enabled).then(setS),
             }))),
             s.error ? Row(h(Note, { color: ERROR_COLOR }, t(`err.${s.error}`) + (s.error_detail ? ` (${s.error_detail})` : ""))) : null,
+            DRIVE_ERRORS.includes(s.error) && idle && s.output_removable ? Row(h(ButtonItem, { layout: "below", disabled: remounting, onClick: remount }, t("remount"))) : null,
             s.error ? Row(h(ButtonItem, { layout: "below", onClick: () => clearError().then(setS) }, t("dismiss"))) : null,
             // 10-bit HDR input failed: recordings use NV12 until this retry. Under the
             // start button, where it is seen before recording; hidden while capturing.
@@ -285,8 +300,9 @@ export function App() {
                 label: t("original.label"),
                 // An HDR output gamescope treats as narrow gamut: no setting gives the
                 // original colors, on or off, so the warning comes first.
-                description: hdrNarrow ? h("div", null,
-                    h("div", { style: { color: WARN_COLOR, marginBottom: "4px" } }, t("original.warn.hdr_narrow")),
+                description: hdrNarrow || hdrNarrowGame ? h("div", null,
+                    h("div", { style: { color: hdrNarrow ? WARN_COLOR : undefined, marginBottom: "4px" } },
+                        t(hdrNarrow ? "original.warn.hdr_narrow" : "original.warn.hdr_narrow.game")),
                     t(`original.note.${s.original_color}`)) : t(`original.note.${s.original_color}`),
                 bottomSeparator: hdrNarrow ? "none" : "standard",
                 disabled: !idle,
@@ -402,19 +418,22 @@ export function App() {
         h(PanelSection, { title: t("section.saved") }, ScrollGroup(
             InfoRow({ key: "folder" },
                 h(Note, null, s.output_dir),
-                s.free_gb !== null ? h(Note, null, t("free", { gb: s.free_gb })) : null),
-            // The picker is a modal too. Browsing can outlast MENU_RETURN_MS, so
-            // the return is marked again when it closes, keeping the first scroll.
-            openFilePicker ? Row(h(Slot, { key: "change", id: "change", menu: true }, h(ButtonItem, {
+                s.free_gb !== null ? h(Note, null, t("free", { gb: s.free_gb })) : null,
+                // FAT32 holds no file of 4 GiB: a long recording stops there.
+                s.output_fat32 ? h("div", { style: { ...NOTE, color: WARN_COLOR } }, t("folder.fat32")) : null),
+            // The drive choice and the picker are modals too. Browsing can outlast
+            // MENU_RETURN_MS, so the return is marked again when they close,
+            // keeping the first scroll.
+            typeof openFilePicker === "function" ? Row(h(Slot, { key: "change", id: "change", menu: true }, h(ButtonItem, {
                 layout: "below",
                 bottomSeparator: "none",
                 disabled: !idle || !!s.compare_step,
-                onClick: () => fitFilePicker(openFilePicker(FOLDER_PICKER, s.output_dir, false, true))
+                onClick: () => pickFolder(s.output_dir)
                     .finally(() => {
                         if (menuOpenId !== "change") return;
                         restartMenuReturn();
                     })
-                    .then((picked: any) => (picked?.realpath || picked?.path ? setOutputDir(picked.realpath || picked.path).then(setS) : null))
+                    .then((folder) => (folder ? setOutputDir(folder).then(setS) : null))
                     .catch(() => {}),
             }, t("folder.change")))) : null,
             s.output_dir_custom ? Row(h(ButtonItem, {
