@@ -13,6 +13,7 @@ import pathlib
 import random
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -146,6 +147,56 @@ def panel_edid(vendor, product, model="", hdr=True):
     data[54:59] = b"\x00\x00\x00\xfc\x00"
     data[59:72] = (model + "\n").ljust(13).encode()[:13]
     return bytes(data)
+
+
+def narrow_edid(red=(0.585, 0.364), green=(0.350, 0.580), blue=(0.163, 0.143), white=(0.3127, 0.3290)):
+    """A base-block EDID with those chromaticities (an sRGB-narrow monitor by default)."""
+    data = bytearray(panel_edid("ZZZ", 1, hdr=True))
+    codes = [round(value * 1024) for point in (red, green, blue, white) for value in point]
+    data[25] = (codes[0] & 3) << 6 | (codes[1] & 3) << 4 | (codes[2] & 3) << 2 | (codes[3] & 3)
+    data[26] = (codes[4] & 3) << 6 | (codes[5] & 3) << 4 | (codes[6] & 3) << 2 | (codes[7] & 3)
+    data[27:35] = bytes(code >> 2 for code in codes)
+    return bytes(data)
+
+
+def gamescope_sdr_pq(color, white_nits, forward, edge=17):
+    """An 8-bit SDR color as gamescope 3.16.30.2 puts it on a PQ output: BT.2020 PQ
+    (0..1) through its shaper and 17-point 3D LUT (calcColorTransform, grid points
+    past the white clamped to it, tetrahedral lookup); forward: the display's RGB to
+    BT.2020 (the color transform at vibrancy 0 on a narrow display)."""
+    def pq(nits):
+        return main.pq_from_nits(nits)
+
+    def nits(e):
+        m1, m2, c1, c2, c3 = 2610 / 16384, 2523 / 32, 3424 / 4096, 2413 / 128, 2392 / 128
+        p = e ** (1 / m2)
+        return (max(p - c1, 0.0) / (c2 - c3 * p)) ** (1 / m1) * 10000
+
+    top = pq(white_nits)
+
+    def source(index):
+        # The shaper's inverse at a grid point, clamped to the white.
+        value = index / (edge - 1)
+        return 1.0 if value >= top else (nits(value) / white_nits) ** (1 / 2.2)
+
+    def lut(r, g, b):
+        linear = [source(index) ** 2.2 * white_nits for index in (r, g, b)]
+        return [pq(max(sum(forward[i][k] * linear[k] for k in range(3)), 0.0)) for i in range(3)]
+
+    coords = [pq((value / 255) ** 2.2 * white_nits) * (edge - 1) for value in color]
+    base = [min(int(c), edge - 2) for c in coords]
+    frac = [c - b for c, b in zip(coords, base)]
+    order = sorted(range(3), key=lambda axis: -frac[axis])
+    corner = list(base)
+    result = [0.0, 0.0, 0.0]
+    previous = lut(*corner)
+    weights = [1 - frac[order[0]], frac[order[0]] - frac[order[1]], frac[order[1]] - frac[order[2]], frac[order[2]]]
+    result = [w * v for w, v in zip([weights[0]] * 3, previous)]
+    for step, axis in enumerate(order):
+        corner[axis] += 1
+        value = lut(*corner)
+        result = [a + weights[step + 1] * v for a, v in zip(result, value)]
+    return result
 
 
 class Builders(unittest.TestCase):
@@ -890,7 +941,8 @@ class Builders(unittest.TestCase):
         self.assertEqual(main.bitrate_for("unknown", 800), 7500)
 
     def test_color_filters(self):
-        self.assertIn(f"hwmap=derive_device=vaapi,{main.KMS_COLOR_FILTER}", main.kms_cmd("v.mkv", 1))
+        kms = main.kms_cmd("v.mkv", 1)
+        self.assertTrue(kms[kms.index("-vf") + 1].startswith(f"hwmap=derive_device=vaapi,{main.KMS_COLOR_FILTER},"))
         self.assertIn(f"{main.PW_COLOR_FILTER},format=nv12,hwupload", main.pw_encode_cmd("v.mkv", 1280, 800, 1))
 
     def test_hdr_command(self):
@@ -906,7 +958,7 @@ class Builders(unittest.TestCase):
         self.assertIn("h264_vulkan", command)
 
     def test_hdr_command_rgb10(self):
-        """The shader modes take 10-bit RGB; the plain mode stays on NV12."""
+        """Every HDR mode takes 10-bit RGB, or NV12 with debanding without it."""
         for mode in main.HDR_SHADER_MODES:
             command = main.kms_hdr_cmd("v.mkv", 1, 60, mode, rgb10=True)
             video_filter = command[command.index("-vf") + 1]
@@ -917,9 +969,6 @@ class Builders(unittest.TestCase):
             self.assertNotIn("deband", video_filter, mode)
             command = main.kms_hdr_cmd("v.mkv", 1, 60, mode)
             self.assertIn(main.DEBAND, command[command.index("-vf") + 1], mode)
-        plain = main.kms_hdr_cmd("v.mkv", 1, 60, "plain", rgb10=True)
-        self.assertIn("hwdownload,format=nv12,hwupload", plain[plain.index("-vf") + 1])
-        self.assertIn(main.DEBAND, plain[plain.index("-vf") + 1])
 
     def test_rgb10_order(self):
         self.assertEqual(main.rgb10_order_from(bytes((253, 1, 0, 255))), "ok")
@@ -968,7 +1017,7 @@ class Builders(unittest.TestCase):
         deck = main.kms_hdr_cmd("v.mkv", 1, shader="/proc/self/fd/9")
         self.assertIn("custom_shader_path=/proc/self/fd/9,", deck[deck.index("-vf") + 1])
         self.assertTrue(os.path.isfile(main.DECK_SHADER))
-        for mode in ("plain", "external"):
+        for mode in ("deck", "external"):
             command = main.kms_hdr_cmd("v.mkv", 1, 60, mode)
             video_filter = command[command.index("-vf") + 1]
             self.assertNotIn("contrast", video_filter, mode)
@@ -1025,6 +1074,183 @@ class Builders(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr[-300:])
             # within the 8-bit PQ input steps and the limited-range round trip
             self.assertLessEqual(abs(result.stdout[32 * 64 + 32] - expected), 4, nits)
+
+    def test_sdr_gamut_matrix(self):
+        """BT.2020 to the display's RGB: for BT.709 primaries, the standard matrix."""
+        matrix = main.sdr_gamut_matrix(main.SRGB_PRIMARIES, main.D65_WHITE)
+        expected = ((1.6605, -0.5876, -0.0728), (-0.1246, 1.1329, -0.0083), (-0.0182, -0.1006, 1.1187))
+        for row, want in zip(matrix, expected):
+            for value, number in zip(row, want):
+                self.assertAlmostEqual(value, number, places=3)
+        edid = narrow_edid()
+        self.assertEqual(main.edid_white(edid), (round(0.3127 * 1024) / 1024, round(0.3290 * 1024) / 1024))
+        self.assertAlmostEqual(main.edid_primaries(edid)[1][1], 0.580, places=2)
+        self.assertIsNone(main.edid_white(bytes(128)))
+
+    def test_narrow_sdr_colorimetry(self):
+        """Only a narrow display whose colorimetry is its EDID's, with a gamescope
+        that keeps saturated SDR colors on its primaries."""
+        temp = tempfile.TemporaryDirectory()
+        saved = main.lit_display_edid, main.gamescope_version
+        try:
+            main.gamescope_version = lambda: (3, 16, 30, 2)
+            main.lit_display_edid = lambda: narrow_edid()
+            primaries, white = main.narrow_sdr_colorimetry((temp.name,))
+            self.assertAlmostEqual(primaries[0][0], 0.585, places=2)
+            self.assertAlmostEqual(white[0], 0.3127, places=2)
+            main.gamescope_version = lambda: (3, 16, 30, 1)
+            self.assertIsNone(main.narrow_sdr_colorimetry((temp.name,)))
+            main.gamescope_version = lambda: (3, 16, 31)
+            self.assertIsNotNone(main.narrow_sdr_colorimetry((temp.name,)))
+            main.lit_display_edid = lambda: narrow_edid(red=(0.68, 0.31))
+            self.assertIsNone(main.narrow_sdr_colorimetry((temp.name,)))
+            main.lit_display_edid = lambda: None
+            self.assertIsNone(main.narrow_sdr_colorimetry((temp.name,)))
+        finally:
+            main.lit_display_edid, main.gamescope_version = saved
+            temp.cleanup()
+
+    def test_pq_shader_gamut(self):
+        self.assertIn("const mat3 gamut = mat3(1.0);", main.pq_shader(203))
+        matrix = ((1.0, 0.25, 0.0), (0.0, 1.0, 0.5), (0.0, 0.0, 1.0))
+        text = main.pq_shader(203, gamut=matrix)
+        # Columns, as GLSL's mat3 takes them.
+        self.assertIn("const mat3 gamut = mat3(1.000000, 0.000000, 0.000000, 0.250000, 1.000000, 0.000000, "
+                      "0.000000, 0.500000, 1.000000);", text)
+        self.assertIn("color_primaries=bt2020:color_trc=smpte2084", main.pq_tonemap_filter("/s", wide=True))
+        self.assertIn("color_primaries=bt709:color_trc=smpte2084", main.pq_tonemap_filter("/s"))
+
+    def test_deck_shader_gamut(self):
+        """Deck OLED's buffer holds its panel's RGB: the matrix to BT.709 keeps white
+        (its EDID white is within 0.0002 of D65), is none for a BT.709 panel, and
+        replaces the filter's own conversion."""
+        oled = ((0.6797, 0.3193), (0.2373, 0.7227), (0.1377, 0.0498))
+        matrix = main.panel_gamut_matrix(oled, (0.3125, 0.3291))
+        for row, want in zip(matrix, ((1.3823, -0.3394, -0.0458), (-0.0483, 1.0572, -0.0081),
+                                      (-0.0212, -0.0862, 1.1073))):
+            self.assertAlmostEqual(sum(row), 1.0, delta=0.005)
+            for value, number in zip(row, want):
+                self.assertAlmostEqual(value, number, places=3)
+        for i, row in enumerate(main.panel_gamut_matrix(main.SRGB_PRIMARIES, main.D65_WHITE)):
+            for j, value in enumerate(row):
+                self.assertAlmostEqual(value, float(i == j), places=6)
+        self.assertIn("const mat3 gamut = mat3(1.0);", main.deck_shader(1000, 304.5))
+        text = main.deck_shader(1000, 304.5, gamut=((1.0, 0.25, 0.0), (0.0, 1.0, 0.5), (0.0, 0.0, 1.0)))
+        self.assertIn("const mat3 gamut = mat3(1.000000, 0.000000, 0.000000, 0.250000, 1.000000, 0.000000, "
+                      "0.000000, 0.500000, 1.000000);", text)
+        self.assertIn("color_primaries=bt2020:color_trc=bt470m", main.deck_tonemap_filter("/s", wide=True))
+        self.assertIn("color_primaries=bt709:color_trc=bt470m", main.deck_tonemap_filter("/s"))
+        command = main.kms_hdr_cmd("o.mkv", 12000, 60, "deck", True, shader="/s", wide=True)
+        self.assertIn("color_primaries=bt2020:color_trc=bt470m", command[command.index("-vf") + 1])
+
+    def test_narrow_gamut_sdr_on_hdr_restores_colors(self):
+        """SDR colors as gamescope sends them on an HDR output to a narrow display at
+        vibrancy 0 (the game's RGB as the display's own primaries, in BT.2020 PQ):
+        the gamut matrix brings the game's colors back; without it they come out
+        paler (green 255 as about 123, 220, 0)."""
+        m1, m2, c1, c2, c3 = 2610 / 16384, 2523 / 32, 3424 / 4096, 2413 / 128, 2392 / 128
+        white_nits = 203.0
+        edid = narrow_edid()
+        primaries, white = main.edid_primaries(edid), main.edid_white(edid)
+        forward = main.matrix_inverse(main.sdr_gamut_matrix(primaries, white))
+        colors = [(0, 255, 0), (255, 0, 0), (0, 0, 255), (255, 160, 32), (128, 128, 128), (40, 200, 220)]
+        size = 64
+        row = bytearray()
+        for color in colors:
+            linear = [(value / 255) ** 2.2 * white_nits for value in color]
+            bt2020 = [max(sum(forward[i][k] * linear[k] for k in range(3)), 0.0) for i in range(3)]
+            pq = []
+            for nits in bt2020:
+                y = (nits / 10000) ** m1
+                pq.append(round(((c1 + c2 * y) / (1 + c3 * y)) ** m2 * 65535))
+            row += struct.pack("<3H", *pq) * size
+        frame = bytes(row) * size
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+
+        def convert(gamut):
+            shader = os.path.join(temp.name, "pq.glsl")
+            with open(shader, "w", encoding="utf-8") as handle:
+                handle.write(main.pq_shader(white_nits, swap_rb=rgb10_swapped(), gamut=gamut))
+            command = main.ffmpeg_base() + [
+                *main.vulkan_device_args(), "-f", "rawvideo", "-pixel_format", "rgb48le",
+                "-video_size", f"{size * len(colors)}x{size}", "-i", "-", "-frames:v", "1", "-vf",
+                f"format=x2rgb10le,hwupload,{main.rgb_input(main.HDR_PQ_INPUT_FILTER)},"
+                f"{main.pq_tonemap_filter(shader, wide=gamut is not None)},hwdownload,format=nv12,"
+                "scale=in_range=tv:in_color_matrix=bt709:out_range=pc,format=rgb24",
+                "-f", "rawvideo", "-",
+            ]
+            result = subprocess.run(command, input=frame, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr[-300:])
+            width = size * len(colors)
+            return [tuple(result.stdout[((size // 2) * width + index * size + size // 2) * 3:][:3])
+                    for index in range(len(colors))]
+
+        fixed = convert(main.sdr_gamut_matrix(primaries, white))
+        for color, got in zip(colors, fixed):
+            # The limited-range NV12 round trip and chroma subsampling.
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(color, got)), 6, (color, got))
+        plain = convert(None)
+        self.assertGreater(plain[0][0], 60, plain[0])
+
+    def test_sdr_lut_top(self):
+        knee, slope = main.sdr_lut_top(202.64)
+        self.assertEqual(knee, 9 / 16)
+        self.assertAlmostEqual(slope, 0.288, places=3)
+        self.assertEqual(main.sdr_lut_top(100)[0], 0.5)
+        self.assertAlmostEqual(main.sdr_lut_top(180)[1], main.SDR_LUT_MIN_SLOPE)
+        self.assertIsNone(main.sdr_lut_top(10000))
+        self.assertIn("const float lut_knee = 1.0;", main.pq_shader(203))
+        text = main.pq_shader(203, lut_top=(0.5625, 0.25))
+        self.assertIn("const float lut_knee = 0.562500;", text)
+        self.assertIn("const float lut_slope = 0.250000;", text)
+
+    def test_sdr_lut_top_is_undone(self):
+        """SDR on an HDR output through gamescope's color LUTs as it builds them
+        (gamescope_sdr_pq): its brightest values squeezed under the white (255 as
+        about 241 at 202.6 nits, as recorded) come back with the shader's lut_top."""
+        white_nits = 202.64
+        edid = narrow_edid()
+        primaries, white = main.edid_primaries(edid), main.edid_white(edid)
+        gamut = main.sdr_gamut_matrix(primaries, white)
+        forward = main.matrix_inverse(gamut)
+        colors = [(236, 236, 236), (240, 240, 240), (246, 246, 246), (250, 250, 250), (255, 255, 255),
+                  (0, 255, 0), (255, 0, 0), (0, 0, 255), (255, 255, 0), (200, 200, 200), (0, 191, 0)]
+        size = 32
+        row = bytearray()
+        for color in colors:
+            row += struct.pack("<3H", *(round(value * 65535) for value in
+                                        gamescope_sdr_pq(color, white_nits, forward))) * size
+        frame = bytes(row) * size
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+
+        def convert(lut_top):
+            shader = os.path.join(temp.name, "pq.glsl")
+            with open(shader, "w", encoding="utf-8") as handle:
+                handle.write(main.pq_shader(white_nits, swap_rb=rgb10_swapped(), gamut=gamut, lut_top=lut_top))
+            command = main.ffmpeg_base() + [
+                *main.vulkan_device_args(), "-f", "rawvideo", "-pixel_format", "rgb48le",
+                "-video_size", f"{size * len(colors)}x{size}", "-i", "-", "-frames:v", "1", "-vf",
+                f"format=x2rgb10le,hwupload,{main.rgb_input(main.HDR_PQ_INPUT_FILTER)},"
+                f"{main.pq_tonemap_filter(shader, wide=True)},hwdownload,format=nv12,"
+                "scale=in_range=tv:in_color_matrix=bt709:out_range=pc,format=rgb24",
+                "-f", "rawvideo", "-",
+            ]
+            result = subprocess.run(command, input=frame, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr[-300:])
+            width = size * len(colors)
+            return [tuple(result.stdout[((size // 2) * width + index * size + size // 2) * 3:][:3])
+                    for index in range(len(colors))]
+
+        squeezed = convert(None)
+        self.assertLessEqual(squeezed[4][1], 243, squeezed[4])
+        fixed = convert(main.sdr_lut_top(white_nits))
+        for color, got in zip(colors, fixed):
+            # The squeezed cell holds about five 10-bit steps from 236 to 255 here, so
+            # the capture's rounding comes back about 3.5 times as large up there.
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(color, got)), 8, (color, got))
+        self.assertGreaterEqual(min(fixed[4]), 250, fixed[4])
 
     def test_external_hdr_game_rolls_off_highlights(self):
         """External HDR10 with the brightness settings: white at 1.5 x paper white, rolled off to the peak."""
@@ -1220,7 +1446,8 @@ class Builders(unittest.TestCase):
             self.assertEqual(main.hdr_mode(), "deck")
             main.DECK_PANEL = ""
             main.internal_hdr.cache_clear()
-            self.assertEqual(main.hdr_mode(), "plain")
+            # A panel gamescope says nothing about: the same, at the shader's 1000 nits.
+            self.assertEqual(main.hdr_mode(), "deck")
             with open(os.path.join(temp.name, "card0-DP-1", "enabled"), "w") as file:
                 file.write("enabled\n")
             self.assertEqual(main.hdr_mode(), "external")
@@ -1336,11 +1563,12 @@ gamescope.config.known_displays.g22_panel = {
         # No profile: the EDID decides.
         self.assertEqual(panel(panel_edid("AAA", 1)), (True, "external", True))
         self.assertEqual(panel(panel_edid("BBB", 1)), (True, "external", True))
-        self.assertEqual(panel(panel_edid("BBB", 1, hdr=False)), (False, "plain", False))
+        self.assertEqual(panel(panel_edid("BBB", 1, hdr=False)), (False, "deck", False))
+        self.assertIsNone(main.g22_panel_nits())
         # A Deck never: its panel is known.
         self.assertEqual(panel(panel_edid("SDC", 0x4301), deck="oled"), (False, "deck", False))
         self.assertEqual(main.g22_panel_nits(), 1000)
-        self.assertEqual(panel(panel_edid("SDC", 0x4301), deck="lcd"), (False, "plain", False))
+        self.assertEqual(panel(panel_edid("SDC", 0x4301), deck="lcd"), (False, "deck", False))
         # The brightness settings come with the PQ path.
         panel(panel_edid("SDC", 0x4301))
         self.assertTrue(main.hdr_settings_apply())
@@ -1365,7 +1593,7 @@ gamescope.config.known_displays.g22_panel = {
         """Same filters and encoder as kms_hdr_cmd, fed by software frames instead of kmsgrab."""
         temp = tempfile.TemporaryDirectory()
         try:
-            modes = dict(main.HDR_FILTERS)
+            modes = {}
             modes["deck"] = (main.HDR_INPUT_FILTER, main.deck_tonemap_filter(main.DECK_SHADER))
             modes["external"] = (main.HDR_PQ_INPUT_FILTER, main.pq_tonemap_filter(main.PQ_SHADER))
             modes["deck-deband"] = (main.HDR_INPUT_FILTER, main.deck_tonemap_filter(main.DECK_SHADER, True))
@@ -1392,6 +1620,116 @@ gamescope.config.known_displays.g22_panel = {
         finally:
             temp.cleanup()
 
+    def test_kms_start_drops_stalled_frames(self):
+        """The HDR filters and encoder of kms_hdr_cmd, fed like kmsgrab (frames in real
+        time, stamped when read): the setup stalls the input after the first frames.
+        With kms_start_filters the video starts after the stall, with no gap, and
+        mux_recording cuts the sound so both start at the same moment."""
+        temp = tempfile.TemporaryDirectory()
+        try:
+            video, sound, out = (os.path.join(temp.name, name) for name in ("v.mkv", "a.mka", "o.mp4"))
+            source = "testsrc2=s=1280x800:r=60,format=x2rgb10le,realtime"
+            command = main.ffmpeg_base() + [
+                *main.vulkan_device_args(), "-use_wallclock_as_timestamps", "1", "-f", "lavfi", "-i", source,
+                "-t", "2", "-vf", (f"hwupload,{main.rgb_input(main.HDR_INPUT_FILTER)},"
+                                   f"{main.deck_tonemap_filter(main.DECK_SHADER)},{main.kms_start_filters(60)}"),
+            ] + main.vulkan_encode_args(12000) + ["-fps_mode", "passthrough", "-f", "matroska", video]
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    env={**os.environ, **main.VULKAN_ENCODE_ENV})
+            self.assertEqual(result.returncode, 0, result.stderr[-300:])
+            times = [float(line) for line in subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "packet=pts_time",
+                 "-of", "csv=p=0", video], capture_output=True, text=True, check=True).stdout.split()]
+            times.sort()
+            self.assertGreater(times[0], 0.05)
+            # From the first frame after the setup stall (here about 0.4 s, past
+            # KMS_START_LIMIT_SEC: the frames read before it are older).
+            self.assertLessEqual(times[0], 1.0)
+            self.assertLess(max(b - a for a, b in zip(times, times[1:])), 0.02)
+
+            subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "sine=d=3", "-c:a", "aac", sound], check=True)
+            start = asyncio.run(main.video_start(video))
+            self.assertAlmostEqual(start, times[0], places=2)
+            subprocess.run(main.mux_cmd(video, sound, out, offsets=(start, 0.0)), check=True)
+            starts = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time,duration",
+                 "-of", "csv=p=0", out], capture_output=True, text=True, check=True).stdout.split()
+            info = {kind: (float(begin), float(length)) for kind, begin, length in
+                    (line.split(",") for line in starts)}
+            self.assertAlmostEqual(info["video"][0], 0.0, places=2)
+            self.assertAlmostEqual(info["audio"][0], 0.0, places=2)
+            # The sound left is the video's length, not 3 s.
+            self.assertAlmostEqual(info["audio"][1], info["video"][1], delta=0.05)
+        finally:
+            temp.cleanup()
+
+    def test_hdr_shader_cache(self):
+        """Every libplacebo pass of each HDR mode keeps its shaders in the cache
+        folder given; none without one."""
+        for mode in ("deck", "external", "external_sdr"):
+            for rgb10 in (False, True):
+                command = main.kms_hdr_cmd("v.mkv", 1, mode=mode, rgb10=rgb10, shader="/s", cache="/c/d")
+                filters = command[command.index("-vf") + 1]
+                self.assertGreater(filters.count("libplacebo="), 0)
+                self.assertEqual(filters.count("libplacebo=shader_cache=/c/d/:"), filters.count("libplacebo="),
+                                 (mode, rgb10))
+                plain = main.kms_hdr_cmd("v.mkv", 1, mode=mode, rgb10=rgb10, shader="/s")
+                self.assertNotIn("shader_cache", plain[plain.index("-vf") + 1])
+
+    def test_shader_cache_folder(self):
+        temp = tempfile.TemporaryDirectory()
+        try:
+            folder = os.path.join(temp.name, "cache", "libplacebo")
+            self.assertEqual(main.shader_cache_dir(folder, 100), folder)
+            self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
+            # Past the limit the oldest go first.
+            for age, name in enumerate(("new", "mid", "old")):
+                path = os.path.join(folder, name)
+                with open(path, "wb") as handle:
+                    handle.write(b"x" * 40)
+                os.utime(path, (1000 - age, 1000 - age))
+            self.assertEqual(main.shader_cache_dir(folder, 100), folder)
+            self.assertEqual(sorted(os.listdir(folder)), ["mid", "new"])
+            # A folder others can write to, or a link, is not used.
+            os.chmod(folder, 0o770)
+            self.assertEqual(main.shader_cache_dir(folder, 100), "")
+            os.chmod(folder, 0o700)
+            link = os.path.join(temp.name, "link")
+            os.symlink(folder, link)
+            self.assertEqual(main.shader_cache_dir(link, 100), "")
+        finally:
+            temp.cleanup()
+
+    def test_cached_hdr_start_does_not_stall(self):
+        """The HDR filters of kms_hdr_cmd fed like kmsgrab, twice with one shader
+        cache: the second start has no setup stall, so no frame repeats, and the
+        video starts by KMS_START_LIMIT_SEC."""
+        temp = tempfile.TemporaryDirectory()
+        try:
+            video = os.path.join(temp.name, "v.mkv")
+            cache = main.shader_cache_dir(os.path.join(temp.name, "cache"))
+            self.assertTrue(cache)
+            source = "testsrc2=s=1280x800:r=60,format=x2rgb10le,realtime"
+            filters = main.with_shader_cache(main.deck_tonemap_filter(main.DECK_SHADER), cache)
+            for _ in range(2):
+                command = main.ffmpeg_base() + [
+                    *main.vulkan_device_args(), "-use_wallclock_as_timestamps", "1", "-f", "lavfi", "-i", source,
+                    "-t", "2", "-vf", (f"hwupload,{main.rgb_input(main.HDR_INPUT_FILTER)},{filters},"
+                                       f"{main.kms_start_filters(60)}"),
+                ] + main.vulkan_encode_args(12000) + ["-fps_mode", "passthrough", "-f", "matroska", video]
+                result = subprocess.run(command, capture_output=True, text=True,
+                                        env={**os.environ, **main.VULKAN_ENCODE_ENV})
+                self.assertEqual(result.returncode, 0, result.stderr[-300:])
+            self.assertTrue(os.listdir(cache))
+            sums = [line.split(",")[5] for line in subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", video, "-f", "framemd5", "-"], capture_output=True, text=True,
+                check=True).stdout.splitlines() if not line.startswith("#")]
+            repeats = [index for index in range(1, len(sums)) if sums[index] == sums[index - 1]]
+            self.assertEqual(repeats, [])
+            self.assertLessEqual(asyncio.run(main.video_start(video)), main.KMS_START_LIMIT_SEC + 0.05)
+        finally:
+            temp.cleanup()
+
     def test_framerate_in_commands(self):
         kms = main.kms_cmd("v.mkv", 1, 30)
         self.assertEqual(kms[kms.index("-framerate") + 1], "30")
@@ -1403,6 +1741,99 @@ gamescope.config.known_displays.g22_panel = {
         self.assertEqual(pw_gop[pw_gop.index("-g") + 1], "60")
         hdr = main.kms_hdr_cmd("v.mkv", 1, 30)
         self.assertEqual(hdr[hdr.index("-framerate") + 1], "30")
+        for command in (kms, hdr, main.kms_hdr_cmd("v.mkv", 1, 30, "external_sdr", rgb10=True)):
+            # No frame-rate guess before the start, and the frames from before the
+            # stall dropped at the end of the filters, then a constant rate.
+            self.assertEqual(command[command.index("-fpsprobesize") + 1], "0")
+            self.assertLess(command.index("-fpsprobesize"), command.index("-i"))
+            self.assertTrue(command[command.index("-vf") + 1].endswith("," + main.kms_start_filters(30)))
+            self.assertEqual(command[command.index("-fps_mode") + 1], "passthrough")
+            self.assertNotIn("-r", command)
+        self.assertTrue(main.kms_start_filters(30).endswith(",fps=30"))
+        self.assertNotIn("-fps_mode", pw)
+
+    def test_captures_say_when_they_start(self):
+        """The KMS video, sound and microphone captures print their input's summary
+        (capture_base) for ProcessLog.start; PipeWire video does not need it."""
+        for command in (main.kms_cmd("v.mkv", 1), main.kms_hdr_cmd("v.mkv", 1), main.audio_cmd("sink", "a.mka"),
+                        main.mic_cmd("mic", "m.mka")):
+            self.assertEqual(command[command.index("-loglevel") + 1], "level+info")
+            self.assertIn("-nostats", command)
+        pw = main.pw_encode_cmd("v.mkv", 1280, 800, 1)
+        self.assertEqual(pw[pw.index("-loglevel") + 1], "error")
+
+    def test_track_offset(self):
+        real = 1_796_967_462.0
+        # From when the sound's input started to the video's first frame kept.
+        self.assertAlmostEqual(main.track_offset(0.4, real + 0.2, real, True), 0.6, places=5)
+        self.assertAlmostEqual(main.track_offset(0.1, real, real + 0.5, True), -0.4, places=5)
+        # Not known: KMS takes the sound to start with its input, PipeWire with the video.
+        self.assertAlmostEqual(main.track_offset(0.4, None, real, True), 0.4)
+        self.assertAlmostEqual(main.track_offset(0.4, real, None, True), 0.4)
+        self.assertEqual(main.track_offset(0.02, None, None, False), 0.0)
+
+    def test_starts_file(self):
+        temp = tempfile.TemporaryDirectory()
+        old = main.state
+        try:
+            main.state = main.State()
+            main.state.capture_log, main.state.audio_log, main.state.mic_log = (
+                main.ProcessLog(), main.ProcessLog(), main.ProcessLog())
+            main.state.capture_log.start, main.state.audio_log.start = 1796967462.15, 1796967461.9
+            main.write_starts(temp.name)
+            self.assertEqual(main.read_starts(temp.name), {"video": 1796967462.15, "audio": 1796967461.9})
+            # Without the video's, nothing is written: the file starts are used.
+            other = os.path.join(temp.name, "other")
+            os.mkdir(other)
+            main.state.capture_log.start = None
+            main.write_starts(other)
+            self.assertEqual(main.read_starts(other), {})
+        finally:
+            main.state = old
+            temp.cleanup()
+
+    def test_mux_lines_up_start_times(self):
+        """A flash and a beep at the same real time, in files that each start at 0 s
+        but whose inputs started at other times (the sound first, as captured, or
+        after the video): together in the MP4."""
+        temp = tempfile.TemporaryDirectory()
+        try:
+            real = 1_796_967_462.0
+            video, out = os.path.join(temp.name, "v.mkv"), os.path.join(temp.name, "o.mp4")
+            # The video's input started at real+0.5; its first frame kept 0.25 s later;
+            # white at real+2.0, 1.5 s into the file: frames 75-77.
+            subprocess.run(main.ffmpeg_base() + [
+                "-f", "lavfi", "-i", "color=c=black:s=320x200:r=60:d=4,format=yuv420p,"
+                "drawbox=w=iw:h=ih:color=white:t=fill:enable='between(n,75,77)'",
+                "-output_ts_offset", "0.25", "-c:v", "libx264", "-g", "600", video], check=True)
+            video_from = asyncio.run(main.video_start(video))
+            self.assertAlmostEqual(video_from, 0.25, places=2)
+            for begins in (0.0, 1.0):
+                sound = os.path.join(temp.name, f"a{begins}.mka")
+                beep = 2.0 - begins
+                subprocess.run(main.ffmpeg_base() + [
+                    "-f", "lavfi", "-i",
+                    f"aevalsrc='if(between(t,{beep},{beep + 0.05}),0.5*sin(2*PI*1000*t),0)':s=48000:d=4",
+                    "-c:a", "aac", sound], check=True)
+                offset = main.track_offset(video_from, real + 0.5, real + begins, True)
+                subprocess.run(main.mux_cmd(video, sound, out, offsets=(offset, 0.0)), check=True)
+                frames = subprocess.run(
+                    ["ffprobe", "-v", "error", "-f", "lavfi", "-i", f"movie={out},signalstats", "-show_entries",
+                     "frame=pts_time:frame_tags=lavfi.signalstats.YAVG", "-of", "csv=p=0"],
+                    capture_output=True, text=True, check=True).stdout.split()
+                flash = min(float(line.split(",")[0]) for line in frames if float(line.split(",")[1]) > 128)
+                sound_from = float(subprocess.run(
+                    ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=start_time",
+                     "-of", "csv=p=0", out], capture_output=True, text=True, check=True).stdout.strip() or 0)
+                pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", out, "-map", "0:a", "-ac", "1", "-ar", "48000",
+                                      "-f", "s16le", "-"], capture_output=True, check=True).stdout
+                samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+                heard = sound_from + next(i for i, sample in enumerate(samples) if abs(sample) > 3000) / 48000
+                # Cut to the sample (the edit list), not to whole AAC frames (21 ms):
+                # within a video frame.
+                self.assertLess(abs(heard - flash), 1 / 60, f"sound from {begins}: flash {flash}, beep {heard}")
+        finally:
+            temp.cleanup()
 
     def test_parse_dimensions(self):
         self.assertEqual(main.parse_dimensions("  dimensions:    1920x1080 pixels"), (1920, 1080))
@@ -1423,6 +1854,15 @@ gamescope.config.known_displays.g22_panel = {
         for command in (main.kms_cmd("v.mkv", 7500), main.pw_encode_cmd("v.mkv", 1280, 800, 7500)):
             self.assertNotIn("pulse", command)
         self.assertNotIn("kmsgrab", main.audio_cmd("sink", "a.mka"))
+
+    def test_mux_cuts_sound_to_video_start(self):
+        command = main.mux_cmd("v.mkv", "a.mka", "o.mp4", "m.mka", "separate", offsets=(0.4167, -0.2))
+        at = command.index("a.mka")
+        self.assertEqual(command[at - 3:at], ["-ss", "0.417", "-i"])
+        at = command.index("m.mka")
+        self.assertEqual(command[at - 3:at], ["-itsoffset", "0.200", "-i"])
+        self.assertNotIn(command[command.index("v.mkv") - 3], ("-ss", "-itsoffset"))
+        self.assertNotIn("-ss", main.mux_cmd("v.mkv", "a.mka", "o.mp4"))
 
     def test_mux_without_audio(self):
         self.assertNotIn("-shortest", main.mux_cmd("v.mkv", None, "o.mp4"))
@@ -1569,7 +2009,7 @@ class Lifecycle(unittest.TestCase):
             os.symlink(secret, os.path.join(settings, name))
         shader_seen = os.path.join(self.temp.name, "shader-seen")
 
-        def hdr_reading_its_shader(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
+        def hdr_reading_its_shader(output, kbps, fps=60, mode="deck", rgb10=False, shader="", cache="", wide=False):
             # Starts only when the shader path holds the shader.
             return ["sh", "-c", 'grep -q white_nits "$0" && cp "$0" "$1" && shift && exec "$@"', shader,
                     shader_seen, *synthetic_video(output, kbps, fps)]
@@ -1997,8 +2437,14 @@ gamescope.config.known_displays.panel = {
             main.colorimetry_profiles.cache_clear()  # read once per plugin run
             lit(oled, "OXP", 0x0001)
             self.assertFalse(main.lit_display_wide((scripts,)))
+            # The deck shader's gamut follows: the profile's colorimetry over the EDID's.
+            primaries, white = main.panel_colorimetry((scripts,))
+            self.assertEqual(primaries, ((0.6396, 0.33), (0.2998, 0.5996), (0.1504, 0.0596)))
+            self.assertEqual(white, (0.3125, 0.3291))
             lit(oled, "ABC", 0x0001)
             self.assertTrue(main.lit_display_wide((scripts,)))
+            primaries, white = main.panel_colorimetry((scripts,))
+            self.assertAlmostEqual(primaries[0][0], 0.6797, places=2)
             # Deck OLED also matches Deck LCD's model list (narrow colorimetry),
             # but its own profile scores higher and sets none: the EDID decides.
             main.colorimetry_profiles.cache_clear()
@@ -2006,6 +2452,7 @@ gamescope.config.known_displays.panel = {
             if os.path.isfile("/usr/share/gamescope/scripts/00-gamescope/displays/valve.steamdeck.lcd.lua"):
                 lit(oled, "VLV", 0x3003, "ANX7530 U")
                 self.assertTrue(main.lit_display_wide(shipped))
+                self.assertAlmostEqual(main.panel_colorimetry(shipped)[0][0][0], 0.6797, places=3)
                 # A Deck LCD (same model, no OLED product code) takes its profile's.
                 lit(oled, "VLV", 0x3001, "ANX7530 U")
                 self.assertFalse(main.lit_display_wide(shipped))
@@ -2040,8 +2487,9 @@ gamescope.config.known_displays.panel = {
             return props.get(name)
 
         one, half, zero = main.float_bits(1.0), main.float_bits(0.5), main.float_bits(0.0)
-        saved = main.DRM_CLASS_DIR, main.DECK_PANEL, main.read_root_prop
+        saved = main.DRM_CLASS_DIR, main.DECK_PANEL, main.read_root_prop, main.gamescope_version
         main.DRM_CLASS_DIR, main.DECK_PANEL, main.read_root_prop = drm_dir, "oled", read
+        main.gamescope_version = lambda: (3, 16, 30, 2)
         try:
             main.state = main.State()
             lit("card0-eDP-1", wide)
@@ -2070,8 +2518,11 @@ gamescope.config.known_displays.panel = {
             self.assertEqual(snap["original_color"], "hdr")
             # Wide for gamescope: HDR output keeps the original colors at 0.
             self.assertEqual(snap["original_color_warning"], "")
-            # Narrow on HDR: no vibrancy gives them; the panel suggests HDR off.
+            # Narrow on HDR: the shader turns its primaries back where it can, else
+            # no vibrancy gives them and the panel suggests HDR off.
             lit("card0-DP-1", narrow)
+            self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color_warning"], "")
+            main.gamescope_version = lambda: (3, 16, 30, 1)
             self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color_warning"], "hdr_narrow")
             # An HDR game skips that conversion: only a note about SDR layers over it.
             props[main.HDR_APP_PROP] = "1"
@@ -2089,7 +2540,7 @@ gamescope.config.known_displays.panel = {
             main.state.status = "idle"
             self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color"], "hdr.plain")
         finally:
-            main.DRM_CLASS_DIR, main.DECK_PANEL, main.read_root_prop = saved
+            main.DRM_CLASS_DIR, main.DECK_PANEL, main.read_root_prop, main.gamescope_version = saved
 
     def test_sdr_on_external_hdr_uses_pq_path(self):
         """SDR content on an external HDR output goes through the PQ shader with Steam's SDR white."""
@@ -2103,7 +2554,7 @@ gamescope.config.known_displays.panel = {
         async def record_write(name, value):
             writes.append((name, value))
 
-        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
+        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader="", cache="", wide=False):
             # The shader the recording hands to ffmpeg (in memory).
             text = main.state.hdr_shader
             # SDR content: its own white, and nothing above it to roll off.
@@ -2145,7 +2596,7 @@ gamescope.config.known_displays.panel = {
         async def no_write(name, value):
             pass
 
-        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
+        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader="", cache="", wide=False):
             text = main.state.hdr_shader
             calls.append((mode, "peak_nits = 800.0;" in text, "white_nits = 450.0;" in text, rgb10,
                           "//!HOOK RGB" in text))
@@ -2189,7 +2640,7 @@ gamescope.config.known_displays.panel = {
         async def no_write(name, value):
             pass
 
-        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
+        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader="", cache="", wide=False):
             text = main.state.hdr_shader
             calls.append((mode, "peak_nits = 600.0;" in text, "white_nits = 304.5;" in text, rgb10,
                           "//!HOOK RGB" in text))
@@ -2232,7 +2683,7 @@ gamescope.config.known_displays.panel = {
         async def no_write(name, value):
             pass
 
-        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
+        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader="", cache="", wide=False):
             calls.append((rgb10, "//!HOOK RGB" in main.state.hdr_shader))
             if rgb10:
                 return main.ffmpeg_base() + ["-f", "nonexistent", "-i", "x", output]
@@ -2287,7 +2738,7 @@ gamescope.config.known_displays.panel = {
         async def no_write(name, value):
             pass
 
-        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader=""):
+        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader="", cache="", wide=False):
             calls.append(mode)
             return synthetic_video(output, kbps, fps)
 
@@ -2334,7 +2785,7 @@ gamescope.config.known_displays.panel = {
             await main.finish_recording()
             return main.state.error, main.state.last_file
 
-        main.kms_hdr_cmd = lambda output, kbps, fps=60, mode="deck", rgb10=False, shader="": \
+        main.kms_hdr_cmd = lambda output, kbps, fps=60, mode="deck", rgb10=False, shader="", cache="", wide=False: \
             main.ffmpeg_base() + ["-f", "nonexistent", "-i", "x", output]
         main.read_root_prop = hdr_on
         main.KMS_START_ATTEMPTS = 1
@@ -3077,14 +3528,19 @@ gamescope.config.known_displays.panel = {
             capture_log = main.ProcessLog()
             self.assertIsNone(capture_log.frames)
             process = await main.spawn(
-                ["sh", "-c", "printf 'frame=0\\nprogress=continue\\nfirst error\\nframe=42\\nfps=60\\n"
-                             "stream_0_0_q=-0.0\\nlast error\\n' >&2"], capture_log)
+                ["sh", "-c", "printf 'frame=0\\nprogress=continue\\n[error] first error\\n"
+                             "[info]   Duration: N/A, start: 1796967462.150000, bitrate: N/A\\n"
+                             "[h264_vaapi @ 0x1] [info] some setup\\nframe=42\\nfps=60\\n"
+                             "stream_0_0_q=-0.0\\n[info]   Duration: N/A, start: 5.000000, bitrate: N/A\\n"
+                             "[warning] last error\\n' >&2"], capture_log)
             await process.wait()
             await capture_log.drained()
             return capture_log
 
         capture_log = asyncio.run(scenario())
         self.assertEqual(capture_log.frames, 42)
+        # The first input's start; info lines left out, the level taken off the rest.
+        self.assertEqual(capture_log.start, 1796967462.15)
         self.assertEqual(capture_log.tail(), "first error\nlast error")
         self.assertEqual(capture_log.last_line(), "last error")
 
@@ -3097,6 +3553,19 @@ gamescope.config.known_displays.panel = {
 
         self.assertEqual(asyncio.run(scenario()), ("idle", "start_failed"))
         self.assertEqual(self.composite, [True, False])
+
+
+# These tests are of the ffmpeg path: KMS HDR here records without copies only in
+# tests/test_zerocopy.py.
+_zerocopy_wanted = main.zerocopy_wanted
+
+
+def setUpModule():
+    main.zerocopy_wanted = lambda: False
+
+
+def tearDownModule():
+    main.zerocopy_wanted = _zerocopy_wanted
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ A Decky Loader plugin that records the SteamOS Game Mode screen from the Quick A
 ## Features
 
 - **Records the whole screen as it is**: UI, overlays and the cursor, everything on screen, on the device itself without a capture card.
+- **Lighter than Steam's built-in recording**: With KMS, the default, recording takes less than half the CPU and lowers a heavy game's frame rate less ([measurements](docs/performance.md)).
 - **HDR games keep their look**: Recorded as SDR video with their highlights and colors preserved.
 - **From recording to playback inside Steam**: Record from the Quick Access menu, and play recordings right away from the Recordings list with the controller.
 
@@ -41,6 +42,16 @@ Choose one from the **Capture Method** dropdown. The default is KMS.
 | **KMS** | Everything on screen, including the mouse cursor and overlays | Turns on gamescope's forced composition while recording. |
 | **PipeWire** | Game, Steam UI, Quick Access menu, and notifications | In rare cases gamescope may crash when a recording ends. This has not happened in real-world testing. |
 
+## Performance
+
+Measured while recording at 60 FPS on a Steam Deck OLED.
+
+- **Games that fill the GPU**: The frame rate drops by about 6–12%. In Cyberpunk 2077 it was 6–7% with both methods.
+- **Light games**: A 90 FPS game stayed at 90 FPS.
+- **CPU used by recording**: With one core as 100%, KMS takes 7–15% and PipeWire 22–27%.
+
+See the [performance report](docs/performance.md) for the full results and charts.
+
 ## Settings
 
 **Close Menu on Start** (off by default): Closes the Quick Access menu as soon as recording starts.
@@ -66,9 +77,11 @@ Choose one from the **Capture Method** dropdown. The default is KMS.
 
 When you record an HDR game with KMS, the plugin converts it to SDR itself, easing off bright parts instead of clipping them so highlights keep their detail and color. PipeWire records the screen as gamescope has already converted it to SDR.
 
+KMS converts and encodes HDR on the GPU (VAAPI H.264) without copying frames through the CPU, so it takes far less CPU and less from the game's frame rate. If that cannot start, the plugin records the older way, through ffmpeg.
+
 - **HDR Peak Brightness**: Set it to the game's own HDR peak brightness. The default is the connected display's peak brightness.
 - **Keep HDR Highlights**: When on, everything records a little darker, but bright parts lose less detail.
-- **HDR left on for an external monitor**: Non-HDR games and the Steam UI are also sent as an HDR signal, but they record with normal brightness and color, as if HDR were off. On a monitor gamescope does not treat as wide gamut, their colors differ from the original instead; the panel then shows a warning and an **Open HDR Settings** button.
+- **HDR left on for an external monitor**: Non-HDR games and the Steam UI are also sent as an HDR signal, but they record with normal brightness and color, as if HDR were off. On a monitor gamescope does not treat as wide gamut, gamescope puts them on the monitor's own colors; with **Record original colors** on, the recording turns them back into the original colors (SteamOS 3.9.8 or later, monitors that report their colors in the EDID). The brightest shades near white may show small steps there. Where that is not possible, their colors differ from the original, and the panel shows a warning and an **Open HDR Settings** button.
 - **Built-in HDR screens on other devices**: The plugin reads the screen's HDR mode from gamescope's settings and converts to match. Not tested on devices other than Steam Deck OLED.
 
 ## Troubleshooting
@@ -82,21 +95,22 @@ When you record an HDR game with KMS, the plugin converts it to SDR itself, easi
 | MangoHud is missing from PipeWire recordings | PipeWire does not record MangoHud. Use **KMS**. |
 | The mouse cursor is missing from PipeWire recordings | PipeWire only records a cursor the game draws itself. Use **KMS** to record the cursor. |
 | KMS recording colors differ from what you saw on screen | **Record Original Colors** records the game's original colors without your display settings (color vibrancy, color temperature, night mode, and so on), so it may look different from your panel. Turn the option off to record your display settings too. |
-| "10-bit HDR capture did not start on this device, so HDR games record in 8-bit" | Meanwhile HDR games record in 8-bit. Debanding smooths stepped bands in skies and dark gradients, but some may remain. Press **Retry 10-bit** to try again on the next HDR recording. |
+| KMS recordings stutter now and then or repeat frames | This happens when the game's frame rate differs from the display's refresh rate. Set the refresh rate to match the game in Quick Access → Performance (for example 60 Hz for a 60 FPS game), or record with **PipeWire**. |
+| "10-bit HDR capture did not start on this device, so HDR games record in 8-bit" | Only for the older HDR method (when the usual one cannot start). Meanwhile HDR games record in 8-bit. Debanding smooths stepped bands in skies and dark gradients, but some may remain. Press **Retry 10-bit** to try again on the next HDR recording. |
 | "Recording stopped unexpectedly" | Capture was cut off partway, for example because gamescope restarted. The part recorded so far was saved. |
 | The plugin or Decky closed while recording | The next time the plugin starts, it restores your display settings and saves what was left of the recording as `Recording_<date-time>_recovered.mp4`. |
 
 ## Known Limitations
 
-- HDR recording with KMS uses RADV's experimental Vulkan H.264 encoder. SteamOS updates may change how it behaves.
+- HDR recording with KMS uses SteamOS's FFmpeg libraries directly. When they are a version the plugin does not know, or the recording cannot start, it falls back to the older method, which uses RADV's experimental Vulkan H.264 encoder. SteamOS updates may change how either behaves.
 - Tested on Steam Deck OLED (SteamOS 3.9) and a few external monitors. Other devices and displays may behave differently.
-- While recording with KMS, gamescope's forced composition may lower performance slightly.
+- KMS reads the screen at the recording frame rate, not in step with the display, so when a game's frame rate differs from the refresh rate a frame can be recorded twice and the next one missed.
 - FAT32 drives cannot hold recordings over 4 GB.
 - Pulling out the save folder's drive while recording can lose or damage part of the recording.
 
 ## How It Works and Privacy
 
-The plugin records with the ffmpeg and GStreamer included in SteamOS. Video and audio are recorded by separate processes and then joined into one MP4. Only KMS capture runs as root; everything else runs as the regular user.
+The plugin records with the ffmpeg and GStreamer included in SteamOS. Video and audio are recorded by separate processes and then joined into one MP4. Only KMS capture runs as root (for HDR, root only hands the screen's image to a recorder running as the regular user); everything else runs as the regular user.
 
 Recordings are saved only to the save folder on this device and are never sent anywhere. When you play one from the Recordings list, only that recording file is sent to the Steam UI, through an address reachable only from this device (127.0.0.1).
 
@@ -113,6 +127,7 @@ SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 
 ## 특징과 장점
 
 - **화면 전체를 그대로 녹화**: UI, 오버레이, 커서까지 화면에 보이는 모든 것을 캡처카드 없이 기기 하나로 녹화합니다.
+- **Steam 내장 녹화보다 높은 성능**: 기본 방식인 KMS는 녹화에 쓰는 CPU가 절반 이하이고, GPU를 많이 쓰는 게임의 FPS도 덜 떨어집니다([측정 결과](docs/performance.ko.md)).
 - **HDR 게임도 원래 느낌 그대로**: 밝은 부분과 색을 살려 SDR 영상으로 녹화합니다.
 - **Steam 안에서 녹화부터 재생까지**: 빠른 메뉴에서 녹화하고, 녹화 목록에서 게임패드로 바로 재생합니다.
 
@@ -145,6 +160,16 @@ SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 
 | **KMS** | 화면 전체 (마우스 커서, 오버레이 포함) | 녹화하는 동안 gamescope 강제 합성을 켭니다. |
 | **PipeWire** | 게임, Steam UI, 빠른 메뉴, 알림 | 녹화를 끝낼 때 드물게 gamescope가 충돌할 수 있습니다. 실제 사용 테스트에서는 발생하지 않았습니다. |
 
+## 성능
+
+Steam Deck OLED에서 60 FPS로 녹화하며 측정했습니다.
+
+- **GPU를 많이 쓰는 게임**: FPS가 약 6~12% 떨어집니다. Cyberpunk 2077에서는 두 방식 모두 6~7%였습니다.
+- **가벼운 게임**: 90 FPS 게임은 90 FPS를 그대로 유지했습니다.
+- **녹화에 쓰는 CPU**: 코어 하나를 100%로 볼 때 KMS는 7~15%, PipeWire는 22~27%입니다.
+
+자세한 결과와 그래프는 [성능 보고서](docs/performance.ko.md)에 있습니다.
+
 ## 설정
 
 **녹화 시작 시 메뉴 닫기** (기본 꺼짐): 녹화를 시작할 때 빠른 메뉴를 바로 닫습니다.
@@ -170,9 +195,11 @@ SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 
 
 KMS로 HDR 게임을 녹화하면 플러그인이 SDR로 변환하며, 밝은 부분을 잘라 내지 않고 부드럽게 줄여 하이라이트의 단계와 색을 살립니다. PipeWire는 gamescope가 SDR로 바꾼 화면을 그대로 녹화합니다.
 
+KMS는 HDR 화면을 CPU로 복사하지 않고 GPU에서 바로 변환하고 인코딩(VAAPI H.264)하므로, CPU를 훨씬 적게 쓰고 게임 FPS도 덜 떨어뜨립니다. 이 방식으로 시작하지 못하면 이전 방식(ffmpeg)으로 녹화합니다.
+
 - **HDR 최대 밝기**: 게임의 HDR 최대 밝기 설정과 같게 맞춥니다. 기본값은 연결된 화면의 최대 밝기입니다.
 - **HDR 하이라이트 보존**: 켜면 전체가 조금 어두워지는 대신 밝은 부분이 덜 뭉개집니다.
-- **외부 모니터에서 HDR을 켜 둔 경우**: HDR이 아닌 게임과 Steam 화면도 HDR 신호로 나가지만, HDR을 끈 것처럼 정상적인 밝기와 색으로 녹화합니다. 다만 gamescope가 광색역으로 보지 않는 모니터에서는 원본과 다른 색으로 녹화되며, 이때 패널에 경고와 **HDR 설정 열기** 버튼이 나옵니다.
+- **외부 모니터에서 HDR을 켜 둔 경우**: HDR이 아닌 게임과 Steam 화면도 HDR 신호로 나가지만, HDR을 끈 것처럼 정상적인 밝기와 색으로 녹화합니다. gamescope가 광색역으로 보지 않는 모니터에서는 gamescope가 이 화면을 모니터 자체 색으로 바꿔 내보내는데, **원본 색으로 녹화**가 켜져 있으면 녹화할 때 원래 색으로 되돌립니다(SteamOS 3.9.8 이상, EDID에 색 정보가 있는 모니터). 이때 흰색에 가까운 가장 밝은 부분에 작은 계단이 보일 수 있습니다. 되돌릴 수 없는 경우에는 원본과 다른 색으로 녹화되며, 패널에 경고와 **HDR 설정 열기** 버튼이 나옵니다.
 - **다른 기기의 내부 HDR 화면**: gamescope 설정에서 화면의 HDR 방식을 읽어 맞게 변환합니다. Steam Deck OLED 외의 기기에서는 확인하지 못했습니다.
 
 ## 문제 해결
@@ -186,21 +213,22 @@ KMS로 HDR 게임을 녹화하면 플러그인이 SDR로 변환하며, 밝은 �
 | PipeWire 녹화에 MangoHud가 안 나옴 | PipeWire는 MangoHud를 녹화하지 않습니다. **KMS**를 씁니다. |
 | PipeWire 녹화에 마우스 커서가 안 나옴 | 게임 화면에 직접 그리는 커서가 아니면 PipeWire에는 녹화되지 않습니다. 커서까지 녹화하려면 **KMS**를 씁니다. |
 | KMS 녹화 색이 화면에서 본 것과 다름 | **원본 색으로 녹화**를 켜면 화면 설정(채도, 색온도, 야간 모드 등)을 뺀 게임의 원래 색으로 녹화하므로, 패널 특성에 따라 화면과 다르게 보일 수 있습니다. 화면 설정까지 녹화하려면 이 옵션을 끕니다. |
-| "10비트 HDR 녹화를 시작하지 못해 HDR 게임을 8비트로 녹화합니다" | 그동안은 8비트로 녹화하며, 하늘이나 어두운 그라데이션의 계단 무늬는 디밴딩으로 줄이지만 조금 남을 수 있습니다. **10비트 다시 시도**를 누르면 다음 HDR 녹화에서 다시 시도합니다. |
+| KMS 녹화에서 움직임이 가끔 끊기거나 같은 장면이 반복됨 | 게임 FPS와 화면 주사율이 다르면 생깁니다. 빠른 메뉴 → 성능에서 주사율을 게임 FPS에 맞추거나(예: 60 FPS 게임은 60Hz), **PipeWire**로 녹화합니다. |
+| "10비트 HDR 녹화를 시작하지 못해 HDR 게임을 8비트로 녹화합니다" | 이전 HDR 방식(기본 방식으로 시작하지 못한 경우)에서만 나옵니다. 그동안은 8비트로 녹화하며, 하늘이나 어두운 그라데이션의 계단 무늬는 디밴딩으로 줄이지만 조금 남을 수 있습니다. **10비트 다시 시도**를 누르면 다음 HDR 녹화에서 다시 시도합니다. |
 | "녹화가 예기치 않게 중단되었습니다" | gamescope가 다시 시작되는 등 캡처가 도중에 끊긴 경우입니다. 그때까지 녹화된 부분은 저장되어 있습니다. |
 | 녹화 중 플러그인이나 Decky가 꺼짐 | 다음에 플러그인이 시작될 때 화면 설정을 되돌리고, 남은 녹화를 `Recording_날짜시간_recovered.mp4`로 저장합니다. |
 
 ## 알려진 제한
 
-- KMS로 HDR을 녹화할 때는 RADV의 실험 기능인 Vulkan H.264 인코더를 사용합니다. SteamOS 업데이트로 동작이 달라질 수 있습니다.
+- KMS로 HDR을 녹화할 때는 SteamOS의 FFmpeg 라이브러리를 직접 사용합니다. 플러그인이 모르는 버전이거나 녹화를 시작하지 못하면 이전 방식으로 녹화하며, 이전 방식은 RADV의 실험 기능인 Vulkan H.264 인코더를 사용합니다. SteamOS 업데이트로 동작이 달라질 수 있습니다.
 - Steam Deck OLED(SteamOS 3.9)와 외부 모니터 몇 대에서 확인했습니다. 다른 기기와 화면에서는 동작이 다를 수 있습니다.
-- KMS 녹화 중에는 gamescope 강제 합성 때문에 성능이 조금 떨어질 수 있습니다.
+- KMS는 화면 주사율과 관계없이 녹화 FPS 간격으로 화면을 읽습니다. 그래서 게임 FPS가 화면 주사율과 다르면 같은 프레임이 두 번 담기고 다음 프레임이 빠질 수 있습니다.
 - FAT32 드라이브에는 4GB가 넘는 녹화를 담을 수 없습니다.
 - 녹화 중 저장 위치 드라이브를 뽑으면 녹화 일부가 사라지거나 손상될 수 있습니다.
 
 ## 작동 방식과 개인정보
 
-SteamOS에 포함된 ffmpeg와 GStreamer로 녹화합니다. 영상과 소리는 별도 프로세스로 녹화한 뒤 하나의 MP4로 합칩니다. KMS 캡처만 root 권한으로 실행하고, 그 외는 모두 일반 사용자 권한으로 실행합니다.
+SteamOS에 포함된 ffmpeg와 GStreamer로 녹화합니다. 영상과 소리는 별도 프로세스로 녹화한 뒤 하나의 MP4로 합칩니다. KMS 캡처만 root 권한으로 실행하고(HDR은 root가 화면 이미지만 넘기고 녹화는 일반 사용자 권한으로 합니다), 그 외는 모두 일반 사용자 권한으로 실행합니다.
 
 녹화 파일은 이 기기의 저장 위치에만 저장하고 외부로 보내지 않습니다. 녹화 목록에서 재생할 때는 이 기기 안에서만 접속되는 주소(127.0.0.1)로 녹화 파일만 Steam 화면에 보냅니다.
 

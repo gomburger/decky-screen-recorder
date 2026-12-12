@@ -10,21 +10,25 @@ sharing one ffmpeg between kmsgrab and PulseAudio dropped capture to ~17 fps.
 
 import asyncio
 import collections
+import ctypes
 import errno
 import fcntl
 import functools
 import hmac
 import json
 import logging
+import math
 import os
 import pwd
 import re
 import secrets
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
+import threading
 import time
 
 try:
@@ -62,6 +66,13 @@ KMS_FIRST_DATA_SEC = 4.0
 PROGRESS_FRAME_RE = re.compile(r"^frame=\s*(\d+)$")
 # The other "key=value" lines of -progress, left out of the log.
 PROGRESS_LINE_RE = re.compile(r"^[a-z0-9_]+=\S*$")
+# Captures print at info level with the level named (capture_base): the input's
+# summary there holds when its first packet is, in the real time for kmsgrab and
+# PulseAudio ("Duration: N/A, start: 1796967462.150000, ..."). The other info
+# lines are left out of the log, and the level taken off the rest.
+INFO_LINE_RE = re.compile(r"\[(?:info|verbose|debug)\] ")
+LOG_LEVEL_RE = re.compile(r"\[(?:panic|fatal|error|warning)\] ")
+INPUT_START_RE = re.compile(r"\bstart: (\d+\.\d+)")
 # KMS ffmpeg runs as root and writes no file: the video goes to its stdout as
 # Matroska, which the user's dd writes into the capture folder (start_video).
 # Measured 2026-12-07 with a synthetic 1440p capture at 50 Mbps: the pipe cost
@@ -106,16 +117,25 @@ KMS_COLOR_FILTER = (
 FULL_RANGE_RETAG = ["-bsf:v", "h264_metadata=video_full_range_flag=1", "-color_range", "pc"]
 # Written into a capture folder whose video holds full-range values labeled limited.
 FULL_RANGE_MARK = "full-range"
+# When each capture of a KMS recording started, in the real time (ProcessLog.start),
+# kept in its folder for mux_recording, a recovered capture's too.
+STARTS_FILE = "starts.json"
 # Deck OLED's internal panel runs HDR as "HDR G22": while gamescope outputs HDR,
 # the KMS buffer holds gamma 2.2 values in the panel's own gamut (EDID primaries)
 # up to the panel peak, not PQ. Measured 2026-11-18 with an HDR10 test pattern of
 # known nits (~950); gamescope's display profile (valve.steamdeck.oled.lua) says
 # 1000. gamescope's own HDR->SDR (the PipeWire capture) is gamma 2.2 with SDR white
-# at ~480 nits, clipping above. BT.2020 as the input gamut beat P3 and the EDID
-# gamut against PipeWire once libplacebo's gamut mapping is included (mean error
-# ~4 vs ~11). A saturation 1.1 that made up for what libplacebo's perceptual gamut
-# mapping takes from saturated reds was dropped (user, 2026-11-20): matching
-# PipeWire is not the goal. The brightness comes from a user shader (DECK_SHADER), set
+# at ~480 nits, clipping above. The buffer is read with the panel's EDID primaries
+# and white (panel_colorimetry, 2026-12-12), as gamescope puts HDR content there:
+# with mpv told not to tone map (its own tone mapping desaturates saturated
+# colors), the test pattern recorded within du'v' 0.0024 of its colors (mean
+# 0.0006; read as BT.2020, which once matched PipeWire better with libplacebo's
+# perceptual mapping, mean 0.0056, everyday colors oversaturated: sky R -15, grass
+# R -14). BT.2020 stays where the EDID can't be read. A saturation 1.1 that made up
+# for what libplacebo's perceptual gamut mapping takes from saturated reds was dropped (user, 2026-11-20): matching
+# PipeWire is not the goal. The mapping itself is clip now (deck_tonemap_filter,
+# 2026-12-12): perceptual mapping took saturation from colors inside BT.709 too
+# (the test pattern's pure BT.709 green recorded up to 94 steps off, 0 clipped). The brightness comes from a user shader (DECK_SHADER), set
 # from the game's own HDR settings (hdr_peak, hdr_paper_white): white at 1.5 x the
 # paper white (gamescope's PipeWire uses 480; with a 203-nit paper white that white
 # records at ~84%), unchanged up to about half of it, then the highlights up to the
@@ -139,8 +159,8 @@ HDR_DOWNLOAD_FILTER = (
     "hwdownload,format=nv12"
 )
 HDR_RGB10_DOWNLOAD_FILTER = "scale_vaapi=format=x2rgb10le,hwdownload,format=x2rgb10le"
-# libplacebo's debanding for HDR that arrives as 8-bit NV12 (the 10-bit fallback and
-# the "plain" mode), with its defaults: on a ramp stretched like the recording's the
+# libplacebo's debanding for HDR that arrives as 8-bit NV12 (the 10-bit fallback),
+# with its defaults: on a ramp stretched like the recording's the
 # steps came out as smooth as from 10-bit (mean error 0.44 -> 0.18, 10-bit 0.21),
 # at no measurable cost (2026-11-21). 10-bit input needs none.
 DEBAND = "deband=true:"
@@ -266,19 +286,23 @@ def hdr_peak():
     return high if chosen is None else min(max(chosen, low), high)
 
 
-def deck_tonemap_filter(shader, deband=False):
+def deck_tonemap_filter(shader, deband=False, wide=False):
     """RGB for the shader (on planar output it would also run on the chroma planes),
-    then a second pass to NV12, as in pq_tonemap_filter. deband for 8-bit input."""
+    then a second pass to NV12, as in pq_tonemap_filter. deband for 8-bit input.
+    wide: leave the primaries to the shader's gamut matrix (deck_shader) instead of
+    converting BT.2020 to BT.709 first."""
     return (
-        f"libplacebo=format=rgba:{DEBAND if deband else ''}color_primaries=bt709:color_trc=bt470m:range=pc:"
-        f"custom_shader_path={shader},"
+        f"libplacebo=format=rgba:{DEBAND if deband else ''}color_primaries={'bt2020' if wide else 'bt709'}:"
+        "color_trc=bt470m:range=pc:"
+        f"gamut_mode=clip:custom_shader_path={shader},"
         "setparams=color_trc=bt709:color_primaries=bt709:range=pc,"
         "libplacebo=format=nv12:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
     )
 # The same shader serves other handhelds whose panels gamescope drives as gamma
-# 2.2, with their own peak (internal_hdr). Elsewhere:
-# - a built-in HDR panel whose peak is unknown ("plain"): the same gamma 2.2
-#   reading with the P3-like gamut, clipped at the panel's peak;
+# 2.2, with their own peak (internal_hdr) and primaries (panel_colorimetry); one
+# whose peak gamescope's profile doesn't give takes the template's 1000 nits. (A
+# "plain" mode read such a panel as P3 with libplacebo's default tone and gamut
+# mapping until 2026-12-12.) Elsewhere:
 # - an external HDR display, or a built-in panel that takes PQ (internal_pq):
 #   gamescope sends HDR10, so the buffer is
 #   read as PQ with BT.2020 primaries. libplacebo clips it to BT.709 (still PQ, RGB)
@@ -289,11 +313,6 @@ def deck_tonemap_filter(shader, deband=False):
 #   (2026-11-21). A second pass makes NV12; the shader
 #   needs RGB, since on planar output it would also run on the chroma planes.
 #   libplacebo's default tone mapping here lifted shadows and washed out colors.
-HDR_PLAIN_INPUT_FILTER = "setparams=color_trc=bt470m:color_primaries=smpte432:colorspace=bt709:range=pc"
-HDR_PLAIN_TONEMAP_FILTER = (
-    f"libplacebo=format=nv12:{DEBAND}colorspace=bt709:color_primaries=bt709:"
-    "color_trc=bt470m:range=tv,setparams=color_trc=bt709"
-)
 HDR_PQ_INPUT_FILTER = "setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt709:range=pc"
 PQ_SHADER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shaders", "pq_to_sdr.glsl")
 # SDR content on an HDR output sits at Steam's "SDR content brightness"
@@ -308,9 +327,12 @@ SDR_ON_HDR_DEFAULT_NITS = 203.0
 SHADER_NAME = "pq_to_sdr.glsl"
 
 
-def pq_tonemap_filter(shader, deband=False):
+def pq_tonemap_filter(shader, deband=False, wide=False):
+    """wide: keep BT.2020 for the shader's gamut matrix (pq_shader) instead of
+    clipping to BT.709 first."""
     return (
-        f"libplacebo=format=rgba:{DEBAND if deband else ''}color_primaries=bt709:color_trc=smpte2084:range=pc:"
+        f"libplacebo=format=rgba:{DEBAND if deband else ''}color_primaries={'bt2020' if wide else 'bt709'}:"
+        "color_trc=smpte2084:range=pc:"
         f"tonemapping=clip:gamut_mode=clip:peak_detect=false:custom_shader_path={shader},"
         "setparams=color_trc=bt709:color_primaries=bt709:range=pc,"
         "libplacebo=format=nv12:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
@@ -318,7 +340,7 @@ def pq_tonemap_filter(shader, deband=False):
 
 
 # HDR conversion per mode: "deck" (a gamma 2.2 panel: Deck OLED or another
-# handheld's), "plain", "external" (an HDR game on PQ: an external HDR output or a
+# handheld's), "external" (an HDR game on PQ: an external HDR output or a
 # built-in panel that takes PQ) and "external_sdr" (SDR content on an external
 # display in HDR mode, which carries everything as PQ, so the plain SDR path
 # recorded it gray and flat). Both external modes use the PQ filters with the
@@ -326,9 +348,6 @@ def pq_tonemap_filter(shader, deband=False):
 PQ_MODES = ("external", "external_sdr")
 HDR_SHADER_MODES = ("deck",) + PQ_MODES
 # "deck" uses the shader written for the recording (deck_tonemap_filter).
-HDR_FILTERS = {
-    "plain": (HDR_PLAIN_INPUT_FILTER, HDR_PLAIN_TONEMAP_FILTER),
-}
 # 1 while gamescope sends HDR to the display. Only used for external displays:
 # Deck OLED's own panel reports 1 even while its buffer holds plain SDR, and other
 # built-in panels may too (Legion Go 2 OLED's profile switches to PQ only for HDR
@@ -425,8 +444,15 @@ def ffmpeg_base():
     return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
 
 
+def capture_base():
+    """ffmpeg_base for the KMS video, sound and microphone captures: at info level,
+    the level named, for when their input starts (ProcessLog.start); -nostats as
+    that level would print the status line too."""
+    return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "level+info", "-nostats", "-y"]
+
+
 def audio_cmd(sink, output):
-    return ffmpeg_base() + ["-f", "pulse", "-i", f"{sink}.monitor"] + AUDIO_ARGS + FLUSH_ARGS + [output]
+    return capture_base() + ["-f", "pulse", "-i", f"{sink}.monitor"] + AUDIO_ARGS + FLUSH_ARGS + [output]
 
 
 def progress_args():
@@ -473,6 +499,206 @@ def display_devices():
     return kms, render if render and os.path.exists(render) else VAAPI_DEVICE
 
 
+# The screen for zerocopy.py, the capture without copies: root reads which
+# framebuffer is on screen and hands it to that capture (the user's) as read-only
+# DMA-BUFs, one request at a time on a socket pair. Only the framebuffer goes
+# there, and nothing is written.
+# Through libdrm, as kmsgrab: a framebuffer's handles are given to root only.
+# SCREEN_REPLY is zerocopy.FRAME_REPLY (tests check): ok, fb id, width, height,
+# DRM fourcc, modifier, buffer planes, offsets[4], pitches[4], display planes lit.
+SCREEN_REPLY = struct.Struct("<IIIIIQI4I4II")
+DRM_CLIENT_CAP_UNIVERSAL_PLANES = 2
+DRM_MODE_OBJECT_PLANE = 0xEEEEEEEE
+DRM_PLANE_TYPE_PRIMARY = 1
+
+
+class _DrmPlaneRes(ctypes.Structure):
+    _fields_ = [("count_planes", ctypes.c_uint32), ("planes", ctypes.POINTER(ctypes.c_uint32))]
+
+
+class _DrmPlane(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in ("count_formats",)] + [("formats", ctypes.c_void_p)] + [
+        (name, ctypes.c_uint32) for name in ("plane_id", "crtc_id", "fb_id", "crtc_x", "crtc_y", "x", "y",
+                                             "possible_crtcs", "gamma_size")]
+
+
+class _DrmFB2(ctypes.Structure):
+    _fields_ = [("fb_id", ctypes.c_uint32), ("width", ctypes.c_uint32), ("height", ctypes.c_uint32),
+                ("pixel_format", ctypes.c_uint32), ("modifier", ctypes.c_uint64), ("flags", ctypes.c_uint32),
+                ("handles", ctypes.c_uint32 * 4), ("pitches", ctypes.c_uint32 * 4), ("offsets", ctypes.c_uint32 * 4)]
+
+
+class _DrmObjectProps(ctypes.Structure):
+    _fields_ = [("count_props", ctypes.c_uint32), ("props", ctypes.POINTER(ctypes.c_uint32)),
+                ("prop_values", ctypes.POINTER(ctypes.c_uint64))]
+
+
+class _DrmProperty(ctypes.Structure):
+    _fields_ = [("prop_id", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("name", ctypes.c_char * 32)]
+
+
+@functools.lru_cache(maxsize=1)
+def libdrm():
+    lib = ctypes.CDLL("libdrm.so.2", use_errno=True)
+    pointer = ctypes.c_void_p
+    for name, res, args in [
+        ("drmSetClientCap", ctypes.c_int, [ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64]),
+        ("drmModeGetPlaneResources", ctypes.POINTER(_DrmPlaneRes), [ctypes.c_int]),
+        ("drmModeFreePlaneResources", None, [pointer]),
+        ("drmModeGetPlane", ctypes.POINTER(_DrmPlane), [ctypes.c_int, ctypes.c_uint32]),
+        ("drmModeFreePlane", None, [pointer]),
+        ("drmModeGetFB2", ctypes.POINTER(_DrmFB2), [ctypes.c_int, ctypes.c_uint32]),
+        ("drmModeFreeFB2", None, [pointer]),
+        ("drmModeObjectGetProperties", ctypes.POINTER(_DrmObjectProps), [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32]),
+        ("drmModeFreeObjectProperties", None, [pointer]),
+        ("drmModeGetProperty", ctypes.POINTER(_DrmProperty), [ctypes.c_int, ctypes.c_uint32]),
+        ("drmModeFreeProperty", None, [pointer]),
+        ("drmPrimeHandleToFD", ctypes.c_int, [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32,
+                                             ctypes.POINTER(ctypes.c_int)]),
+        ("drmCloseBufferHandle", ctypes.c_int, [ctypes.c_int, ctypes.c_uint32]),
+    ]:
+        function = getattr(lib, name)
+        function.restype, function.argtypes = res, args
+    return lib
+
+
+class ScreenGrabber:
+    """The framebuffer on a KMS device's screen: the primary plane's that has one
+    (gamescope composites into it while recording), else the first plane with one."""
+
+    def __init__(self, card):
+        self.drm = libdrm()
+        self.fd = os.open(card, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            if self.drm.drmSetClientCap(self.fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1):
+                raise OSError(ctypes.get_errno(), "no universal planes")
+            self.primary = {plane for plane in self.planes() if self.plane_type(plane) == DRM_PLANE_TYPE_PRIMARY}
+        except BaseException:
+            os.close(self.fd)
+            raise
+
+    def close(self):
+        os.close(self.fd)
+
+    def planes(self):
+        res = self.drm.drmModeGetPlaneResources(self.fd)
+        if not res:
+            raise OSError(ctypes.get_errno(), "no KMS planes")
+        try:
+            return [res.contents.planes[i] for i in range(res.contents.count_planes)]
+        finally:
+            self.drm.drmModeFreePlaneResources(res)
+
+    def plane_type(self, plane):
+        props = self.drm.drmModeObjectGetProperties(self.fd, plane, DRM_MODE_OBJECT_PLANE)
+        if not props:
+            return None
+        try:
+            for i in range(props.contents.count_props):
+                prop = self.drm.drmModeGetProperty(self.fd, props.contents.props[i])
+                if not prop:
+                    continue
+                try:
+                    if prop.contents.name == b"type":
+                        return props.contents.prop_values[i]
+                finally:
+                    self.drm.drmModeFreeProperty(prop)
+        finally:
+            self.drm.drmModeFreeObjectProperties(props)
+        return None
+
+    def framebuffer(self):
+        """(fb id, display planes with a framebuffer) of the screen, or (0, lit)."""
+        chosen, first, lit = 0, 0, 0
+        for plane_id in self.planes():
+            plane = self.drm.drmModeGetPlane(self.fd, plane_id)
+            if not plane:
+                continue
+            fb = plane.contents.fb_id
+            self.drm.drmModeFreePlane(plane)
+            if fb:
+                lit += 1
+                first = first or fb
+                if plane_id in self.primary and not chosen:
+                    chosen = fb
+        return chosen or first, lit
+
+    def describe(self):
+        """(fb id, width, height, fourcc, modifier) of the screen's framebuffer, or None."""
+        fb_id, _ = self.framebuffer()
+        info = self.drm.drmModeGetFB2(self.fd, fb_id) if fb_id else None
+        if not info:
+            return None
+        try:
+            fb = info.contents
+            return fb.fb_id, fb.width, fb.height, fb.pixel_format, fb.modifier
+        finally:
+            self.drm.drmModeFreeFB2(info)
+
+    def grab(self):
+        """(SCREEN_REPLY's fields after ok, DMA-BUF fds) of the screen's
+        framebuffer, or None: none on screen, or no handles (not root)."""
+        fb_id, lit = self.framebuffer()
+        info = self.drm.drmModeGetFB2(self.fd, fb_id) if fb_id else None
+        if not info:
+            return None
+        fds = []
+        try:
+            fb = info.contents
+            handles = list(fb.handles)
+            planes = sum(1 for handle in handles if handle)
+            if not handles[0]:
+                return None
+            try:
+                for handle in handles[:planes]:
+                    out = ctypes.c_int(-1)
+                    if self.drm.drmPrimeHandleToFD(self.fd, handle, os.O_RDONLY | os.O_CLOEXEC, ctypes.byref(out)):
+                        raise OSError(ctypes.get_errno(), "framebuffer not exported")
+                    fds.append(out.value)
+            finally:
+                # GetFB2 opened the handles for this file; several planes may share one.
+                for handle in set(handles) - {0}:
+                    self.drm.drmCloseBufferHandle(self.fd, handle)
+            return (fb.fb_id, fb.width, fb.height, fb.pixel_format, fb.modifier, planes,
+                    *fb.offsets, *fb.pitches, lit), fds
+        except OSError:
+            for fd in fds:
+                os.close(fd)
+            return None
+        finally:
+            self.drm.drmModeFreeFB2(info)
+
+
+def serve_screen(sock, grab):
+    """Answer zerocopy.py's frame requests on sock until it hangs up (a thread's
+    work: it blocks). grab() gives (SCREEN_REPLY's fields after ok, fds) or None;
+    the fds go with the reply and are closed here."""
+    with sock:
+        while True:
+            try:
+                if not sock.recv(16):
+                    return
+            except OSError:
+                return
+            try:
+                answer = grab()
+            except OSError as error:
+                # zerocopy.py ends when the screen stays without one.
+                log.warning("screen framebuffer: %s", error)
+                answer = None
+            fds = answer[1] if answer else []
+            try:
+                if answer is None:
+                    sock.send(SCREEN_REPLY.pack(*[0] * 16))
+                else:
+                    socket.send_fds(sock, [SCREEN_REPLY.pack(1, *answer[0])], fds)
+            except OSError:
+                return
+            finally:
+                for fd in fds:
+                    os.close(fd)
+
+
 def vulkan_device_args():
     """FFmpeg's Vulkan device for the HDR path, derived from the render node of the
     GPU driving the display (display_devices), so the tone mapping and encoding run
@@ -484,11 +710,41 @@ def vulkan_device_args():
             "-filter_hw_device", "vk"]
 
 
+# KMS capture start. kmsgrab gives its stream no frame rate, so FFmpeg read 20+1
+# frames (0.33 s) to guess one before starting (-fpsprobesize 0 skips that), and
+# then stalls while the filters and encoder set up on the first frame (about
+# 0.1 s, HDR 0.6 s): the queues fill and kmsgrab waits. The frames read until
+# then only point at the screen's buffers and are read after the setup, so they
+# hold later pictures than their times. kms_start_filters drops them, up to the
+# first frame after a gap (KMS_START_GAP_SEC, or two frames' time at a low rate),
+# or from KMS_START_LIMIT_SEC if none shows. At the end of the filters: in front,
+# libplacebo would only set up on the first frame kept, a second stall.
+# With HDR_SHADER_CACHE most HDR starts no longer stall, so the limit is short:
+# kmsgrab's queues (8 packets, 2 frames) fill within about 0.2 s of a stall, so
+# frames read later than the limit come after the gap.
+KMS_START_GAP_SEC = 0.05
+KMS_START_LIMIT_SEC = 0.3
+KMS_PROBE_ARGS = ["-fpsprobesize", "0"]
+
+
+def kms_start_filters(fps=FRAMERATE):
+    """Drops the frames from before the stall at the start, then gives a constant
+    frame rate: kmsgrab delivers frames only as the screen changes and misses some
+    (about 59.5 of 60); fps repeats the last frame in the gaps. The fps filter and
+    not -fps_mode cfr, which moves the first frame kept to 0 s; this way the video
+    starts when that frame was captured, and mux_recording cuts the sound to match.
+    Measured on Deck (2026-12-11): a constant rate costs no measurable CPU, power
+    or game fps, files about 3% larger."""
+    gap = max(KMS_START_GAP_SEC, 2.5 / fps)
+    return (f"select='if(ld(0)\\,1\\,st(0\\,gt(t-prev_t\\,{gap:g})+gt(t\\,{KMS_START_LIMIT_SEC:g})))',"
+            f"fps={fps}")
+
+
 def kms_cmd(output, kbps, fps=FRAMERATE):
-    return ffmpeg_base() + progress_args() + [
-        "-device", display_devices()[0], "-f", "kmsgrab", "-framerate", str(fps), "-i", "-",
-        "-vf", f"hwmap=derive_device=vaapi,{KMS_COLOR_FILTER}",
-    ] + encode_args(kbps, fps) + KMS_ENCODE_ARGS + ["-f", "matroska"] + FLUSH_ARGS + [output]
+    return capture_base() + progress_args() + [
+        "-device", display_devices()[0], "-f", "kmsgrab", "-framerate", str(fps), *KMS_PROBE_ARGS, "-i", "-",
+        "-vf", f"hwmap=derive_device=vaapi,{KMS_COLOR_FILTER},{kms_start_filters(fps)}",
+    ] + encode_args(kbps, fps) + KMS_ENCODE_ARGS + ["-fps_mode", "passthrough", "-f", "matroska"] + FLUSH_ARGS + [output]
 
 
 def vulkan_encode_args(kbps, fps=FRAMERATE):
@@ -504,32 +760,77 @@ def rgb_input(input_filter):
     return input_filter.replace("colorspace=bt709", "colorspace=gbr")
 
 
-def kms_hdr_cmd(output, kbps, fps=FRAMERATE, mode="deck", rgb10=False, shader=""):
+# The HDR filters' two libplacebo passes (shader, then NV12) each set up on their
+# first frame, one after the other: two input stalls, the second after the frames
+# kms_start_filters keeps (HDR recordings repeated 8-11 frames at 0.2-0.6 s,
+# 2026-12-11). libplacebo keeps what it compiled in shader_cache, files named
+# after a hash of each shader: from the second start with the same levels in the
+# shader neither stalls (tried with real-time input). Root writes it, so it is in
+# a folder of root's, not the user's; kept to HDR_SHADER_CACHE_BYTES, oldest out.
+HDR_SHADER_CACHE = "/var/cache/decky-screen-recorder/libplacebo"
+HDR_SHADER_CACHE_BYTES = 32 * 1024 * 1024
+
+
+def shader_cache_dir(folder=HDR_SHADER_CACHE, limit=HDR_SHADER_CACHE_BYTES):
+    """The shader cache folder, its oldest files removed past limit; "" when it
+    cannot be made or is not a folder of this process's user alone (no cache)."""
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        info = os.lstat(folder)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            log.warning("shader cache not used: %s is not a private folder", folder)
+            return ""
+        files = []
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False):
+                    found = entry.stat(follow_symlinks=False)
+                    files.append((found.st_mtime, found.st_size, entry.path))
+        total = sum(size for _, size, _ in files)
+        for _, size, path in sorted(files):
+            if total <= limit:
+                break
+            os.unlink(path)
+            total -= size
+    except OSError as error:
+        log.warning("shader cache not used: %s", error)
+        return ""
+    return folder
+
+
+def with_shader_cache(filters, folder):
+    """filters with each libplacebo keeping its shaders in folder (shader_cache_dir)."""
+    if not folder:
+        return filters
+    return filters.replace("libplacebo=", f"libplacebo=shader_cache={os.path.join(folder, '')}:")
+
+
+def kms_hdr_cmd(output, kbps, fps=FRAMERATE, mode="deck", rgb10=False, shader="", cache="", wide=False):
     """KMS capture of an HDR screen, converted to SDR on the GPU with libplacebo.
 
     Deck's VAAPI driver has no HDR tone mapping, and libplacebo's Vulkan frames
     cannot be handed to the VAAPI encoder, so this path encodes with Vulkan.
     With rgb10 the shader modes take 10-bit RGB instead of NV12. shader: the
     path the shader modes read their shader from (/proc/self/fd/N, start_video).
+    cache: the shader cache folder (shader_cache_dir), "" for none. wide: the
+    shader maps the primaries itself (pq_shader, deck_shader gamut).
     """
     download = HDR_DOWNLOAD_FILTER
     deband = not rgb10
     if mode in PQ_MODES:
         input_filter = HDR_PQ_INPUT_FILTER
-        tonemap_filter = pq_tonemap_filter(shader, deband)
-    elif mode == "deck":
-        input_filter = HDR_INPUT_FILTER
-        tonemap_filter = deck_tonemap_filter(shader, deband)
+        tonemap_filter = pq_tonemap_filter(shader, deband, wide)
     else:
-        input_filter, tonemap_filter = HDR_FILTERS[mode]
-    if rgb10 and mode in HDR_SHADER_MODES:
+        input_filter = HDR_INPUT_FILTER
+        tonemap_filter = deck_tonemap_filter(shader, deband, wide)
+    if rgb10:
         download, input_filter = HDR_RGB10_DOWNLOAD_FILTER, rgb_input(input_filter)
-    return ffmpeg_base() + progress_args() + [
+    return capture_base() + progress_args() + [
         *vulkan_device_args(),
-        "-device", display_devices()[0], "-f", "kmsgrab", "-framerate", str(fps), "-i", "-",
+        "-device", display_devices()[0], "-f", "kmsgrab", "-framerate", str(fps), *KMS_PROBE_ARGS, "-i", "-",
         "-vf", (f"hwmap=derive_device=vaapi,{download},hwupload,"
-                f"{input_filter},{tonemap_filter}"),
-    ] + vulkan_encode_args(kbps, fps) + ["-f", "matroska"] + FLUSH_ARGS + [output]
+                f"{input_filter},{with_shader_cache(tonemap_filter, cache)},{kms_start_filters(fps)}"),
+    ] + vulkan_encode_args(kbps, fps) + ["-fps_mode", "passthrough", "-f", "matroska"] + FLUSH_ARGS + [output]
 
 
 def pw_source_cmd(width, height, fps=FRAMERATE):
@@ -552,18 +853,27 @@ def pw_encode_cmd(output, width, height, kbps, fps=FRAMERATE):
 
 def mic_cmd(source, output, mono=False):
     channels = ["-ac", "1"] if mono else []
-    return ffmpeg_base() + ["-f", "pulse", "-i", source] + channels + AUDIO_ARGS + FLUSH_ARGS + [output]
+    return capture_base() + ["-f", "pulse", "-i", source] + channels + AUDIO_ARGS + FLUSH_ARGS + [output]
 
 
-def mux_cmd(video, audio, output, mic=None, mic_mode="mix", full_range=False, repair=False):
+def mux_cmd(video, audio, output, mic=None, mic_mode="mix", full_range=False, repair=False, offsets=(0.0, 0.0)):
     """Mux video with game audio and/or microphone, mixed or as separate tracks.
     repair: encode the audio again rather than copy it. A capture left on a drive
     that was pulled out can hold garbage in its audio (another file's clusters,
     seen on exFAT), and the player stops for good at the first such packet; the
-    decoder drops them instead."""
-    tracks = [path for path in (audio, mic) if path]
+    decoder drops them instead.
+    offsets: (audio, mic), seconds from the start of each to the video's first
+    frame (track_offset), since every file here begins at 0 s: as much of the
+    sound is left out, or below 0, it starts that much later. The sound is
+    copied, cut to the sample all the same: the MP4's edit list skips what is
+    left of its first AAC frame (elst), which FFmpeg and so Steam's player follow."""
+    tracks = [(path, offset) for path, offset in zip((audio, mic), offsets) if path]
     command = ffmpeg_base() + ["-i", video]
-    for path in tracks:
+    for path, offset in tracks:
+        if offset > 0:
+            command += ["-ss", f"{offset:.3f}"]
+        elif offset < 0:
+            command += ["-itsoffset", f"{-offset:.3f}"]
         command += ["-i", path]
     command += ["-map", "0:v"]
     if len(tracks) == 2 and mic_mode == "mix":
@@ -806,13 +1116,15 @@ class ProcessLog:
     """What capture processes print on stderr, kept in memory: the log files they
     once wrote were opened by root in the user's capture folder. KMS ffmpeg's
     progress comes the same way (-progress pipe:2): frames is its last count,
-    None before any."""
+    None before any. start: when the input's first packet is (INPUT_START_RE),
+    None until it is said."""
 
     KEEP = 50
 
     def __init__(self):
         self.lines = collections.deque(maxlen=self.KEEP)
         self.frames = None
+        self.start = None
         self.tasks = set()
 
     def follow(self, stream):
@@ -834,8 +1146,12 @@ class ProcessLog:
             frame = PROGRESS_FRAME_RE.match(text)
             if frame:
                 self.frames = int(frame.group(1))
+            elif INFO_LINE_RE.search(text):
+                start = INPUT_START_RE.search(text)
+                if start and self.start is None:
+                    self.start = float(start.group(1))
             elif text and not PROGRESS_LINE_RE.match(text):
-                self.lines.append(text)
+                self.lines.append(LOG_LEVEL_RE.sub("", text))
 
     async def drained(self):
         """Wait until the processes' output has all been read (they have ended)."""
@@ -1875,6 +2191,11 @@ class State:
         self.hdr_rgb10 = False
         # The text of the HDR mode's shader (hdr_shader), "" without one.
         self.hdr_shader = ""
+        # Whether that shader maps the primaries itself (its gamut matrix: the
+        # tonemap filters' wide, zerocopy_in_mode).
+        self.hdr_wide = False
+        # This recording's video comes from zerocopy.py (start_zerocopy).
+        self.zerocopy = False
         self.fps = FRAMERATE
 
 
@@ -1967,8 +2288,8 @@ def hdr_mode():
     """Which HDR conversion fits the screen being captured."""
     if pq_output():
         return "external"
-    # Gamma 2.2 with a known peak: Deck OLED's tone mapping, with that panel's peak.
-    return "deck" if g22_panel_nits() else "plain"
+    # Gamma 2.2: Deck OLED's tone mapping, with that panel's peak where known.
+    return "deck"
 
 
 # Where gamescope looks for display profiles (gamescope.config.known_displays). A
@@ -1977,7 +2298,8 @@ def hdr_mode():
 # (1000, 993, 687), Legion Go 2 OLED PQ (gamescope 3.16, 2026-11-21). A panel with
 # HDR in its EDID and no profile gets gamescope's default, PQ, like an external
 # display. Gamma 2.2 panels get Deck OLED's tone mapping with their own peak and
-# gamut reading (BT.2020, as measured on Deck OLED). Only Deck OLED was checked.
+# their own primaries (panel_colorimetry: the profile's, else the EDID's). Only
+# Deck OLED was checked on a device.
 # Read with read_user_file, as one of the folders is the user's.
 PROFILE_LIMIT = 256 * 1024
 GAMESCOPE_SCRIPT_DIRS = ("/usr/share/gamescope/scripts", "/etc/gamescope/scripts",
@@ -2121,6 +2443,145 @@ def edid_primaries(edid):
             (coord(4, low2 >> 6 & 3), coord(5, low2 >> 4 & 3)))
 
 
+def edid_white(edid):
+    """The white point (x, y) from an EDID base block, or None."""
+    if len(edid) < 35 or edid[:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
+        return None
+    low = edid[26]
+    return (((edid[33] << 2) | (low >> 2 & 3)) / 1024, ((edid[34] << 2) | (low & 3)) / 1024)
+
+
+BT2020_PRIMARIES = ((0.708, 0.292), (0.170, 0.797), (0.131, 0.046))
+D65_WHITE = (0.3127, 0.3290)
+
+
+def matrix_inverse(m):
+    (a, b, c), (d, e, f), (g, h, i) = m
+    cof = ((e * i - f * h, c * h - b * i, b * f - c * e),
+           (f * g - d * i, a * i - c * g, c * d - a * f),
+           (d * h - e * g, b * g - a * h, a * e - b * d))
+    det = a * cof[0][0] + b * cof[1][0] + c * cof[2][0]
+    return tuple(tuple(value / det for value in row) for row in cof)
+
+
+def matrix_product(a, b):
+    return tuple(tuple(sum(a[row][k] * b[k][col] for k in range(3)) for col in range(3)) for row in range(3))
+
+
+def xyz_from_rgb(primaries, white):
+    """The normalised primary matrix: linear RGB with those primaries and white to
+    XYZ, white at Y 1 (normalised_primary_matrix, gamescope's color_helpers)."""
+    def xyz(x, y):
+        return (x / y, 1.0, (1 - x - y) / y)
+    columns = [xyz(*primary) for primary in primaries]
+    rgb = tuple(tuple(columns[col][row] for col in range(3)) for row in range(3))
+    inverse = matrix_inverse(rgb)
+    w = xyz(*white)
+    scale = [sum(inverse[row][k] * w[k] for k in range(3)) for row in range(3)]
+    return tuple(tuple(rgb[row][col] * scale[col] for col in range(3)) for row in range(3))
+
+
+def sdr_gamut_matrix(primaries, white):
+    """BT.2020 linear RGB to the RGB of a display with those primaries and white.
+
+    On an HDR output gamescope puts SDR content on a narrow-gamut display's own
+    primaries at vibrancy 0 (buildSDRColorimetry), which "Record original colors"
+    sets there: the game's RGB values become that display's RGB, then BT.2020
+    (calcColorTransform). This turns the BT.2020 back into those values, which are
+    the game's own (sRGB). Its high-saturation blend goes to the same RGB since
+    gamescope 3.16.30.2 (dest_from_native), so the matrix undoes it too."""
+    return matrix_product(matrix_inverse(xyz_from_rgb(primaries, white)),
+                          xyz_from_rgb(BT2020_PRIMARIES, D65_WHITE))
+
+
+BT709_PRIMARIES = SRGB_PRIMARIES
+
+
+def panel_gamut_matrix(primaries, white):
+    """Linear BT.709 (D65) RGB from the RGB of a panel with those primaries and
+    white, without adapting the white (as sdr_gamut_matrix)."""
+    return matrix_product(matrix_inverse(xyz_from_rgb(BT709_PRIMARIES, D65_WHITE)),
+                          xyz_from_rgb(primaries, white))
+
+
+def panel_colorimetry(dirs=GAMESCOPE_SCRIPT_DIRS):
+    """(primaries, white) gamescope puts an HDR game on for the lit gamma 2.2
+    panel, as its DRM backend takes them: a matching display profile's colorimetry
+    (Zotac Zone's, OneXPlayer F1 OLED's), else the EDID's (Deck OLED's profile sets
+    none). None if the EDID has none or a profile's can't be read."""
+    edid = lit_display_edid()
+    if edid is None:
+        return None
+    profile = matching_profile(edid, dirs)
+    if profile and profile[0] is not None:
+        return profile[1]
+    primaries, white = edid_primaries(edid), edid_white(edid)
+    if not primaries or not white or gamut_area(primaries) <= 0:
+        return None
+    return primaries, white
+
+
+SDR_LUT_EDGE = 17
+# Below this the squeezed top cell holds too few output steps to stretch all the
+# way: stretched only this far (2026-12-11: at 100 nits 0.13, about one 10-bit step).
+SDR_LUT_MIN_SLOPE = 0.1
+
+
+def pq_from_nits(nits):
+    m1, m2, c1, c2, c3 = 2610 / 16384, 2523 / 32, 3424 / 4096, 2413 / 128, 2392 / 128
+    y = (max(nits, 0.0) / 10000) ** m1
+    return ((c1 + c2 * y) / (1 + c3 * y)) ** m2
+
+
+def sdr_lut_top(white_nits):
+    """(knee, slope) of the squeeze gamescope's SDR to PQ color LUT puts on SDR
+    content's brightest values, None where it puts none.
+
+    Its 1D shaper takes SDR to PQ up to the white at white_nits (Steam's SDR content
+    brightness); its 17-point 3D LUT is laid out on that shaper's output, and the
+    grid points past the white, found by inverting the shaper (calcColorTransform),
+    clamp to the white. Between the last grid point below the white (knee, PQ) and
+    the next, the output rises from the knee to the white as the input goes the
+    whole cell, so values there come out slope (their share of the cell) as far
+    above the knee: at 202.6 nits 255 recorded as 241 (2026-12-11, gamescope
+    3.16.30.2, matched by computing its LUT)."""
+    white = pq_from_nits(white_nits)
+    knee = math.floor(white * (SDR_LUT_EDGE - 1)) / (SDR_LUT_EDGE - 1)
+    slope = (white - knee) * (SDR_LUT_EDGE - 1)
+    if not 0 < knee < 1 or slope >= 0.999:
+        return None
+    return knee, max(slope, SDR_LUT_MIN_SLOPE)
+
+
+# Since this gamescope the saturated colors of SDR content take the same primaries
+# as the rest (sdr_gamut_matrix); before, they went toward BT.2020's own.
+SDR_NATIVE_BLEND_GAMESCOPE = (3, 16, 30, 2)
+
+
+@functools.lru_cache(maxsize=1)
+def gamescope_version():
+    """gamescope's version as numbers ("3.16.30.2" -> (3, 16, 30, 2)), () if unknown."""
+    code, output = run_user_sync(["gamescope", "--version"], timeout=10)
+    found = re.search(r"gamescope version (\d+(?:\.\d+)*)", output) if code == 0 else None
+    return tuple(int(part) for part in found.group(1).split(".")) if found else ()
+
+
+def narrow_sdr_colorimetry(dirs=GAMESCOPE_SCRIPT_DIRS):
+    """(primaries, white) gamescope takes SDR content on, at vibrancy 0 on an HDR
+    output, for a narrow-gamut lit display whose colorimetry comes from its EDID;
+    None otherwise (wide, a display profile's colorimetry, no EDID primaries or a
+    gamescope that blends saturated colors elsewhere)."""
+    edid = lit_display_edid()
+    if edid is None or profile_wide(edid, dirs) is not None:
+        return None
+    primaries, white = edid_primaries(edid), edid_white(edid)
+    if not primaries or not white or is_wide_gamut(primaries[0]) or gamut_area(primaries) <= 0:
+        return None
+    if gamescope_version() < SDR_NATIVE_BLEND_GAMESCOPE:
+        return None
+    return primaries, white
+
+
 def active_gamut_ratio():
     """The lit display's EDID gamut area relative to sRGB, or None if unknown."""
     try:
@@ -2167,12 +2628,14 @@ def lit_display_edid():
 
 @functools.lru_cache(maxsize=4)
 def colorimetry_profiles(dirs=GAMESCOPE_SCRIPT_DIRS):
-    """The display profiles: (vendors, products, models, score, wide) per file.
+    """The display profiles: (vendors, products, models, score, wide, colorimetry)
+    per file.
     score is the highest a matches function returns: gamescope takes the matching
     profile that scores highest (Deck OLED's 5100 over Deck LCD's 5000, which
     lists the same model). wide is is_wide_gamut of the profile's red primary, or
     None when it sets no colorimetry (or tables that disagree): then the EDID's.
-    Read from the Lua text like hdr_profiles. Cached: the panel polls every
+    colorimetry is its (primaries, white) where wide is set and each of r, g, b
+    and w appears once, else None. Read from the Lua text like hdr_profiles. Cached: the panel polls every
     second, and profiles change with updates."""
     profiles = []
     for top in dirs:
@@ -2187,14 +2650,40 @@ def colorimetry_profiles(dirs=GAMESCOPE_SCRIPT_DIRS):
                 scores = [int(value) for value in re.findall(r"\breturn\s+(\d+)", text)]
                 if "matches" not in text or not scores:
                     continue
-                reds = {is_wide_gamut((float(x), float(y))) for x, y in re.findall(
-                    r"\br\s*=\s*\{\s*x\s*=\s*([0-9.]+)\s*,\s*y\s*=\s*([0-9.]+)", text)}
+                points = {key: re.findall(rf"\b{key}\s*=\s*\{{\s*x\s*=\s*([0-9.]+)\s*,\s*y\s*=\s*([0-9.]+)", text)
+                          for key in "rgbw"}
+                reds = {is_wide_gamut((float(x), float(y))) for x, y in points["r"]}
                 wide = reds.pop() if re.search(r"\bcolorimetry\s*=", text) and len(reds) == 1 else None
+                colorimetry = None
+                if wide is not None and all(len(set(points[key])) == 1 for key in "rgbw"):
+                    r, g, b, w = (tuple(float(value) for value in points[key][0]) for key in "rgbw")
+                    colorimetry = ((r, g, b), w)
                 products = {int(value, 0) for value in
                             re.findall(r"product\s*==\s*(0x[0-9a-fA-F]+|\d+)", text)}
                 profiles.append((set(re.findall(r'vendor\s*==?\s*"([^"]+)"', text)), products,
-                                 set(re.findall(r'model\s*==?\s*"([^"]+)"', text)), max(scores), wide))
+                                 set(re.findall(r'model\s*==?\s*"([^"]+)"', text)), max(scores), wide,
+                                 colorimetry))
     return tuple(profiles)
+
+
+def matching_profile(edid, dirs=GAMESCOPE_SCRIPT_DIRS):
+    """(wide, colorimetry) of the best matching display profile for this EDID's
+    display (colorimetry_profiles), or None when none matches."""
+    identity = edid_identity(edid)
+    if not identity:
+        return None
+    vendor, product, model = identity
+    matching = [(score, wide, colorimetry)
+                for vendors, products, models, score, wide, colorimetry in colorimetry_profiles(tuple(dirs))
+                if vendor in vendors and (product in products or model in models)]
+    return max(matching, key=lambda found: found[0])[1:] if matching else None
+
+
+def profile_wide(edid, dirs=GAMESCOPE_SCRIPT_DIRS):
+    """is_wide_gamut of the colorimetry the best matching display profile sets for
+    this EDID's display, or None when none matches or sets one."""
+    profile = matching_profile(edid, dirs)
+    return profile[0] if profile else None
 
 
 def lit_display_wide(dirs=GAMESCOPE_SCRIPT_DIRS):
@@ -2204,15 +2693,9 @@ def lit_display_wide(dirs=GAMESCOPE_SCRIPT_DIRS):
     edid = lit_display_edid()
     if edid is None:
         return None
-    identity = edid_identity(edid)
-    if identity:
-        vendor, product, model = identity
-        matching = [(score, wide) for vendors, products, models, score, wide in colorimetry_profiles(tuple(dirs))
-                    if vendor in vendors and (product in products or model in models)]
-        if matching:
-            wide = max(matching, key=lambda found: found[0])[1]
-            if wide is not None:
-                return wide
+    wide = profile_wide(edid, dirs)
+    if wide is not None:
+        return wide
     primaries = edid_primaries(edid)
     return is_wide_gamut(primaries[0]) if primaries else False
 
@@ -2307,25 +2790,30 @@ async def refresh_original_note():
     wideness = await read_root_prop(GAMUT_WIDENESS_PROP)
     state.original_note = original_color_note(output_hdr, wideness)
     app_hdr = output_hdr and await read_root_prop(HDR_APP_PROP) == "1"
-    state.original_warning = original_color_warning(output_hdr, app_hdr)
+    # In a thread: the first call runs gamescope --version.
+    state.original_warning = await asyncio.to_thread(original_color_warning, output_hdr, app_hdr)
 
 
 def original_color_warning(output_hdr, app_hdr=False):
-    """"hdr_narrow" on an HDR output that gamescope treats as narrow gamut, else "";
-    "hdr_narrow.game" there while the focused game renders in HDR.
+    """"hdr_narrow" on an HDR output that gamescope treats as narrow gamut where
+    the PQ shader cannot bring SDR colors back, else ""; "hdr_narrow.game" on any
+    such output while the focused game renders in HDR.
 
-    There no vibrancy is BT.709: 0 takes the display's EDID primaries, 0.5-1 a
-    generic wide gamut, and colors over 70% saturation are blended toward their
-    unconverted values, which in the BT.2020 output pushes them toward its
-    primaries (buildSDRColorimetry, gamescope 3.16.30.1). Both 0 and 1 recorded
-    off colors on such a monitor (2026-12-04), so the panel suggests turning HDR off.
+    There no vibrancy is BT.709: 0 takes the display's own primaries, 0.5-1 a
+    generic wide gamut (buildSDRColorimetry). At 0, which recording sets, the
+    shader undoes the display's primaries (sdr_gamut_matrix) when they come from
+    the EDID on gamescope 3.16.30.2 or later (narrow_sdr_colorimetry); otherwise
+    (a display profile's colorimetry, older gamescope, no EDID primaries) SDR
+    content records in off colors, so the panel suggests turning HDR off.
     An HDR game's own picture is HDR10 already and skips that conversion; only
-    SDR layers over it (overlay, notifications) are off, and turning HDR off is
-    no advice there.
+    SDR layers over it (overlay, notifications) are off, as the shader keeps the
+    game's colors there, and turning HDR off is no advice.
     """
     if not output_hdr or lit_display_wide() is not False:
         return ""
-    return "hdr_narrow.game" if app_hdr else "hdr_narrow"
+    if app_hdr:
+        return "hdr_narrow.game"
+    return "" if narrow_sdr_colorimetry() else "hdr_narrow"
 
 
 def free_gb():
@@ -2492,45 +2980,78 @@ async def write_root_prop(name, value):
         log.warning("could not update %s: %s", name, output.strip())
 
 
-def shader_text(template, peak_nits, white_nits, swap_rb=False, panel_nits=None):
-    """A shader template from the plugin folder with a recording's levels filled in."""
+def shader_text(template, peak_nits, white_nits, swap_rb=False, panel_nits=None, gamut=None, lut_top=None):
+    """A shader template from the plugin folder with a recording's levels filled in;
+    gamut: a 3x3 matrix (rows) for the PQ shader's, sdr_gamut_matrix; lut_top: its
+    (knee, slope), sdr_lut_top."""
     with open(template, encoding="utf-8") as handle:
         text = handle.read()
     if panel_nits:
         text = re.sub(r"const float panel_nits = [0-9.]+;", f"const float panel_nits = {panel_nits:.1f};", text)
     text = re.sub(r"const float peak_nits = [0-9.]+;", f"const float peak_nits = {peak_nits:.1f};", text)
     text = re.sub(r"const float white_nits = [0-9.]+;", f"const float white_nits = {white_nits:.1f};", text)
+    if gamut:
+        columns = ", ".join(f"{gamut[row][col]:.6f}" for col in range(3) for row in range(3))
+        text, count = re.subn(r"const mat3 gamut = mat3\(1\.0\);", f"const mat3 gamut = mat3({columns});", text)
+        if count != 1:
+            raise ValueError(f"no gamut matrix in {template}")
+    if lut_top:
+        for name, value in zip(("lut_knee", "lut_slope"), lut_top):
+            text, count = re.subn(rf"const float {name} = 1\.0;", f"const float {name} = {value:.6f};", text)
+            if count != 1:
+                raise ValueError(f"no {name} in {template}")
     if swap_rb:
         text += SWAP_RB_HOOK
     return text
 
 
-def deck_shader(peak_nits, white_nits, swap_rb=False, panel_nits=None):
+def deck_shader(peak_nits, white_nits, swap_rb=False, panel_nits=None, gamut=None):
     """The gamma 2.2 panel shader with this recording's levels; panel_nits is the
-    panel's peak (Deck OLED's 1000 in the template)."""
-    return shader_text(DECK_SHADER, peak_nits, white_nits, swap_rb, panel_nits)
+    panel's peak (Deck OLED's 1000 in the template, kept where it is unknown).
+    gamut: panel_gamut_matrix,
+    whose input is then the panel's RGB (deck_tonemap_filter wide)."""
+    return shader_text(DECK_SHADER, peak_nits, white_nits, swap_rb, panel_nits, gamut=gamut)
 
 
-def pq_shader(white_nits, peak_nits=None, swap_rb=False):
+def pq_shader(white_nits, peak_nits=None, swap_rb=False, gamut=None, lut_top=None):
     """The PQ shader with this recording's levels.
 
     Without peak_nits the peak is the white, which clips there (SDR content).
+    gamut: sdr_gamut_matrix for SDR on a narrow-gamut display, whose input is then
+    BT.2020 (pq_tonemap_filter wide). lut_top: sdr_lut_top, for SDR content.
     """
     peak_nits = white_nits if peak_nits is None else peak_nits
-    return shader_text(PQ_SHADER, peak_nits, white_nits, swap_rb)
+    return shader_text(PQ_SHADER, peak_nits, white_nits, swap_rb, gamut=gamut, lut_top=lut_top)
 
 
 async def hdr_shader(hdr, swap_rb=False):
-    """The shader an HDR mode reads, with this recording's levels; "" for none."""
+    """The shader an HDR mode reads, with this recording's levels; "" for none.
+    Sets state.hdr_wide for it."""
+    state.hdr_wide = False
     if hdr in ("external", "deck"):
         # An HDR game: from the game's peak down to 1.5 x its paper white.
         peak = hdr_peak()
         white = hdr_white_nits(peak, state.prefs["hdr_paper_white"])
         if hdr == "external":
             return pq_shader(white, peak_nits=peak, swap_rb=swap_rb)
-        return deck_shader(peak, white, swap_rb=swap_rb, panel_nits=g22_panel_nits())
+        gamut = None
+        colorimetry = await asyncio.to_thread(panel_colorimetry)
+        if colorimetry:
+            gamut = panel_gamut_matrix(*colorimetry)
+            state.hdr_wide = True
+            log.info("HDR colors from the panel's primaries %s, white %s", *colorimetry)
+        return deck_shader(peak, white, swap_rb=swap_rb, panel_nits=g22_panel_nits(), gamut=gamut)
     if hdr == "external_sdr":
-        return pq_shader(await read_float_prop(SDR_ON_HDR_PROP, SDR_ON_HDR_DEFAULT_NITS), swap_rb=swap_rb)
+        gamut = None
+        if state.prefs["kms_original_color"]:
+            # Original colors set vibrancy 0 there: a narrow display's own primaries.
+            colorimetry = await asyncio.to_thread(narrow_sdr_colorimetry)
+            if colorimetry:
+                gamut = sdr_gamut_matrix(*colorimetry)
+                state.hdr_wide = True
+                log.info("SDR colors from a narrow display's primaries %s, white %s", *colorimetry)
+        white = await read_float_prop(SDR_ON_HDR_PROP, SDR_ON_HDR_DEFAULT_NITS)
+        return pq_shader(white, swap_rb=swap_rb, gamut=gamut, lut_top=sdr_lut_top(white))
     return ""
 
 
@@ -2660,12 +3181,125 @@ async def restore_after_crash():
     await restore_display(panel)
 
 
+# The capture without copies (zerocopy.py) for KMS HDR recordings: the user's
+# Python draws the framebuffer root hands it (ScreenGrabber, serve_screen)
+# through the HDR shader into VAAPI surfaces and encodes them, and the user's
+# ffmpeg puts the H.264 in video.mkv. The ffmpeg path copies each frame through
+# the CPU instead (KMS HDR ffmpeg 25-33% of a core, this 5.5%, 2026-12-11) and is
+# kept for when this cannot start, or with this file in the plugin's settings
+# folder.
+ZEROCOPY_OFF_MARK = "zerocopy-off"
+ZEROCOPY_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zerocopy.py")
+# The system's: the plugin runs in Decky's own Python.
+ZEROCOPY_PYTHON = "/usr/bin/python3"
+# zerocopy.IN_*: what libplacebo does to the buffer before the shader on the
+# ffmpeg path (HDR_INPUT_FILTER, HDR_PQ_INPUT_FILTER, pq_tonemap_filter).
+ZEROCOPY_IN_NONE, ZEROCOPY_IN_GAMMA22, ZEROCOPY_IN_PQ = 0, 1, 2
+# zerocopy.py --check's answer, kept once it is one (FFmpeg does not change under a
+# running plugin): passed, or EXIT_UNSUPPORTED. A check that timed out or failed
+# otherwise is asked again at the next recording.
+_zerocopy_ok = None
+ZEROCOPY_UNSUPPORTED = 3  # zerocopy.EXIT_UNSUPPORTED
+
+
+def zerocopy_wanted():
+    return not os.path.lexists(os.path.join(SETTINGS_DIR, ZEROCOPY_OFF_MARK))
+
+
+async def zerocopy_supported():
+    """Whether this system's FFmpeg is one zerocopy.py knows."""
+    global _zerocopy_ok
+    if _zerocopy_ok is not None:
+        return _zerocopy_ok
+    code, output = await run_user([ZEROCOPY_PYTHON, "-I", ZEROCOPY_SCRIPT, "--check"])
+    if code in (0, ZEROCOPY_UNSUPPORTED):
+        _zerocopy_ok = code == 0
+    if code:
+        log.warning("capture without copies unavailable%s: %s",
+                    "" if code == ZEROCOPY_UNSUPPORTED else " this time", output.strip()[-200:] or f"exit {code}")
+    return code == 0
+
+
+def zerocopy_in_mode(hdr, wide):
+    """Deck OLED's buffer holds gamma 2.2, an HDR display's PQ, both read as BT.2020
+    that becomes BT.709; with wide the shader's own matrix takes the buffer as it
+    is (the panel's primaries on Deck OLED, a narrow display's SDR as BT.2020)."""
+    if wide:
+        return ZEROCOPY_IN_NONE
+    return ZEROCOPY_IN_GAMMA22 if hdr == "deck" else ZEROCOPY_IN_PQ
+
+
+
+
+def zerocopy_cmd(socket_fd, shader_fd, in_mode, kbps, fps, render_node):
+    command = [ZEROCOPY_PYTHON, "-I", ZEROCOPY_SCRIPT, "--socket-fd", str(socket_fd), "--in-mode", str(in_mode),
+               "--kbps", str(kbps), "--fps", str(fps), "--render-node", render_node]
+    if shader_fd is not None:
+        command += ["--shader-fd", str(shader_fd)]
+    return command
+
+
+def zerocopy_writer_cmd(output, fps):
+    """zerocopy.py's H.264 (Annex B, a constant fps) into a Matroska file, as the other captures write."""
+    return ffmpeg_base() + ["-f", "h264", "-framerate", str(fps), "-i", "-", "-c", "copy",
+                            "-f", "matroska"] + FLUSH_ARGS + [output]
+
+
+def serve_screen_until_done(sock, grabber):
+    try:
+        serve_screen(sock, grabber.grab)
+    finally:
+        grabber.close()
+
+
+async def start_zerocopy(video_path, log, kbps, fps, hdr):
+    """Start zerocopy.py and its writer: (video process, None, writer process).
+    root keeps only the KMS device, in a thread answering zerocopy.py."""
+    try:
+        grabber = await asyncio.to_thread(ScreenGrabber, display_devices()[0])
+    except OSError as error:
+        raise RuntimeError(f"no KMS screen: {error}") from error
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    serving = False
+    read_fd, write_fd = os.pipe()
+    shader_fd = None
+    writer = None
+    try:
+        shader_fd = shader_memfd(state.hdr_shader) if state.hdr_shader else None
+        writer = await spawn(as_user(zerocopy_writer_cmd(video_path, fps)), log, stdin=read_fd)
+        passed = (theirs.fileno(),) + ((shader_fd,) if shader_fd is not None else ())
+        command = zerocopy_cmd(theirs.fileno(), shader_fd, zerocopy_in_mode(hdr, state.hdr_wide), kbps, fps,
+                               display_devices()[1])
+        video = await spawn(as_user(command), log, stdout=write_fd, pass_fds=passed)
+        threading.Thread(target=serve_screen_until_done, args=(ours, grabber), daemon=True,
+                         name="screen-framebuffer").start()
+        serving = True
+        return video, None, writer
+    except BaseException:
+        if writer is not None:
+            writer.kill()
+            await writer.wait()
+        raise
+    finally:
+        theirs.close()
+        os.close(read_fd)
+        os.close(write_fd)
+        if shader_fd is not None:
+            os.close(shader_fd)
+        if not serving:
+            ours.close()
+            grabber.close()
+
+
 async def start_video(method, video_path, log, kbps, size, hdr="", fps=FRAMERATE):
     """Start the capture and return (video process, feeder process, writer process).
 
     KMS: root ffmpeg sends the video through a pipe to the user's dd, which
-    writes video_path; root writes nothing in the capture folder. PipeWire: the
-    user's gst feeds the user's ffmpeg, which writes it."""
+    writes video_path; root writes nothing in the capture folder (zerocopy.py
+    for HDR, when state.zerocopy: start_zerocopy). PipeWire: the user's gst
+    feeds the user's ffmpeg, which writes it."""
+    if method == "kms" and hdr and state.zerocopy:
+        return await start_zerocopy(video_path, log, kbps, fps, hdr)
     read_fd, write_fd = os.pipe()
     try:
         if method == "kms":
@@ -2679,7 +3313,9 @@ async def start_video(method, video_path, log, kbps, size, hdr="", fps=FRAMERATE
                     shader_fd = shader_memfd(state.hdr_shader) if state.hdr_shader else None
                     try:
                         shader = f"/proc/self/fd/{shader_fd}" if shader_fd is not None else ""
-                        video = await spawn(kms_hdr_cmd(KMS_OUTPUT, kbps, fps, hdr, state.hdr_rgb10, shader=shader),
+                        cache = await asyncio.to_thread(shader_cache_dir)
+                        video = await spawn(kms_hdr_cmd(KMS_OUTPUT, kbps, fps, hdr, state.hdr_rgb10, shader=shader,
+                                                        cache=cache, wide=state.hdr_wide),
                                             log, stdout=write_fd, extra_env=VULKAN_ENCODE_ENV,
                                             pass_fds=(shader_fd,) if shader_fd is not None else ())
                     finally:
@@ -2831,7 +3467,10 @@ async def start_recording(method=None):
                 hdr = "external" if app_hdr else "external_sdr"
             elif app_hdr:
                 hdr = hdr_mode()
-            order = await rgb10_order() if hdr in HDR_SHADER_MODES else ""
+            state.zerocopy = (method == "kms" and hdr in HDR_SHADER_MODES and zerocopy_wanted()
+                              and await zerocopy_supported())
+            # zerocopy.py reads the buffer's own bits: no red and blue to swap back.
+            order = await rgb10_order() if hdr in HDR_SHADER_MODES and not state.zerocopy else ""
             state.hdr_rgb10 = bool(order)
             state.hdr_shader = await hdr_shader(hdr, swap_rb=order == "swapped")
             # Shown on the card already while the start check runs.
@@ -2849,7 +3488,18 @@ async def start_recording(method=None):
                 if not hdr or method != "kms":
                     raise
                 video = None
-                if state.hdr_rgb10:
+                if state.zerocopy:
+                    log.warning("HDR capture without copies failed to start, falling back to ffmpeg")
+                    state.zerocopy = False
+                    order = await rgb10_order()
+                    state.hdr_rgb10 = bool(order)
+                    state.hdr_shader = await hdr_shader(hdr, swap_rb=order == "swapped")
+                    try:
+                        video, feeder, writer, audio, mic = await start_capture(
+                            method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
+                    except RuntimeError:
+                        pass
+                if video is None and state.hdr_rgb10:
                     # Real KMS frames may not take the 10-bit path; NV12 is the tried one.
                     # Not tried again until the panel's retry button (retry_rgb10) or a
                     # plugin reload, so later recordings do not wait for the same failure.
@@ -2899,12 +3549,15 @@ async def start_recording(method=None):
             code, output = await run_user(["touch", "--", os.path.join(work_dir, FULL_RANGE_MARK)])
             if code != 0:
                 log.error("could not mark the capture as full range: %s", output.strip())
+        if method == "kms":
+            await asyncio.to_thread(write_starts, work_dir)
         state.status = "recording"
         state.monitor = asyncio.create_task(monitor_capture())
         publish()
         if state.prefs["mic"] and mic is None:
             fail("mic_missing")
-        log.info("recording: %s %sx%s %s fps %s kbps%s", method, size[0], size[1], fps, kbps, f" {hdr}" if hdr else "")
+        log.info("recording: %s %sx%s %s fps %s kbps%s%s", method, size[0], size[1], fps, kbps, f" {hdr}" if hdr else "",
+                 " without copies" if state.zerocopy else "")
 
 
 # A capture on a card or USB drive is written through this often. The kernel
@@ -3015,7 +3668,9 @@ async def finish_recording(error=""):
             log.warning("capture ended (%s):\n%s", error, capture_log.tail())
         if capture_log.frames is not None and state.started_at:
             took = time.monotonic() - state.started_at
-            log.info("captured %d frames in %.1f s (%.1f fps)", capture_log.frames, took,
+            # Frames written: kms_start_filters keeps the rate, so this says how
+            # long the video is rather than how many frames kmsgrab got.
+            log.info("wrote %d frames in %.1f s (%.1f fps)", capture_log.frames, took,
                      capture_log.frames / took if took > 0 else 0)
         if error == "drive_removed" or (error and drive_gone(work_dir)):
             # What was written stays on the drive, saved when it is back
@@ -3050,6 +3705,48 @@ async def audio_broken(path):
     return bool(DECODE_ERROR_RE.search(output))
 
 
+async def video_start(path):
+    """When a video's first frame is, in seconds (0 when ffprobe cannot tell)."""
+    code, output = await run_user(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                   "-show_entries", "stream=start_time", "-of", "csv=p=0", path])
+    try:
+        return max(float(output.strip().splitlines()[0]), 0.0) if code == 0 else 0.0
+    except (IndexError, ValueError):
+        return 0.0
+
+
+def write_starts(work_dir):
+    """STARTS_FILE: the real time each capture's input started at, as far as said."""
+    logs = {"video": state.capture_log, "audio": state.audio_log, "mic": state.mic_log}
+    starts = {name: capture.start for name, capture in logs.items() if capture and capture.start is not None}
+    if "video" not in starts:
+        log.warning("no start time from the video capture, sound lined up by the file starts")
+        return
+    write_user_file(os.path.join(work_dir, STARTS_FILE), json.dumps(starts))
+
+
+def read_starts(work_dir):
+    try:
+        starts = json.loads(read_user_file(os.path.join(work_dir, STARTS_FILE)))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(starts, dict):
+        return {}
+    return {name: value for name, value in starts.items() if isinstance(value, (int, float))}
+
+
+def track_offset(video_from, video_real, sound_real, kms):
+    """Seconds from a sound file's start to the video's first frame (mux_cmd).
+    video_from: the video file's start (after its input started: the frames
+    dropped at the start, kms_start_filters); video_real and sound_real: when
+    their inputs started, in the real time (STARTS_FILE), None when not known.
+    Without them, KMS video takes the sound to start with its input (as before
+    0.12.2), and other video (PipeWire) with its first frame."""
+    if video_real is not None and sound_real is not None:
+        return video_real + video_from - sound_real
+    return video_from if kms else 0.0
+
+
 async def mux_recording(work_dir, method, mic_mode="mix", stamp=None, repair=False):
     """repair: for a recovered capture, encode the audio again (mux_cmd) when
     some of it is broken; copied as it is otherwise."""
@@ -3069,7 +3766,15 @@ async def mux_recording(work_dir, method, mic_mode="mix", stamp=None, repair=Fal
         repair = bool(broken)
         if broken:
             log.info("broken audio, encoding it again: %s", ", ".join(broken))
-    command = mux_cmd(video, with_audio, output, with_mic, mic_mode, full_range, repair)
+    offsets = (0.0, 0.0)
+    if method == "kms" and (with_audio or with_mic):
+        video_from = await video_start(video)
+        starts = read_starts(work_dir)
+        offsets = tuple(track_offset(video_from, starts.get("video"), starts.get(name), True)
+                        for name in ("audio", "mic"))
+        log.info("sound lined up with the video: %s (%s)", ", ".join(f"{offset:+.3f} s" for offset in offsets),
+                 "start times" if "video" in starts else "file starts")
+    command = mux_cmd(video, with_audio, output, with_mic, mic_mode, full_range, repair, offsets)
     code, message = await run_user(command, timeout=MUX_TIMEOUT_SEC)
     if code != 0:
         raise RuntimeError(message.strip()[-200:] or f"ffmpeg exited with {code}")

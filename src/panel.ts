@@ -253,7 +253,7 @@ export function App() {
                         capturing ? h(Note, null, t("active", { width: s.size[0], height: s.size[1], rate: mbps(s.kbps) })) : null,
                         capturing ? h(Note, null, `${s.fps} FPS ${s.hdr && s.hdr !== "external_sdr" ? "HDR → SDR" : "SDR"}`) : null,
                         // On its own line: appended above it wrapped next to the timer.
-                        capturing && ["plain", "external", "external_sdr"].includes(s.hdr) ? h(Note, null, t(`hdr.${s.hdr}`)) : null,
+                        capturing && ["external", "external_sdr"].includes(s.hdr) ? h(Note, null, t(`hdr.${s.hdr}`)) : null,
                         s.compare_step ? h(Note, null, t("compare.step", {
                             index: s.compare_index, steps: s.compare_steps, method: t(`method.${s.compare_step}`),
                         })) : null,

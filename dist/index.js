@@ -579,7 +579,6 @@ const STRINGS = {
         "original.warn.hdr_narrow": "On this monitor, SDR content (non-HDR games, Steam UI) records in different colors while HDR is on. Turn off HDR to record original colors",
         "original.warn.hdr_narrow.game": "This HDR game records in its original colors. Only SDR layers over it, such as the Steam overlay and notifications, record in different colors on this monitor",
         "original.warn.open": "Open HDR Settings",
-        "hdr.plain": "uncalibrated",
         "hdr.external": "HDR10 display",
         "hdr.external_sdr": "HDR10 display",
         "quality": "Quality",
@@ -722,7 +721,6 @@ const STRINGS = {
         "original.warn.hdr_narrow": "이 모니터는 HDR을 켜면 SDR 화면(HDR이 아닌 게임, Steam UI)이 원본과 다른 색으로 녹화됩니다. 원본 색으로 녹화하려면 HDR을 끄세요",
         "original.warn.hdr_narrow.game": "HDR 게임 화면은 원본 색으로 녹화됩니다. 이 모니터에서는 그 위의 Steam 오버레이와 알림 같은 SDR 화면만 다른 색으로 녹화됩니다",
         "original.warn.open": "HDR 설정 열기",
-        "hdr.plain": "보정 없음",
         "hdr.external": "HDR10 화면",
         "hdr.external_sdr": "HDR10 화면",
         "quality": "화질",
@@ -2236,7 +2234,7 @@ function App() {
     // top of the panel; the rest scrolls under them.
     h("div", { ref: pinnedTop, style: capturing && pinOffset !== null ? pinnedTopStyle(pinOffset) : undefined }, h(DFL.PanelSection, null, TopGroup(Row(h("div", { style: { ...CARD, background: capturing ? "rgba(255, 107, 107, 0.15)" : "rgba(255, 255, 255, 0.06)" } }, h("div", { style: { display: "flex", alignItems: "center", gap: "10px" } }, h("div", { style: { ...DOT, background: accent } }), h("div", null, h("div", { style: { fontWeight: "bold", color: capturing ? "#ffffff" : "#d6dade" } }, t(capturing ? "status.recording.short" : `status.${s.status}`)), capturing ? h(Note, null, t("active", { width: s.size[0], height: s.size[1], rate: mbps(s.kbps) })) : null, capturing ? h(Note, null, `${s.fps} FPS ${s.hdr && s.hdr !== "external_sdr" ? "HDR → SDR" : "SDR"}`) : null, 
     // On its own line: appended above it wrapped next to the timer.
-    capturing && ["plain", "external", "external_sdr"].includes(s.hdr) ? h(Note, null, t(`hdr.${s.hdr}`)) : null, s.compare_step ? h(Note, null, t("compare.step", {
+    capturing && ["external", "external_sdr"].includes(s.hdr) ? h(Note, null, t(`hdr.${s.hdr}`)) : null, s.compare_step ? h(Note, null, t("compare.step", {
         index: s.compare_index, steps: s.compare_steps, method: t(`method.${s.compare_step}`),
     })) : null, 
     // A copy or move runs beside a recording or on its own.

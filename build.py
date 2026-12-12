@@ -37,6 +37,7 @@ RELEASE = not FOLDERS
 DIST_FILES = ["dist/index.js", "dist/index.js.map"]
 FILES = [
     "main.py",
+    "zerocopy.py",
     "plugin.json",
     "package.json",
     "LICENSE",
@@ -58,15 +59,16 @@ CEF_EVAL_VERSION = 2
 # belongs here, or the quick run says it took too long.
 SLOW_TESTS = {
     "test_capture_on_a_drive_is_written_through", "test_capture_writes_nothing_as_root",
-    "test_comparison_records_pipewire_then_kms", "test_comparison_stops_early", "test_custom_save_folder",
+    "test_cached_hdr_start_does_not_stall", "test_comparison_records_pipewire_then_kms", "test_comparison_stops_early", "test_custom_save_folder",
     "test_deck_hdr_rolls_off_highlights", "test_deck_hdr_uses_brightness_settings",
     "test_drive_pulled_out_while_recording", "test_external_hdr_game_rolls_off_highlights",
     "test_external_hdr_game_uses_brightness_settings", "test_external_hdr_matches_gamescope",
     "test_failed_start_restores_composite", "test_hdr_falls_back_to_sdr", "test_hdr_tonemap_and_vulkan_encode",
     "test_header_only_kms_start_fails_fast", "test_internal_pq_panel_sdr_stays_sdr",
-    "test_kms_retries_early_exit", "test_leftover_capture_is_recovered",
+    "test_kms_retries_early_exit", "test_kms_start_drops_stalled_frames", "test_leftover_capture_is_recovered",
     "test_leftovers_found_in_default_folder_too", "test_lost_audio_is_reported", "test_microphone_mixed",
     "test_microphone_separate", "test_missing_microphone_is_reported", "test_monitor_saves_when_capture_dies",
+    "test_mux_lines_up_start_times", "test_narrow_gamut_sdr_on_hdr_restores_colors", "test_sdr_lut_top_is_undone",
     "test_original_colors_are_restored", "test_pulled_drive_is_told_not_the_sound", "test_record_and_mux",
     "test_records_at_30_fps", "test_recovered_audio_drops_broken_packets",
     "test_restore_file_cleared_after_recording", "test_rgb10_falls_back_to_nv12", "test_rgb10_order",
@@ -74,21 +76,24 @@ SLOW_TESTS = {
     "test_stalled_kms_start_fails_fast", "test_state_events_follow_a_recording",
     "test_static_screen_passes_start_check", "test_timer_counts_from_video_start",
     "test_unretryable_error_fails_at_once",
+    "test_hdr_colors_match_the_plugins_path", "test_no_framebuffer_ends_the_capture",
+    "test_hdr_recording_without_copies", "test_failed_start_falls_back_to_ffmpeg", "test_off_file_records_through_ffmpeg",
 }
 QUICK_LIMIT_SEC = 10
 # What the slow tests exercise: when any of it changed since the last full run
 # passed (its hash in FULL_TEST_STAMP, outside the repository's files), --quick
 # runs them all anyway.
-FULL_TEST_INPUTS = ["main.py", "shaders", "tests/test_recorder.py"]
+FULL_TEST_INPUTS = ["main.py", "zerocopy.py", "shaders", "tests/test_recorder.py", "tests/test_zerocopy.py"]
+TEST_MODULES = ["tests.test_recorder", "tests.test_zerocopy"]
 FULL_TEST_STAMP = ROOT / ".git" / "screen-recorder-full-tests"
 # Runs the tests whose names are not given, and names any given that no test has.
 QUICK_RUNNER = """
 import sys, unittest
-slow = set(sys.argv[1:])
+modules, slow = sys.argv[1].split(","), set(sys.argv[2:])
 def each(suite):
     for test in suite:
         yield from each(test) if isinstance(test, unittest.TestSuite) else [test]
-tests = list(each(unittest.defaultTestLoader.loadTestsFromName("tests.test_recorder")))
+tests = list(each(unittest.defaultTestLoader.loadTestsFromNames(modules)))
 unknown = slow - {test.id().rsplit(".", 1)[-1] for test in tests}
 if unknown:
     sys.exit("SLOW_TESTS names no test: " + ", ".join(sorted(unknown)))
@@ -123,8 +128,8 @@ def run_tests():
         quick, why = False, "--quick, but " + ", ".join(FULL_TEST_INPUTS) + " changed since the last full run"
     else:
         quick, why = True, "--quick, nothing the slow tests cover changed"
-    command = ([sys.executable, "-B", "-c", QUICK_RUNNER, *sorted(SLOW_TESTS)] if quick
-               else [sys.executable, "-B", "-m", "unittest", "tests.test_recorder"])
+    command = ([sys.executable, "-B", "-c", QUICK_RUNNER, ",".join(TEST_MODULES), *sorted(SLOW_TESTS)] if quick
+               else [sys.executable, "-B", "-m", "unittest", *TEST_MODULES])
     started = time.monotonic()
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     took = time.monotonic() - started

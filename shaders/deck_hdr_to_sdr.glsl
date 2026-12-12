@@ -1,7 +1,8 @@
 // libplacebo user shader for KMS captures of Deck OLED's own panel in HDR.
 // The panel runs HDR as gamma 2.2 up to 1000 nits (gamescope's display profile,
-// valve.steamdeck.oled.lua). libplacebo hands over gamma 2.2 values already
-// converted to BT.709 primaries, where 1.0 is the panel's 1000 nits. This makes
+// valve.steamdeck.oled.lua), in the panel's own primaries. libplacebo hands over
+// gamma 2.2 values, where 1.0 is the panel's 1000 nits: in the panel's RGB, which
+// gamut below takes to BT.709, or already converted to BT.709 (gamut left as is). This makes
 // SDR with white at white_nits, but instead of clipping everything brighter it
 // rolls the highlights from white_nits up to peak_nits off with the BT.2390 curve
 // (in PQ), applied to the brightest channel so hues and saturation stay as they
@@ -16,6 +17,9 @@
 const float panel_nits = 1000.0;
 const float peak_nits = 1000.0;
 const float white_nits = 304.5;
+// Linear BT.709 RGB from the panel's own (panel_gamut_matrix, its EDID primaries
+// and white). Columns, as GLSL's mat3. Colors outside BT.709 are clipped.
+const mat3 gamut = mat3(1.0);
 
 const float m1 = 0.1593017578125;
 const float m2 = 78.84375;
@@ -51,7 +55,8 @@ float roll_off(float nits) {
 
 vec4 hook() {
     vec4 color = HOOKED_texOff(0);
-    vec3 nits = min(pow(max(color.rgb, 0.0), vec3(2.2)) * panel_nits, vec3(peak_nits));
+    vec3 nits = max(gamut * (pow(max(color.rgb, 0.0), vec3(2.2)) * panel_nits), 0.0);
+    nits = min(nits, vec3(peak_nits));
     float brightest = max(max(nits.r, nits.g), nits.b);
     if (brightest > 0.0) nits *= roll_off(brightest) / brightest;
     color.rgb = pow(clamp(nits / white_nits, 0.0, 1.0), vec3(1.0 / 2.2));
