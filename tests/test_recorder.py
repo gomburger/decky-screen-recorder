@@ -8,17 +8,21 @@ import asyncio
 import contextlib
 import functools
 import json
+import logging
 import os
 import pathlib
 import random
 import shutil
+import socket
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import unittest.mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import main  # noqa: E402
@@ -61,6 +65,12 @@ def _audit_hook(event, args):
 sys.addaudithook(_audit_hook)
 
 
+def log_text(records):
+    """As Decky writes them to the plugin's log file."""
+    formatter = logging.Formatter("[%(asctime)s][%(levelname)s]: %(message)s")
+    return "".join(formatter.format(record) + "\n" for record in records)
+
+
 class RootWatch:
     """Records, while the block runs, what main.py writes itself under tree (as
     root on the device) and the commands it starts: as the user (as_user, with
@@ -94,7 +104,7 @@ class RootWatch:
         main.as_user = self.inner
 
 
-def synthetic_video(output, kbps, fps=60):
+def synthetic_video(output, kbps, fps=60, size=None):
     """kms_cmd's stand-in: the same output, Matroska to output (KMS_OUTPUT, the
     pipe to the user's dd) and the frame count on stderr, from a synthetic source."""
     return main.ffmpeg_base() + main.progress_args() + [
@@ -125,7 +135,7 @@ def write_pq_shader(white_nits, folder, peak_nits=None, swap_rb=False):
 
 
 def synthetic_audio(_sink, output):
-    return main.ffmpeg_base() + ["-re", "-f", "lavfi", "-i", "sine"] + main.AUDIO_ARGS + [output]
+    return main.ffmpeg_base() + ["-re", "-f", "lavfi", "-i", "sine"] + main.audio_args() + [output]
 
 
 def hdr_edid(max_code, eotfs=0b101):
@@ -224,6 +234,93 @@ class Builders(unittest.TestCase):
             self.assertEqual((main.state.prefs["quality"], main.state.prefs["custom_mbps"]), ("custom", 13))
         finally:
             main.PREFS_FILE = prefs_file
+            temp.cleanup()
+
+    def test_a_codec_ffmpeg_cannot_encode_is_recorded_as_aac(self):
+        """An FFmpeg without libopus could not start a capture with Opus: it is not
+        offered, and a chosen one records as AAC while the choice is kept."""
+        main.state = main.State()
+        plugin = main.Plugin()
+        temp = tempfile.TemporaryDirectory()
+        saved = main._audio_codecs
+        try:
+            # This system's FFmpeg has both.
+            asyncio.run(main.find_audio_encoders())
+            self.assertEqual(main.audio_codecs(), ["aac", "opus"])
+            with unittest.mock.patch.object(main, "PREFS_FILE", os.path.join(temp.name, "prefs.json")):
+                asyncio.run(plugin.set_audio_codec("opus"))
+                listed = (" V....D libx264              libx264 H.264\n"
+                          " A....D aac                  AAC (Advanced Audio Coding)\n"
+                          " A....D opus                 Opus (Opus Interactive Audio Codec)\n")
+                with unittest.mock.patch.object(main, "run_user", unittest.mock.AsyncMock(return_value=(0, listed))), \
+                        self.assertLogs(main.log, "WARNING") as logs:
+                    asyncio.run(main.find_audio_encoders())
+                self.assertIn("no libopus encoder", logs.output[0])
+                snap = main.snapshot()
+                self.assertEqual((snap["audio_codecs"], snap["prefs"]["audio_codec"]), (["aac"], "aac"))
+                self.assertEqual(main.state.prefs["audio_codec"], "opus")
+                for command in (main.audio_cmd("sink", "a.mka"), main.mic_cmd("mic", "m.mka"),
+                                main.mux_cmd("v.mkv", "a.mka", "o.mp4", "m.mka", "mix")):
+                    self.assertEqual(command[command.index("-c:a") + 1], "aac")
+                asyncio.run(plugin.set_audio_codec("aac"))
+                self.assertEqual(asyncio.run(plugin.set_audio_codec("opus"))["prefs"]["audio_codec"], "aac")
+                # No answer: nothing is held back, and it is asked again on the next load.
+                main._audio_codecs = None
+                with unittest.mock.patch.object(main, "run_user", unittest.mock.AsyncMock(return_value=(-1, ""))), \
+                        self.assertLogs(main.log, "WARNING"):
+                    asyncio.run(main.find_audio_encoders())
+                self.assertEqual(main.audio_codecs(), ["aac", "opus"])
+        finally:
+            main._audio_codecs = saved
+            temp.cleanup()
+
+    def test_audio_codec_and_bitrate(self):
+        """Chosen for game sound and microphone alike, and for sound made again in the
+        mux; copied sound stays as it was captured. An MP4 holds Opus as it does AAC."""
+        main.state = main.State()
+        plugin = main.Plugin()
+        temp = tempfile.TemporaryDirectory()
+        try:
+            with unittest.mock.patch.object(main, "PREFS_FILE", os.path.join(temp.name, "prefs.json")):
+                command = main.audio_cmd("sink", "a.mka")
+                self.assertEqual(command[command.index("-c:a"):command.index("-c:a") + 4], main.audio_args())
+                self.assertEqual(main.audio_args(), ["-c:a", "aac", "-b:a", "160k"])  # as before there was a choice
+                asyncio.run(plugin.set_audio_codec("opus"))
+                asyncio.run(plugin.set_audio_codec("mp3"))
+                asyncio.run(plugin.set_audio_kbps(256))
+                for wrong in (100, True, "320"):
+                    snap = asyncio.run(plugin.set_audio_kbps(wrong))
+                self.assertEqual((snap["prefs"]["audio_codec"], snap["prefs"]["audio_kbps"]), ("opus", 256))
+                self.assertEqual((snap["audio_codecs"], snap["audio_kbps_choices"]), (["aac", "opus"], [128, 160, 192, 256, 320]))
+                opus = ["-c:a", "libopus", "-b:a", "256k"]
+                for command in (main.audio_cmd("sink", "a.mka"), main.mic_cmd("mic", "m.mka", True),
+                                main.mux_cmd("v.mkv", "a.mka", "o.mp4", "m.mka", "mix"),
+                                main.mux_cmd("v.mkv", "a.mka", "o.mp4", repair=True)):
+                    self.assertEqual(command[command.index("-c:a"):command.index("-c:a") + 4], opus)
+                self.assertIn("copy", main.mux_cmd("v.mkv", "a.mka", "o.mp4", "m.mka", "separate"))
+                # Saved and read back; what is not a choice is not.
+                main.state = main.State()
+                main.load_prefs()
+                self.assertEqual((main.state.prefs["audio_codec"], main.state.prefs["audio_kbps"]), ("opus", 256))
+                with open(main.PREFS_FILE, "w", encoding="utf-8") as handle:
+                    json.dump({"audio_codec": "mp3", "audio_kbps": True}, handle)
+                main.state = main.State()
+                main.load_prefs()
+                self.assertEqual((main.state.prefs["audio_codec"], main.state.prefs["audio_kbps"]), ("aac", 160))
+            base = main.ffmpeg_base()
+            video, game, mic, out = (os.path.join(temp.name, n) for n in ("v.mkv", "a.mka", "m.mka", "o.mp4"))
+            subprocess.run(base + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=30:d=2", "-c:v", "mpeg4", video], check=True)
+            subprocess.run(base + ["-f", "lavfi", "-i", "sine=f=440:d=2", "-ac", "2"] + main.audio_args("opus") + [game], check=True)
+            subprocess.run(base + ["-f", "lavfi", "-i", "sine=f=1000:d=2", "-ac", "1"] + main.audio_args("opus") + [mic], check=True)
+            for mode, codecs in (("mix", ["opus"]), ("separate", ["opus", "opus"])):
+                subprocess.run(main.mux_cmd(video, game, out, mic, mode, offsets=(0.1, -0.1), encode=main.audio_args("opus")),
+                               check=True)
+                found = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name",
+                                        "-of", "csv=p=0", out], capture_output=True, text=True, check=True).stdout.split()
+                self.assertEqual(found, codecs, mode)
+                decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", out, "-f", "null", "-"], capture_output=True, text=True)
+                self.assertEqual(decoded.stderr, "", mode)
+        finally:
             temp.cleanup()
 
     def test_parse_range(self):
@@ -826,6 +923,124 @@ class Builders(unittest.TestCase):
             main.block_devices, main.udisks_mount = saved
             temp.cleanup()
 
+    def test_drive_removal(self):
+        """Safely Remove unmounts every partition of a card or USB drive, and cuts
+        only a USB drive's own power; a busy drive is left mounted."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        media = os.path.join(temp.name, "media") + "/"
+        blocks = os.path.join(temp.name, "class")
+        usb, reader = os.path.join(temp.name, "usb/2-1:1.0"), os.path.join(temp.name, "usb/3-1:1.0")
+        os.makedirs(blocks)
+        for disk, parts, holder in (("sda", ("sda1", "sda2"), usb), ("sdb", ("sdb1",), reader), ("sdc", (), reader),
+                                    ("mmcblk0", ("mmcblk0p1",), os.path.join(temp.name, "mmc")),
+                                    ("nvme0n1", ("nvme0n1p8",), os.path.join(temp.name, "pci"))):
+            folder = os.path.join(holder, disk)
+            os.makedirs(folder)
+            os.symlink(folder, os.path.join(blocks, disk))
+            with open(os.path.join(folder, "diskseq"), "w", encoding="ascii") as handle:
+                handle.write("7\n")
+            for part in parts:
+                os.makedirs(os.path.join(folder, part))
+                open(os.path.join(folder, part, "partition"), "w", encoding="ascii").close()
+                os.symlink(os.path.join(folder, part), os.path.join(blocks, part))
+        mounts = os.path.join(temp.name, "mounts")
+        table = {"sda1": "deck/MY STICK", "sda2": "deck/TWO", "sdb1": "deck/READER", "mmcblk0p1": "deck/CARD",
+                 "nvme0n1p8": "deck/INTERNAL"}
+
+        def write_mounts():
+            with open(mounts, "w", encoding="utf-8") as handle:
+                for name, path in table.items():
+                    os.makedirs(media + path, exist_ok=True)
+                    escaped = (media + path).replace(" ", "\\040")
+                    handle.write(f"/dev/{name} {escaped} exfat rw 0 0\n")
+                handle.write("/dev/sda1 /home exfat rw 0 0\n")
+
+        write_mounts()
+        os.makedirs(media + "deck/CARD/SteamLibrary/steamapps")
+        kinds = {"sda": {"MediaCompatibility": [], "SiblingId": usb}, "sdb": {"MediaCompatibility": [], "SiblingId": reader},
+                 "mmcblk0": {"MediaCompatibility": ["flash_sd"], "SiblingId": "", "ConnectionBus": "sdio"}}
+        asked, busy = [], {}
+
+        async def udisks_call(*args, timeout=30):
+            if args[0] == "get-property":
+                return {"type": "o", "data": "/drives/" + os.path.basename(args[2])}, ""
+            name, method = os.path.basename(args[2]), args[4]
+            if method == "GetAll":
+                drive = {"CanPowerOff": True, "ConnectionBus": "usb", **kinds[name]}
+                return {"data": [{key: {"data": value} for key, value in drive.items()}]}, ""
+            asked.append((method, name))
+            if method == "Unmount":
+                if busy.get(name):
+                    busy[name] -= 1
+                    return None, f"Call failed: Error unmounting /dev/{name}: target is busy"
+                shutil.rmtree(media + table.pop(name))
+                write_mounts()
+            return {}, ""
+
+        async def block_devices():
+            return [{"path": "/dev/mmcblk0p1", "name": "mmcblk0p1", "label": "CARD", "fstype": "exfat", "hotplug": True,
+                     "mountpoint": None}]
+
+        for name, value in (("MEDIA_ROOTS", (media,)), ("BLOCK_CLASS", blocks), ("MOUNTS_FILE", mounts), ("UNMOUNT_RETRY_SEC", 0),
+                            ("udisks_call", udisks_call), ("block_devices", block_devices), ("state", main.State())):
+            self.addCleanup(setattr, main, name, getattr(main, name))
+            setattr(main, name, value)
+        shown = [(drive["disk"], drive["kind"], drive["name"], drive["games"]) for drive in main.removable_drives()]
+        self.assertEqual(shown, [("mmcblk0", "sd", "CARD", True), ("sda", "usb", "MY STICK, TWO", False), ("sdb", "usb", "READER", False)])
+
+        async def scenario():
+            # Not while a recording, its saving or a copy may be using it.
+            main.state.status = "saving"
+            self.assertEqual(await main.remove_drive("sda"), "recording")
+            main.state.status, main.state.compare_step = "idle", "pw"
+            self.assertEqual(await main.remove_drive("sda"), "recording")
+            main.state.compare_step, main.state.transfer = "", {"running": True}
+            self.assertEqual(await main.remove_drive("sda"), "transfer")
+            main.state.transfer = None
+            # Nor what was not offered.
+            for disk in ("nvme0n1", "sdc", "sda; rm", "", None):
+                self.assertEqual(await main.remove_drive(disk), "gone")
+            self.assertEqual(asked, [])
+            # A file open for a moment is waited for, one kept open is not.
+            busy["sda1"] = main.UNMOUNT_TRIES
+            self.assertEqual(await main.remove_drive("sda"), "busy")
+            self.assertEqual(asked, [("Unmount", "sda1")] * main.UNMOUNT_TRIES)
+            self.assertIn("sda1", table)
+            self.assertIsNone(main.state.removed)
+            asked.clear()
+            busy["sda1"] = 1
+            self.assertEqual(await main.remove_drive("sda"), "")
+            self.assertEqual(asked, [("Unmount", "sda1")] * 2 + [("Unmount", "sda2"), ("PowerOff", "sda")])
+            asked.clear()
+            # A reader of several cards keeps its power, and so does the Deck's own slot.
+            self.assertEqual(await main.remove_drive("sdb"), "")
+            self.assertEqual(await main.remove_drive("mmcblk0"), "")
+            self.assertEqual(asked, [("Unmount", "sdb1"), ("Unmount", "mmcblk0p1")])
+            self.assertEqual(main.removable_drives(), [])
+
+            # The card is still in: opening the list leaves it so, what needs it does not,
+            # and neither does one plugged in anew.
+            mounted = []
+
+            async def mount_save_folder(folder):
+                mounted.append(folder)
+                return False
+
+            self.addCleanup(setattr, main, "mount_save_folder", main.mount_save_folder)
+            main.mount_save_folder = mount_save_folder
+            main.state.prefs["output_dir"] = media + "deck/CARD"
+            await main.ensure_save_folder(asked=False)
+            self.assertEqual(mounted, [])
+            await main.ensure_save_folder()
+            self.assertEqual(len(mounted), 1)
+            with open(os.path.join(blocks, "mmcblk0", "diskseq"), "w", encoding="ascii") as handle:
+                handle.write("8\n")
+            await main.ensure_save_folder(asked=False)
+            self.assertEqual(len(mounted), 2)
+
+        asyncio.run(scenario())
+
     def test_mount_point_opened_only_when_safe(self):
         """chmod 777 (as root) only on a real mount point in a folder of root's
         under MEDIA_ROOTS; never through a link or under a folder others can write."""
@@ -900,36 +1115,131 @@ class Builders(unittest.TestCase):
             temp.cleanup()
 
     def test_latest_recording(self):
-        """The newest recording in the save folder, looked up only when asked to."""
+        """The newest recording in the save folder, how many there are and their size,
+        looked up only when asked to or as the folder comes and goes."""
         temp = tempfile.TemporaryDirectory()
         output = main.OUTPUT_DIR
         main.OUTPUT_DIR = temp.name
         main.state = main.State()
         try:
-            self.assertEqual(main.latest_recording(temp.name), "")
-            self.assertEqual(main.latest_recording(os.path.join(temp.name, "missing")), "")
+            self.assertEqual(main.survey_recordings(temp.name), ("", 0, 0))
+            self.assertEqual(main.survey_recordings(os.path.join(temp.name, "missing")), ("", 0, 0))
             paths = [os.path.join(temp.name, name) for name in
                      ("Recording_20261119-120000_pw.mp4", "Recording_20261119-120100_kms.mp4", "other.mp4")]
             for n, path in enumerate(paths):
-                open(path, "w").close()
+                with open(path, "wb") as handle:
+                    handle.write(bytes(100 * (n + 1)))
                 os.utime(path, (1000 + n, 1000 + n))
+
+            def told():
+                return tuple(main.snapshot()[key] for key in ("latest_file", "recordings", "recordings_bytes"))
+
             # other.mp4 is newest but not a recording.
-            self.assertEqual(main.latest_recording(temp.name), paths[1])
+            self.assertEqual(main.survey_recordings(temp.name), (paths[1], 2, 300))
             # A poll does not look at the folder; a refresh does.
-            self.assertEqual(main.snapshot()["latest_file"], "")
+            self.assertEqual(told(), ("", 0, 0))
             main.refresh_latest()
-            self.assertEqual(main.snapshot()["latest_file"], paths[1])
+            self.assertEqual(told(), (paths[1], 2, 300))
             os.remove(paths[1])
-            self.assertEqual(main.snapshot()["latest_file"], paths[1])
+            self.assertEqual(told(), (paths[1], 2, 300))
             main.refresh_latest()
-            self.assertEqual(main.snapshot()["latest_file"], paths[0])
+            self.assertEqual(told(), (paths[0], 1, 100))
             # From a list already read: its first item, or none for an empty list.
             main.refresh_latest([])
-            self.assertEqual(main.snapshot()["latest_file"], "")
+            self.assertEqual(told(), ("", 0, 0))
             main.refresh_latest(main.list_recordings())
-            self.assertEqual(main.snapshot()["latest_file"], paths[0])
+            self.assertEqual(told(), (paths[0], 1, 100))
+            # Its drive taken out: nothing is there, until it is back.
+            main.state.output_present = True
+            away = temp.name + "-away"
+            os.rename(temp.name, away)
+            try:
+                main.notice_save_folder_back()
+                self.assertEqual(told(), ("", 0, 0))
+            finally:
+                os.rename(away, temp.name)
+            with unittest.mock.patch.object(main.asyncio, "create_task", lambda task: task.close()):
+                main.notice_save_folder_back()
+            self.assertEqual(told(), (paths[0], 1, 100))
         finally:
             main.OUTPUT_DIR = output
+            temp.cleanup()
+
+    def test_thumbnails_are_kept_for_each_save_folder(self):
+        """Changing the save folder, or the card in one, keeps the thumbnails of both;
+        those of a place long unused go, and of too many."""
+        temp = tempfile.TemporaryDirectory()
+        names = ("OUTPUT_DIR", "THUMB_DIR", "MOUNTS_FILE", "DISKS_DIR")
+        saved = [getattr(main, name) for name in names]
+        real = os.path.realpath(temp.name)
+        main.OUTPUT_DIR, main.THUMB_DIR, main.MOUNTS_FILE, main.DISKS_DIR = (
+            os.path.join(real, name) for name in ("videos", "thumbnails", "mounts", "disks"))
+        card = os.path.join(real, "media", "CARD")
+        folder = os.path.join(card, "Recordings")
+        for path in (main.OUTPUT_DIR, main.DISKS_DIR, folder):
+            os.makedirs(path)
+        for uuid, device in (("0A1B-2C3D", "sdz1"), ("1234-ABCD", "sdy1")):
+            os.symlink(f"/dev/{device}", os.path.join(main.DISKS_DIR, uuid))
+        name = "Recording_20261215-120000_kms.mp4"
+        for path in (main.OUTPUT_DIR, folder):
+            with open(os.path.join(path, name), "wb") as handle:
+                handle.write(bytes(10))
+
+        def mounted(device, at=card):
+            with open(main.MOUNTS_FILE, "w", encoding="utf-8") as handle:
+                handle.write(f"/dev/nvme0n1p8 / ext4 rw 0 0\n/dev/{device} {at} exfat rw 0 0\n")
+
+        def listed(where, given=(name,)):
+            main.state.prefs["output_dir"] = where
+            main.prune_thumbnails(list(given))
+
+        def made(where):
+            jpeg, _ = main.thumb_paths(os.path.join(where, name))
+            os.makedirs(os.path.dirname(jpeg), exist_ok=True)
+            open(jpeg, "w").close()
+            return jpeg
+
+        main.state = main.State()
+        try:
+            mounted("sdz1")
+            internal, first = made(main.OUTPUT_DIR), made(folder)
+            self.assertEqual(os.path.dirname(internal), main.THUMB_DIR)
+            self.assertEqual(os.path.dirname(os.path.dirname(first)), main.THUMB_DIR)
+            mounted("sdy1")  # another card of the same name
+            second = made(folder)
+            self.assertEqual(len({internal, first, second}), 3)
+            listed(folder)
+            listed("")
+            self.assertTrue(all(map(os.path.exists, (internal, first, second))))
+            # Only the open one's are dropped with their recordings.
+            listed(folder, [])
+            self.assertEqual([os.path.exists(path) for path in (internal, first, second)], [True, True, False])
+            # The first card again, mounted elsewhere: its own.
+            elsewhere = card + "1"
+            os.rename(card, elsewhere)
+            mounted("sdz1", elsewhere)
+            self.assertEqual(main.thumb_paths(os.path.join(elsewhere, "Recordings", name))[0], first)
+            # Long unused: kept while it is the one open, as that is a use.
+            long_ago = time.time() - (main.THUMB_PLACE_DAYS + 1) * 86400
+            os.utime(os.path.dirname(first), (long_ago, long_ago))
+            listed(os.path.join(elsewhere, "Recordings"))
+            self.assertTrue(os.path.exists(first))
+            os.utime(os.path.dirname(first), (long_ago, long_ago))
+            listed("")
+            self.assertFalse(os.path.exists(os.path.dirname(first)))
+            # And no more than the places used last; nothing else there is touched.
+            shutil.rmtree(os.path.dirname(second))
+            os.makedirs(os.path.join(main.THUMB_DIR, "other"))
+            for n in range(main.THUMB_PLACES + 2):
+                place = os.path.join(main.THUMB_DIR, f"{n:016x}")
+                os.makedirs(place)
+                os.utime(place, (time.time() - n * 60,) * 2)
+            listed("")
+            self.assertEqual(sorted(os.listdir(main.THUMB_DIR)), sorted(
+                [f"{n:016x}" for n in range(main.THUMB_PLACES)] + ["other", os.path.basename(internal)]))
+        finally:
+            for key, value in zip(names, saved):
+                setattr(main, key, value)
             temp.cleanup()
 
     def test_steam_bitrate_table(self):
@@ -939,6 +1249,44 @@ class Builders(unittest.TestCase):
         self.assertEqual(main.bitrate_for("preset_ultra", 1440), 32000)
         self.assertEqual(main.bitrate_for("preset_ultra", 2160), 50000)
         self.assertEqual(main.bitrate_for("unknown", 800), 7500)
+
+    def test_recording_size(self):
+        """Steam's maximum height: the shape kept, even numbers, never larger than the screen."""
+        deck, full, wide = (1280, 800), (1920, 1080), (3440, 1440)
+        for screen, limit, want in ((deck, 0, deck), (deck, 1080, deck), (deck, 800, deck), (deck, 720, (1152, 720)),
+                                    (deck, 480, (768, 480)), (full, 800, (1422, 800)), (full, 480, (854, 480)),
+                                    ((1920, 1200), 1080, (1728, 1080)), (wide, 1080, (2580, 1080)),
+                                    ((3840, 2160), 1440, (2560, 1440)), ((1366, 768), 720, (1280, 720))):
+            self.assertEqual(main.recording_size(screen, limit), want, (screen, limit))
+        kms = main.kms_cmd("v.mkv", 1, 60, (1152, 720))
+        self.assertIn(",scale_vaapi=w=1152:h=720:format=nv12:", kms[kms.index("-vf") + 1])
+        self.assertNotIn("w=", main.kms_cmd("v.mkv", 1)[main.kms_cmd("v.mkv", 1).index("-vf") + 1])
+
+    def test_max_height_is_kept(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                unittest.mock.patch.object(main, "PREFS_FILE", os.path.join(folder, "prefs.json")):
+            main.state = main.State()
+            plugin = main.Plugin()
+            self.assertEqual(main.snapshot()["prefs"]["max_height"], 0)
+            for value, kept in ((1080, 1080), (900, 1080), (False, 1080), ("720", 1080), (720, 720)):
+                self.assertEqual(asyncio.run(plugin.set_max_height(value))["prefs"]["max_height"], kept)
+            main.state.status = "recording"
+            self.assertEqual(asyncio.run(plugin.set_max_height(0))["prefs"]["max_height"], 720)
+            main.state = main.State()
+            main.load_prefs()
+            self.assertEqual(main.state.prefs["max_height"], 720)
+            with open(main.PREFS_FILE, "w", encoding="utf-8") as handle:
+                json.dump({"max_height": 999}, handle)
+            main.state = main.State()
+            main.load_prefs()
+            self.assertEqual(main.state.prefs["max_height"], 0)
+            # The bit rate goes by the video's height.
+            main.state.prefs.update(max_height=1080, quality="preset_ultra")
+            self.assertEqual(main.limit_size((3840, 2160)), ((1920, 1080), 24000))
+            self.assertEqual(main.state.scaled_to, (1920, 1080))
+            self.assertEqual(main.limit_size((3840, 2160), False), ((3840, 2160), 50000))
+            self.assertEqual(main.limit_size((1280, 800)), ((1280, 800), 12000))
+            self.assertIsNone(main.state.scaled_to)
 
     def test_color_filters(self):
         kms = main.kms_cmd("v.mkv", 1)
@@ -1677,6 +2025,8 @@ gamescope.config.known_displays.g22_panel = {
                 self.assertNotIn("shader_cache", plain[plain.index("-vf") + 1])
 
     def test_shader_cache_folder(self):
+        # /var is small: a few MiB at most there (measured need about 2).
+        self.assertLessEqual(main.HDR_SHADER_CACHE_BYTES, 4 * 1024 * 1024)
         temp = tempfile.TemporaryDirectory()
         try:
             folder = os.path.join(temp.name, "cache", "libplacebo")
@@ -1698,6 +2048,35 @@ gamescope.config.known_displays.g22_panel = {
             os.symlink(folder, link)
             self.assertEqual(main.shader_cache_dir(link, 100), "")
         finally:
+            temp.cleanup()
+
+    def test_caches_go_with_the_plugin(self):
+        """Uninstalled: the thumbnails as the user, the shaders as root; nothing else,
+        and not what a link put in their place points to."""
+        temp = tempfile.TemporaryDirectory()
+        saved = main.USER_HOME, main.THUMB_DIR, main.HDR_SHADER_CACHE
+        home, root = os.path.join(temp.name, "home"), os.path.join(temp.name, "var")
+        main.USER_HOME = home
+        main.THUMB_DIR = os.path.join(home, ".cache", "decky-screen-recorder", "thumbnails")
+        main.HDR_SHADER_CACHE = os.path.join(root, "decky-screen-recorder", "libplacebo")
+        kept = [os.path.join(home, "Videos", "Recording_a.mp4"), os.path.join(home, ".cache", "other", "x"), os.path.join(root, "other", "x")]
+        try:
+            for path in [*kept, os.path.join(main.THUMB_DIR, "place", "a.jpg"), os.path.join(main.HDR_SHADER_CACHE, "a")]:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "w").close()
+            with RootWatch(home) as watch:
+                asyncio.run(main.Plugin()._uninstall())
+            self.assertEqual((watch.writes, watch.root_commands), ([], []))
+            self.assertFalse(os.path.exists(os.path.dirname(main.THUMB_DIR)))
+            self.assertFalse(os.path.exists(os.path.dirname(main.HDR_SHADER_CACHE)))
+            self.assertTrue(all(map(os.path.exists, kept)))
+            # Nothing there, and a link.
+            os.symlink(os.path.join(home, "Videos"), os.path.dirname(main.THUMB_DIR))
+            asyncio.run(main.Plugin()._uninstall())
+            self.assertFalse(os.path.lexists(os.path.dirname(main.THUMB_DIR)))
+            self.assertTrue(all(map(os.path.exists, kept)))
+        finally:
+            main.USER_HOME, main.THUMB_DIR, main.HDR_SHADER_CACHE = saved
             temp.cleanup()
 
     def test_cached_hdr_start_does_not_stall(self):
@@ -1808,13 +2187,14 @@ gamescope.config.known_displays.g22_panel = {
                 "-output_ts_offset", "0.25", "-c:v", "libx264", "-g", "600", video], check=True)
             video_from = asyncio.run(main.video_start(video))
             self.assertAlmostEqual(video_from, 0.25, places=2)
-            for begins in (0.0, 1.0):
-                sound = os.path.join(temp.name, f"a{begins}.mka")
+            # Opus too: its pre-skip and the edit list together.
+            for codec, begins in ((codec, begins) for codec in main.AUDIO_ENCODERS for begins in (0.0, 1.0)):
+                sound = os.path.join(temp.name, f"a{begins}.{codec}.mka")
                 beep = 2.0 - begins
                 subprocess.run(main.ffmpeg_base() + [
                     "-f", "lavfi", "-i",
                     f"aevalsrc='if(between(t,{beep},{beep + 0.05}),0.5*sin(2*PI*1000*t),0)':s=48000:d=4",
-                    "-c:a", "aac", sound], check=True)
+                    ] + main.audio_args(codec) + [sound], check=True)
                 offset = main.track_offset(video_from, real + 0.5, real + begins, True)
                 subprocess.run(main.mux_cmd(video, sound, out, offsets=(offset, 0.0)), check=True)
                 frames = subprocess.run(
@@ -1831,7 +2211,7 @@ gamescope.config.known_displays.g22_panel = {
                 heard = sound_from + next(i for i, sample in enumerate(samples) if abs(sample) > 3000) / 48000
                 # Cut to the sample (the edit list), not to whole AAC frames (21 ms):
                 # within a video frame.
-                self.assertLess(abs(heard - flash), 1 / 60, f"sound from {begins}: flash {flash}, beep {heard}")
+                self.assertLess(abs(heard - flash), 1 / 60, f"{codec} from {begins}: flash {flash}, beep {heard}")
         finally:
             temp.cleanup()
 
@@ -1885,6 +2265,137 @@ gamescope.config.known_displays.g22_panel = {
         self.assertIn("1:a", mic_only)
 
 
+def log_lines(*messages):
+    """A log file holding messages, each "LEVEL text", a second apart from 14:20:00."""
+    return "".join("[2026-12-15 14:20:{:02d},123][{}]: {}\n".format(i, *message.split(" ", 1)) for i, message in enumerate(messages))
+
+
+class LogView(unittest.TestCase):
+    """log_entries and read_log: what the log view is told of the log files."""
+    KMS = "INFO recording: kms 1280x800 60 fps 12000 kbps"
+    USUAL = KMS + " without copies from the planes"
+    UNKNOWN = {"code": "", "detail": ""}
+
+    def entries(self, *messages, loaded=True):
+        return main.log_entries(log_lines(*(("INFO loaded: 0.14.0",) if loaded else ()), *messages))
+
+    def fallback(self, *messages, loaded=True):
+        return self.entries(*messages, loaded=loaded)[-1]["fallback"]
+
+    def test_a_recording(self):
+        self.assertEqual(self.entries(
+            "INFO HDR colors from the panel's primaries ((0.68, 0.32)), white (0.31, 0.33)",
+            "INFO recording: kms 1280x800 60 fps 12000 kbps deck without copies from the planes",
+            "INFO wrote 2100 frames in 36.1 s (58.2 fps)", "INFO sound lined up with the video: +0.1 s, +0.0 s (start times)",
+            "INFO saved /home/deck/Videos/ScreenRecorder/Recording_20261215-142036_kms.mp4"), [
+                {"time": "2026-12-15 14:20:02", "kind": "recording", "method": "kms", "width": 1280, "height": 800, "fps": 60,
+                 "hdr": "deck", "seconds": 35.0, "file": "Recording_20261215-142036_kms.mp4", "result": "saved",
+                 "problems": [], "fallback": None}])
+        # One that has not ended, and one told of by a log that does not say it was saved.
+        self.assertEqual(self.entries(self.USUAL)[0]["result"], "open")
+        self.assertEqual(self.entries(self.USUAL, "INFO wrote 60 frames in 1.5 s (40 fps)", loaded=False)[0]["result"], "saved")
+        # Without a frame count, from the times.
+        self.assertEqual(self.entries(self.USUAL, "INFO x", "INFO saved /v/a.mp4")[0]["seconds"], 2)
+
+    def test_how_it_was_recorded_instead(self):
+        failed = "WARNING capture attempt 1/1 failed:\n{}\n[out#0/matroska @ 0x55] Output file does not contain any stream"
+        gst = "WARNING PipeWire capture without copies failed to start, falling back to GStreamer"
+        pw = "INFO recording: pw 1280x800 60 fps 12000 kbps"
+        self.assertIsNone(self.fallback(self.USUAL))
+        self.assertIsNone(self.fallback(pw + " gamescope without copies"))
+        self.assertEqual(self.fallback(failed.format("zerocopy: the PipeWire stream is not in DMA-BUFs"), gst, pw),
+                         {"way": "gst", "reason": {"code": "buffers", "detail": ""}})
+        self.assertEqual(self.fallback(failed.format("zerocopy: something new"), gst, pw),
+                         {"way": "gst", "reason": {"code": "", "detail": "zerocopy: something new"}})
+        # The first failure is why, not those after it.
+        self.assertEqual(self.fallback(
+            failed.format("zerocopy: the display driver does not tell what its planes hold"),
+            "WARNING HDR capture from the planes failed to start, falling back to the composited screen",
+            failed.format("zerocopy: EGL did not take the buffer (0x3003)"),
+            "WARNING HDR capture without copies failed to start, falling back to ffmpeg", self.KMS + " deck"),
+                         {"way": "ffmpeg_hdr", "reason": {"code": "driver", "detail": ""}})
+        self.assertEqual(self.fallback("INFO capture without copies is turned off (zerocopy-off)", self.KMS),
+                         {"way": "ffmpeg", "reason": {"code": "off", "detail": ""}})
+        self.assertEqual(self.fallback(self.KMS + " deck without copies"), {"way": "composited", "reason": None})
+
+    def test_why_is_remembered_while_the_plugin_runs(self):
+        """That FFmpeg is not supported is told once, at the first recording."""
+        ffmpeg = {"way": "ffmpeg", "reason": {"code": "ffmpeg", "detail": ""}}
+        told = "WARNING capture without copies unavailable{}: [error] zerocopy: FFmpeg is libavcodec 63, libavutil 61"
+        both = [entry["fallback"] for entry in self.entries(told.format(""), self.KMS, "INFO saved /v/a.mp4", self.KMS)]
+        self.assertEqual(both, [ffmpeg, ffmpeg])
+        both = [entry["fallback"] for entry in self.entries(told.format(" this time"), self.KMS, "INFO saved /v/a.mp4", self.KMS)]
+        self.assertEqual(both, [ffmpeg, {"way": "ffmpeg", "reason": None}])
+
+    def test_older_logs_are_not_taken_for_fallbacks(self):
+        self.assertIsNone(self.fallback(self.KMS, loaded=False))
+        self.assertIsNone(self.fallback(self.KMS + " deck without copies", loaded=False))
+
+    def test_composited_as_it_ran(self):
+        switched = {"way": "switched", "reason": {"code": "format", "detail": ""}}
+        line = "WARNING recording the composited screen from here: the screen is in a format this does not read"
+        self.assertEqual(self.fallback(self.USUAL, line), switched)
+        self.assertEqual(self.fallback(self.USUAL, "INFO saved /v/a.mp4", line, self.USUAL), switched)
+        first, last = self.entries(self.USUAL, line, "INFO wrote 60 frames in 1.5 s (40 fps)", "INFO saved /v/a.mp4", self.USUAL)
+        self.assertEqual((first["fallback"], last["fallback"]), (switched, None))
+
+    def test_problems_of_a_recording(self):
+        def told(*messages):
+            entry, = self.entries(self.USUAL, *messages)
+            return entry["result"], [(problem["code"], problem["reason"]) for problem in entry["problems"]]
+        saved = "INFO saved /v/a.mp4"
+        self.assertEqual(told("WARNING capture ended (slept):\n", saved, "ERROR slept: "), ("saved", [("slept", self.UNKNOWN)]))
+        self.assertEqual(told("ERROR audio_stopped: ", saved), ("saved", [("audio_stopped", self.UNKNOWN)]))
+        self.assertEqual(told(saved, "ERROR capture_stopped: zerocopy: the screen's framebuffer format changed"),
+                         ("saved", [("capture_stopped", {"code": "screen", "detail": ""})]))
+        self.assertEqual(told("ERROR save failed\nTraceback (most recent call last):", "ERROR save_failed: av_write: No space left on device (/v/.rec-1)"),
+                         ("failed", [("save_failed", {"code": "space", "detail": ""})]))
+        self.assertEqual(told("ERROR drive_removed: /run/media/deck/usb/.rec-1"), ("failed", [("drive_removed", self.UNKNOWN)]))
+        # Said before the recording is.
+        entry, = self.entries("ERROR mic_missing: ", self.USUAL, saved)
+        self.assertEqual([problem["code"] for problem in entry["problems"]], ["mic_missing"])
+
+    def test_other_problems(self):
+        def told(*messages):
+            return [{key: value for key, value in entry.items() if key != "time"} for entry in self.entries(*messages)]
+        self.assertEqual(told(
+            "WARNING capture attempt 1/1 failed:\nzerocopy: PipeWire: stream error: target not found\nError opening output files",
+            "WARNING PipeWire capture without copies failed to start, falling back to GStreamer",
+            "WARNING capture attempt 1/1 failed:\nFailed to set pipeline to PAUSED.",
+            "ERROR start failed\nTraceback (most recent call last):\nRuntimeError: Nothing was written",
+            "ERROR start_failed: Nothing was written into output file"),
+                         [{"kind": "start", "code": "start_failed", "reason": {"code": "no_screen", "detail": ""}}])
+        self.assertEqual(told("ERROR output_missing: /run/media/deck/usb"), [{"kind": "start", "code": "output_missing", "reason": self.UNKNOWN}])
+        self.assertEqual(told("INFO recovered /v/Recording_1_recovered.mp4"), [{"kind": "recovered", "file": "Recording_1_recovered.mp4"}])
+        for after in ("ERROR save_failed: broken (/v/.rec-1)", "ERROR drive_removed: /v/.rec-1"):
+            self.assertEqual(told("ERROR could not recover /v/.rec-1\nTraceback", after), [{"kind": "recover_failed"}])
+        for line in ("copying /v/a.mp4 failed: dd: no space", "moving /v/a.mp4 failed: mv: no", "could not move /v/a.mp4\nTraceback",
+                     "could not rename /u/.a.mp4.part: mv: no"):
+            self.assertEqual(told("ERROR " + line), [{"kind": "transfer", "file": "a.mp4"}])
+        self.assertEqual(told("ERROR something new\nTraceback"), [{"kind": "problem", "code": "", "detail": "something new"}])
+        self.assertEqual(told("WARNING composite_force failed: no display", "INFO deleted /v/a.mp4"), [])
+
+    def test_the_files(self):
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(main, "LOG_DIR", folder):
+            def write(name, *messages):
+                with open(os.path.join(folder, name), "w", encoding="utf-8") as handle:
+                    handle.write(log_lines(*messages))
+            write("2026-12-14 10.00.00.log", self.USUAL, "INFO saved /v/a.mp4", self.USUAL, "INFO saved /v/b.mp4")
+            write("2026-12-15 09.00.00.log", self.USUAL, "INFO saved /v/c.mp4")
+            write("notes.log", self.USUAL, "INFO saved /v/no.mp4")
+            os.symlink(os.path.join(folder, "notes.log"), os.path.join(folder, "2026-12-15 10.00.00.log"))
+            with self.assertLogs(main.log, "WARNING"):
+                self.assertEqual([entry["file"] for entry in main.read_log()], ["c.mp4", "b.mp4", "a.mp4"])
+            os.unlink(os.path.join(folder, "2026-12-15 10.00.00.log"))
+            with unittest.mock.patch.object(main, "LOG_ENTRIES", 2):
+                self.assertEqual([entry["file"] for entry in main.read_log()], ["c.mp4", "b.mp4"])
+            # The end of a long one, from within a line.
+            with unittest.mock.patch.object(main, "LOG_FILE_LIMIT", 170):
+                self.assertEqual([entry["file"] for entry in main.read_log()], ["c.mp4", "b.mp4"])
+        with unittest.mock.patch.object(main, "LOG_DIR", folder):
+            self.assertEqual(main.read_log(), [])
+
+
 class Lifecycle(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1926,6 +2437,49 @@ class Lifecycle(unittest.TestCase):
         main.RESTORE_FILE = self.restore_file
         main._rgb10_order = None
         self.temp.cleanup()
+
+    def test_root_ffmpeg_keeps_no_mesa_cache(self):
+        """HOME is the user's for every child, so Mesa's shader cache is off for
+        the ffmpeg run as root (it would write in the user's ~/.cache), and only
+        for those: the user's own processes keep theirs."""
+        started = []
+
+        class Process:
+            returncode, stderr = 0, None
+
+            async def communicate(self):
+                return bytes((0, 0, 255, 255)), None
+
+        async def start(*command, env=None, **_):
+            started.append((command, env))
+            return Process()
+
+        class Log:
+            def follow(self, _stream):
+                pass
+
+        async def scenario():
+            main.state = main.State()
+            await main.rgb10_order()
+            for hdr in ("", "deck"):
+                await main.start_video("kms", "v.mkv", Log(), 1, (1280, 800), hdr)
+            await main.start_video("pw", "v.mkv", Log(), 1, (1280, 800))
+
+        original = main.asyncio.create_subprocess_exec, main.as_user, main.shader_cache_dir
+        main.asyncio.create_subprocess_exec = start
+        main.as_user = lambda command: ["user", *command]
+        main.shader_cache_dir = lambda: ""
+        try:
+            asyncio.run(scenario())
+        finally:
+            main.asyncio.create_subprocess_exec, main.as_user, main.shader_cache_dir = original
+        root = [env for command, env in started if command[0] != "user"]
+        user = [env for command, env in started if command[0] == "user"]
+        self.assertEqual((len(root), len(user)), (3, 4))
+        for env in root:
+            self.assertEqual(env.get("MESA_SHADER_CACHE_DISABLE"), "true")
+        for env in user:
+            self.assertNotIn("MESA_SHADER_CACHE_DISABLE", env)
 
     def test_record_and_mux(self):
         async def scenario():
@@ -2098,12 +2652,62 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.composite, [True, False])
         self.assertTrue(os.path.exists(output))
 
+    def test_sleep_ends_the_recording(self):
+        """Found by the watch, or before it: the capture ended by the sleep, or a stop by hand."""
+        async def scenario(how):
+            main.state = main.State()
+            await main.start_recording()
+            self.assertEqual(main.state.status, "recording", main.state.error_detail)
+            await asyncio.sleep(2)
+            monitor, length = main.state.monitor, []
+            mux_cmd = main.mux_cmd
+            main.mux_cmd = lambda *args: (length.append(args[-1]), mux_cmd(*args))[1]
+            main.time_asleep = lambda: asleep() + 20
+            try:
+                if how == "capture":
+                    main.state.video.kill()
+                    await main.finish_recording("capture_stopped")
+                elif how == "hand":
+                    await main.finish_recording()
+                await asyncio.wait_for(monitor, 20)
+            finally:
+                main.time_asleep, main.mux_cmd = asleep, mux_cmd
+            self.assertEqual((main.state.error, main.state.error_detail, main.state.status, main.state.finished),
+                             ("slept", "", "idle", 1), how)
+            self.assertTrue(os.path.exists(main.state.last_file))
+            self.assertTrue(1 < length[0] < 5, length)
+            # The next is a recording of its own.
+            await main.start_recording()
+            await asyncio.sleep(1.5)
+            self.assertEqual((main.state.status, main.state.error), ("recording", ""))
+            await main.finish_recording()
+            self.assertEqual(main.state.error, "")
+
+        asleep = main.time_asleep
+        for how in ("watch", "capture", "hand"):
+            asyncio.run(scenario(how))
+
+    def test_sound_after_a_sleep_is_left_out(self):
+        """Its times are as much later as the sleep took."""
+        with tempfile.TemporaryDirectory() as folder:
+            video, whole, sound, out = (os.path.join(folder, name) for name in ("v.mkv", "w.mka", "a.mka", "o.mp4"))
+            base = main.ffmpeg_base()
+            subprocess.run(base + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=60:d=3", "-c:v", "mpeg4", video], check=True)
+            subprocess.run(base + ["-f", "lavfi", "-i", "sine=f=440:d=4", "-ac", "2"] + main.audio_args() + [whole], check=True)
+            subprocess.run(base + ["-i", whole, "-c", "copy", "-bsf:a", "setts=ts='if(gt(TS*TB,3.2),TS+10/TB,TS)'", sound],
+                           check=True)
+            for mic, mode, offsets in ((None, "mix", (0.1, 0.0)), (sound, "mix", (0.1, -0.1)), (sound, "separate", (0.1, -0.1))):
+                subprocess.run(main.mux_cmd(video, sound, out, mic, mode, offsets=offsets, length=3.0), check=True)
+                ends = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "packet=pts_time", "-of", "csv=p=0", out],
+                                      capture_output=True, text=True, check=True).stdout.split()
+                self.assertAlmostEqual(max(float(end.strip(",")) for end in ends), 3.0, delta=0.05)
+
     def record_with_mic(self, mode):
         originals = main.mic_cmd, main.default_source
 
         def synthetic_mic(_source, output, mono=False):
             channels = ["-ac", "1"] if mono else []
-            return main.ffmpeg_base() + ["-re", "-f", "lavfi", "-i", "sine=f=1000"] + channels + main.AUDIO_ARGS + [output]
+            return main.ffmpeg_base() + ["-re", "-f", "lavfi", "-i", "sine=f=1000"] + channels + main.audio_args() + [output]
 
         async def fake_source():
             return "test_mic"
@@ -2146,15 +2750,16 @@ class Lifecycle(unittest.TestCase):
             subprocess.run(base + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=30:d=2", "-c:v", "libx264", video], check=False)
             if not os.path.exists(video):
                 subprocess.run(base + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=30:d=2", "-c:v", "mpeg4", video], check=True)
-            subprocess.run(base + ["-f", "lavfi", "-i", "sine=f=440:d=2", "-ac", "2"] + main.AUDIO_ARGS + [game], check=True)
-            subprocess.run(base + ["-f", "lavfi", "-i", "sine=f=1000:d=2", "-ac", "1"] + main.AUDIO_ARGS + [mic], check=True)
+            subprocess.run(base + ["-f", "lavfi", "-i", "sine=f=440:d=2", "-ac", "2"] + main.audio_args() + [game], check=True)
+            subprocess.run(base + ["-f", "lavfi", "-i", "sine=f=1000:d=2", "-ac", "1"] + main.audio_args() + [mic], check=True)
             for mode, expected in (("mix", ["2"]), ("separate", ["2", "1"])):
-                subprocess.run(main.mux_cmd(video, game, out, mic, mode), check=True)
-                channels = subprocess.run(
-                    ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=channels", "-of", "csv=p=0", out],
-                    capture_output=True, text=True, check=True,
-                ).stdout.split()
-                self.assertEqual(channels, expected, mode)
+                for offsets in ((0.0, 0.0), (0.107, -0.112)):  # -ss on the game made the mix mono
+                    subprocess.run(main.mux_cmd(video, game, out, mic, mode, offsets=offsets), check=True)
+                    channels = subprocess.run(
+                        ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=channels", "-of", "csv=p=0", out],
+                        capture_output=True, text=True, check=True,
+                    ).stdout.split()
+                    self.assertEqual(channels, expected, (mode, offsets))
         finally:
             temp.cleanup()
 
@@ -2240,6 +2845,8 @@ class Lifecycle(unittest.TestCase):
             ("starting", False, 0), ("starting", True, 0), ("recording", True, 0),
             ("saving", False, 0), ("idle", False, 1),
         ])
+        # The frontend keeps Steam's menu from blurring the game from the first of them on.
+        self.assertEqual({p["method"] for p in states}, {main.state.prefs["method"]})
         compare = states[one:-1]
         self.assertEqual(compare[-1]["compare_step"], "")
         self.assertEqual(compare[-1]["finished"], 3)
@@ -2300,7 +2907,7 @@ class Lifecycle(unittest.TestCase):
         async def scenario(labelset):
             main.state = main.State()
             main.state.color_labelset = labelset
-            main.state.prefs["kms_original_color"] = True
+            main.state.prefs["original_colors"] = "always"
             await main.start_recording()
             self.assertEqual(main.state.status, "recording", main.state.error_detail)
             await asyncio.sleep(1)
@@ -2524,6 +3131,9 @@ gamescope.config.known_displays.panel = {
             self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color_warning"], "")
             main.gamescope_version = lambda: (3, 16, 30, 1)
             self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color_warning"], "hdr_narrow")
+            # Read from its planes, SDR content has its colors whatever the display.
+            with unittest.mock.patch.object(main, "planes_usable", lambda: True):
+                self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color_warning"], "")
             # An HDR game skips that conversion: only a note about SDR layers over it.
             props[main.HDR_APP_PROP] = "1"
             self.assertEqual(asyncio.run(main.Plugin().get_state())["original_color_warning"], "hdr_narrow.game")
@@ -2563,7 +3173,7 @@ gamescope.config.known_displays.panel = {
 
         async def scenario():
             main.state = main.State()
-            main.state.prefs["kms_original_color"] = True
+            main.state.prefs["original_colors"] = "always"
             main._rgb10_order = "ok"
             await main.start_recording()
             self.assertEqual(main.state.status, "recording", main.state.error_detail)
@@ -2604,7 +3214,7 @@ gamescope.config.known_displays.panel = {
 
         async def scenario():
             main.state = main.State()
-            main.state.prefs["kms_original_color"] = False
+            main.state.prefs["original_colors"] = "off"
             main.state.prefs["method"] = "kms"
             main.state.prefs["hdr_peak"], main.state.prefs["hdr_peak_top"] = 800, 1000
             main.state.prefs["hdr_paper_white"] = 300
@@ -2648,7 +3258,7 @@ gamescope.config.known_displays.panel = {
 
         async def scenario():
             main.state = main.State()
-            main.state.prefs["kms_original_color"] = False
+            main.state.prefs["original_colors"] = "off"
             main.state.prefs["method"] = "kms"
             main._rgb10_order = "ok"
             await main.start_recording()
@@ -2691,7 +3301,7 @@ gamescope.config.known_displays.panel = {
 
         async def scenario():
             main.state = main.State()
-            main.state.prefs["kms_original_color"] = False
+            main.state.prefs["original_colors"] = "off"
             main.state.prefs["method"] = "kms"
             main._rgb10_order = "swapped"
             await main.start_recording()
@@ -2744,7 +3354,7 @@ gamescope.config.known_displays.panel = {
 
         async def scenario():
             main.state = main.State()
-            main.state.prefs["kms_original_color"] = False
+            main.state.prefs["original_colors"] = "off"
             main.state.prefs["method"] = "kms"
             main._rgb10_order = "ok"
             await main.start_recording()
@@ -2804,7 +3414,7 @@ gamescope.config.known_displays.panel = {
     def test_unretryable_error_fails_at_once(self):
         calls = []
 
-        def broken(output, kbps, fps=60):
+        def broken(output, kbps, fps=60, size=None):
             calls.append(output)
             return main.ffmpeg_base() + ["-f", "nonexistent", "-i", "x", output]
 
@@ -2981,7 +3591,7 @@ gamescope.config.known_displays.panel = {
             os.makedirs(work_dir)
             subprocess.run(synthetic_video(os.path.join(work_dir, "video.mkv"), 2000)[:-1] + ["-t", "4", os.path.join(work_dir, "video.mkv")], check=True)
             audio = os.path.join(work_dir, "audio.mka")
-            subprocess.run(base + ["-f", "lavfi", "-i", "sine=f=440:d=4", "-ac", "2"] + main.AUDIO_ARGS + [audio], check=True)
+            subprocess.run(base + ["-f", "lavfi", "-i", "sine=f=440:d=4", "-ac", "2"] + main.audio_args() + [audio], check=True)
             if broken:
                 with open(audio, "r+b") as handle:
                     data = bytearray(handle.read())
@@ -3034,6 +3644,186 @@ gamescope.config.known_displays.panel = {
         main.state.reset_capture()
         self.assertEqual(main.state.color_labelset, 2)
 
+    def test_original_colors_choice_is_kept(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                unittest.mock.patch.object(main, "PREFS_FILE", os.path.join(temp, "prefs.json")):
+            main.state = main.State()
+            plugin = main.Plugin()
+            choose = lambda when: asyncio.run(plugin.set_original_colors(when))["prefs"]["original_colors"]
+            self.assertEqual(main.snapshot()["prefs"]["original_colors"], "auto")
+            self.assertEqual([choose(when) for when in ("always", "off", "sometimes", True)], ["always", "off", "off", "off"])
+            main.state.status = "recording"
+            self.assertEqual(choose("always"), "off")
+            main.state = main.State()
+            main.load_prefs()
+            self.assertEqual(main.state.prefs["original_colors"], "off")
+            # The settings before it, on or off, begin with the default.
+            for old in ({"kms_original_color": False}, {"kms_original_color": True, "original_color_on_composite": True},
+                        {"kms_disable_mura": False}, {"original_colors": "sometimes"}):
+                with open(main.PREFS_FILE, "w", encoding="utf-8") as file:
+                    json.dump({**old, "mic": True}, file)
+                main.state = main.State()
+                main.load_prefs()
+                self.assertTrue(main.state.prefs["mic"])
+                self.assertEqual(main.state.prefs["original_colors"], "auto")
+                self.assertNotIn("kms_original_color", main.state.prefs)
+
+    def test_plane_shaders_cover_what_a_recording_may_meet(self):
+        async def read(_name):
+            return None
+        with unittest.mock.patch.multiple(main, read_root_prop=read, panel_colorimetry=lambda: None, hdr_peak=lambda: 1000,
+                                          narrow_sdr_colorimetry=lambda: None, g22_panel_nits=lambda: 1000.0,
+                                          internal_pq=lambda: False, external_display=lambda: False):
+            main.state = main.State()
+            kinds = lambda output_hdr: [(kind, in_mode) for kind, _, in_mode in asyncio.run(main.plane_shaders(output_hdr))]
+            # Deck OLED: gamescope's own picture of an SDR game is SDR, which needs none.
+            self.assertEqual(kinds(False), [("game-hdr", main.ZEROCOPY_IN_PQ), ("screen-hdr", main.ZEROCOPY_IN_GAMMA22)])
+            main.external_display = lambda: True
+            shaders = asyncio.run(main.plane_shaders(True))
+            self.assertEqual([(kind, in_mode) for kind, _, in_mode in shaders],
+                             [(kind, main.ZEROCOPY_IN_PQ) for kind in ("game-hdr", "screen-hdr", "screen-sdr")])
+            self.assertEqual(shaders[0][1], shaders[1][1])  # HDR10 both
+            self.assertIn(f"peak_nits = {main.SDR_ON_HDR_DEFAULT_NITS:.1f};", shaders[2][1])
+            # A narrow display's: from its primaries, which only vibrancy 0 gives.
+            main.narrow_sdr_colorimetry = lambda: (((0.62, 0.33), (0.31, 0.58), (0.155, 0.07)), (0.3127, 0.329))
+            self.assertEqual(kinds(True)[2], ("screen-sdr", main.ZEROCOPY_IN_NONE))
+            main.state.prefs["original_colors"] = "off"
+            self.assertEqual(kinds(True)[2], ("screen-sdr", main.ZEROCOPY_IN_PQ))
+
+    def test_composite_colors_follow_the_last_word(self):
+        values = {main.MURA_DISABLED_PROP: "0", main.NIGHT_MODE_PROP: "1,5,6", main.VIRTUAL_WHITE_PROP: "0,0"}
+        before, notes, busy = dict(values), [], []
+
+        async def read(name):
+            await asyncio.sleep(0.005)
+            return values.get(name)
+
+        async def write(name, value):
+            self.assertNotIn(name, busy)  # never two changes of one at once
+            busy.append(name)
+            await asyncio.sleep(0.01)
+            busy.remove(name)
+            values[name] = value
+
+        async def scenario():
+            colors = main.CompositeColors({main.MURA_DISABLED_PROP: "1"})
+            threading.Thread(target=colors.told, args=(True,)).start()
+            await asyncio.sleep(0.1)
+            self.assertEqual(values, {**before, main.MURA_DISABLED_PROP: "1", main.NIGHT_MODE_PROP: "0,5,6"})
+            for composited in (False, True, False, True, False):  # a menu opened and closed fast
+                colors.want(composited)
+                await asyncio.sleep(0.004)
+            await asyncio.sleep(0.15)
+            self.assertEqual(values, before)
+            self.assertIsNone(notes[-1])
+            colors.want(True)
+            await asyncio.sleep(0.001)
+            saved = await colors.close()  # in the middle of a change
+            self.assertEqual(saved, {name: before[name] for name in (main.MURA_DISABLED_PROP, main.NIGHT_MODE_PROP)})
+            self.assertEqual(notes[-1], saved)
+            colors.want(False)  # said too late
+            await asyncio.sleep(0.05)
+            self.assertEqual(values[main.MURA_DISABLED_PROP], "1")
+            await main.write_panel(saved)
+            self.assertEqual(values, before)
+
+        with unittest.mock.patch.multiple(main, read_root_prop=read, write_root_prop=write,
+                                          note_display_change=notes.append):
+            asyncio.run(scenario())
+
+    def test_another_screen_is_waited_for_until_it_is_lit(self):
+        """sysfs told the screen before for a moment: its shaders and colors went to the new one."""
+        drm = os.path.join(self.temp.name, "drm")
+
+        def output(name, enabled, modes):
+            os.makedirs(os.path.join(drm, name), exist_ok=True)
+            for file, text in (("enabled", "enabled" if enabled else "disabled"), ("modes", modes)):
+                with open(os.path.join(drm, name, file), "w") as out:
+                    out.write(text + "\n")
+
+        def monitor(lit):
+            output("card0-eDP-1", not lit, "800x1280")
+            output("card0-DP-1", lit, "1920x1080\n1280x720" if lit else "")
+            output("card0-Writeback-1", False, "")
+
+        async def read(name):
+            return "1" if name == main.HDR_OUTPUT_PROP else "0"
+        outputs = []
+
+        async def shaders(output_hdr):
+            outputs.append(output_hdr)
+            return []
+
+        async def colors(output_hdr):
+            outputs.append(output_hdr)
+
+        async def changed(before, mode, after=None):
+            outputs.clear()
+            monitor(before)
+            begun = time.monotonic()
+            if after is not None:
+                asyncio.get_running_loop().call_later(0.1, monitor, after)
+            await main.new_screen_shaders(mode)
+            await asyncio.sleep(0)
+            return list(outputs), time.monotonic() - begun
+
+        async def scenario():
+            main.state = main.State()
+            answers, took = await changed(False, (1920, 1080), after=True)
+            self.assertEqual(answers, [True, True])
+            self.assertTrue(0.09 < took < 0.3, took)
+            answers, took = await changed(True, (800, 1280), after=False)
+            self.assertEqual(answers, [False, False])
+            self.assertTrue(0.09 < took < 0.3, took)
+            answers, took = await changed(True, (1920, 1080))  # told at once
+            self.assertEqual(answers, [True, True])
+            self.assertLess(took, 0.09)
+            output("card0-eDP-1", True, "800x1280")  # halfway: both
+            self.assertFalse(main.lit_outputs_have((1920, 1080)))
+            with self.assertLogs(main.log, "WARNING"):  # a mode in no list: as sysfs has it then
+                answers, took = await changed(True, (1234, 567))
+            self.assertEqual(answers, [True, True])
+            self.assertLess(took, main.LIT_OUTPUT_WAIT_SEC + 0.2)
+
+        with unittest.mock.patch.multiple(main, DRM_CLASS_DIR=drm, read_root_prop=read, plane_shaders=shaders,
+                                          new_screen_colors=colors):
+            asyncio.run(scenario())
+
+    def test_composite_colors_of_another_screen(self):
+        """Put back for the first screen before the second one's are set, each only while composited."""
+        values = {main.MURA_DISABLED_PROP: "0", main.GAMUT_WIDENESS_PROP: "5"}
+        before = dict(values)
+
+        async def read(name):
+            return values.get(name)
+
+        async def write(name, value):
+            await asyncio.sleep(0.005)
+            values[name] = value
+
+        async def scenario():
+            colors = main.CompositeColors({main.MURA_DISABLED_PROP: "1"})
+            colors.want(True)
+            await asyncio.sleep(0.05)
+            self.assertEqual(values, {main.MURA_DISABLED_PROP: "1", main.GAMUT_WIDENESS_PROP: "5"})
+            colors.screen_changed({main.GAMUT_WIDENESS_PROP: "0"})
+            await asyncio.sleep(0.05)
+            self.assertEqual(values, {main.MURA_DISABLED_PROP: "0", main.GAMUT_WIDENESS_PROP: "0"})
+            colors.want(False)
+            await asyncio.sleep(0.05)
+            self.assertEqual(values, before)
+            colors.screen_changed({main.MURA_DISABLED_PROP: "1"})  # nothing set meanwhile
+            await asyncio.sleep(0.05)
+            self.assertEqual(values, before)
+            colors.want(True)
+            colors.screen_changed({main.GAMUT_WIDENESS_PROP: "9"})  # in the middle of a change
+            await main.write_panel(await colors.close())
+            self.assertEqual(values, before)
+
+        with unittest.mock.patch.multiple(main, read_root_prop=read, write_root_prop=write,
+                                          note_display_change=lambda saved: None):
+            asyncio.run(scenario())
+
     def test_close_on_start_is_kept(self):
         """Off by default; set only while idle, and read back after a restart."""
         prefs_file = main.PREFS_FILE
@@ -3054,6 +3844,295 @@ gamescope.config.known_displays.panel = {
         main.load_prefs()
         self.assertFalse(main.state.prefs["close_on_start"])
 
+    def test_sounds_are_kept(self):
+        prefs_file = main.PREFS_FILE
+        main.PREFS_FILE = os.path.join(self.temp.name, "prefs.json")
+        self.addCleanup(setattr, main, "PREFS_FILE", prefs_file)
+        plugin = main.Plugin()
+        main.state = main.State()
+        self.assertTrue(main.watch_state()["sounds"])
+        self.assertFalse(asyncio.run(plugin.set_sounds(False))["prefs"]["sounds"])
+        main.state.status = "recording"
+        self.assertFalse(asyncio.run(plugin.set_sounds(True))["prefs"]["sounds"])
+        main.state = main.State()
+        main.load_prefs()
+        self.assertFalse(main.watch_state()["sounds"])
+
+    def test_tools_are_kept(self):
+        prefs_file = main.PREFS_FILE
+        main.PREFS_FILE = os.path.join(self.temp.name, "prefs.json")
+        self.addCleanup(setattr, main, "PREFS_FILE", prefs_file)
+        plugin = main.Plugin()
+        main.state = main.State()
+        self.assertFalse(asyncio.run(plugin.get_state())["prefs"]["tools"])
+        self.assertTrue(asyncio.run(plugin.set_tools(True))["prefs"]["tools"])
+        self.assertTrue(asyncio.run(plugin.set_tools("no"))["prefs"]["tools"])
+        main.state = main.State()
+        main.load_prefs()
+        self.assertTrue(main.state.prefs["tools"])
+
+    def test_a_recording_is_in_the_log_view(self):
+        """Its own log lines are ones log_entries knows."""
+        async def scenario():
+            main.state = main.State()
+            await main.start_recording()
+            self.assertEqual(main.state.status, "recording", main.state.error_detail)
+            await asyncio.sleep(1)
+            await main.finish_recording()
+            return main.state.last_file
+
+        with self.assertLogs(main.log, "INFO") as logs:
+            output = asyncio.run(scenario())
+        entry, = main.log_entries(log_text(logs.records))
+        self.assertEqual((entry["kind"], entry["result"], entry["file"], entry["problems"]),
+                         ("recording", "saved", os.path.basename(output), []))
+        self.assertGreater(entry["seconds"], 0)
+
+    def test_the_end_is_told_once_nothing_is_captured(self):
+        """The stop sound plays on it, and must not be recorded."""
+        told = []
+
+        async def scenario(compare_step):
+            main.state = main.State()
+            await main.start_recording()
+            self.assertEqual(main.state.status, "recording", main.state.error_detail)
+            main.state.compare_step = compare_step
+            processes = main.state.audio, main.state.video
+            with unittest.mock.patch.object(main, "publish", lambda: told.append(
+                    (main.state.ended, main.state.status, [p.returncode is None for p in processes if p]))):
+                await main.finish_recording()
+            return main.state.ended
+        self.assertEqual(asyncio.run(scenario("")), 1)
+        first = next(entry for entry in told if entry[0] == 1)
+        self.assertEqual(first[1], "saving")
+        self.assertFalse(any(first[2]), told)
+        self.assertEqual(asyncio.run(scenario("kms")), 0)
+
+    def test_shortcut_prefs(self):
+        self.assertEqual(main.shortcut_buttons(["menu", "steam"]), ["steam", "menu"])
+        for wrong in (None, "menu", ["menu"], ["a", "a"], ["a", "b", "x"], ["a", "home"], [1, 2], [["a"], "b"]):
+            self.assertEqual(main.shortcut_buttons(wrong), [], wrong)
+        main.state = main.State()
+        self.assertFalse(main.state.prefs["shortcut"])
+        self.assertEqual(main.state.prefs["shortcut_buttons"], ["steam", "menu"])
+
+        async def choose():
+            plugin = main.Plugin()
+            with unittest.mock.patch.object(main, "watch_buttons_if_wanted"):
+                await plugin.set_shortcut(True)
+            await plugin.set_shortcut_buttons(["r4", "l4"])
+            await plugin.set_shortcut_buttons(["r4"])
+        asyncio.run(choose())
+        main.state = main.State()
+        main.load_prefs()
+        self.assertTrue(main.state.prefs["shortcut"])
+        self.assertEqual(main.state.prefs["shortcut_buttons"], ["l4", "r4"])
+
+    def test_shortcut_is_pressed_once_and_alone(self):
+        shortcut = frozenset(("steam", "menu"))
+
+        def presses(*held):
+            watched = main.ShortcutPresses()
+            return [watched.pressed(frozenset(names.split()), shortcut) for names in held].count(True)
+        self.assertEqual(presses("", "steam", "steam menu", "steam menu", "steam", ""), 1)
+        self.assertEqual(presses("", "steam menu", "", "menu", "steam menu"), 2)
+        # One of the two is kept down: not let go yet.
+        self.assertEqual(presses("", "steam menu", "steam", "steam menu"), 1)
+        # With another button it is another combination, and stays one as that is let go.
+        self.assertEqual(presses("", "a", "a steam menu", "steam menu", ""), 0)
+        self.assertEqual(presses("steam", "steam menu", "", "steam menu"), 1)
+
+    def test_button_reports_are_told_as_they_change(self):
+        def report(*names, kind=9, stick=0):
+            bits = sum(1 << main.BUTTONS[name] for name in names)
+            return bytes((1, 0, kind, 60)) + bytes(4) + bits.to_bytes(8, "little") + bytes((stick,)) * 48
+
+        reader, writer = os.pipe2(os.O_NONBLOCK | os.O_DIRECT)  # a report a read, as hidraw gives
+        try:
+            def told(*reports):
+                for each in reports:
+                    os.write(writer, each)
+                return [sorted(held) for held in main.read_buttons(reader)]
+
+            self.assertEqual(told(report(), report(stick=1), report("a"), report("a", stick=2), report("a", "b"), report()),
+                [[], ["a"], ["a", "b"], []])
+            # Again in the next read, where a press may be looked for anew.
+            self.assertEqual(told(report(), report("a", kind=4), report()), [[]])
+            self.assertEqual(told(), [])
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+    def test_shortcut_starts_and_stops_from_the_controllers_reports(self):
+        """The reports as the kernel gives them, through a real start_recording."""
+        def report(*names):
+            bits = sum(1 << main.BUTTONS[name] for name in names)
+            return bytes((1, 0, 9, 60)) + bytes(4) + bits.to_bytes(8, "little") + bytes(48)
+        # A packet socket: each read is one report, as from hidraw.
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        ours.setblocking(False)
+
+        async def press(*names):
+            for held in ((), names[:1], names, names[:1], ()):
+                theirs.send(report(*held))
+
+        async def until(check):
+            for _ in range(400):
+                if check():
+                    return
+                await asyncio.sleep(0.05)
+            self.fail(f"{main.state.status} {main.state.error_detail}")
+
+        async def scenario():
+            main.state = main.State()
+            main.state.prefs["shortcut"] = True
+            with unittest.mock.patch.object(main, "open_buttons", lambda: os.dup(ours.fileno())), \
+                    unittest.mock.patch.object(main, "game_mode_steam", lambda: os.pidfd_open(os.getpid())):
+                main.watch_buttons_if_wanted()
+                theirs.send(bytes(64))  # not a report of the buttons
+                await press("steam", "a")
+                await asyncio.sleep(0.2)
+                self.assertEqual((main.state.status, main.state.shortcut_starts), ("idle", 0))
+                told = []
+                with unittest.mock.patch.object(main, "publish", lambda: told.append(
+                        (main.state.status, main.state.shortcut_held))):
+                    await press("steam", "menu")
+                    await until(lambda: main.state.status == "recording")
+                # Held is told before anything else, and only until the buttons are up.
+                self.assertEqual(told[0], ("idle", True))
+                self.assertEqual([held for _, held in told].count(True), 1)
+                self.assertFalse(main.watch_state()["shortcut_held"])
+                self.assertEqual(main.watch_state()["shortcut_starts"], 1)
+                await press("steam", "menu")
+                await until(lambda: main.state.finished == 1 and main.state.status == "idle")
+                # While one is chosen, the shortcut itself only names its buttons.
+                chosen = asyncio.create_task(main.Plugin().capture_shortcut())
+                await asyncio.sleep(0.1)
+                await press("steam", "menu")
+                self.assertEqual(await chosen, {"buttons": ["steam", "menu"]})
+                self.assertEqual((main.state.status, main.state.shortcut_starts), ("idle", 1))
+                # Off: nothing reads the buttons, and choosing still can.
+                main.state.prefs["shortcut"] = False
+                await until(main.state.buttons_task.done)
+                chosen = asyncio.create_task(main.Plugin().capture_shortcut())
+                await asyncio.sleep(0.1)
+                await main.Plugin().cancel_shortcut_capture()
+                self.assertEqual(await chosen, {"buttons": []})
+                await until(main.state.buttons_task.done)
+        asyncio.run(scenario())
+
+    def test_choosing_waits_for_two_buttons(self):
+        """The A that pressed the popup's button is in the reports read after it, from
+        before it went down on: alone, it is not what was chosen."""
+        async def chosen(*held):
+            capture = main.ShortcutCapture()
+            for names in held:
+                capture.note(frozenset(names.split()))
+            return capture.result.result() if capture.result.done() else None
+        self.assertIsNone(asyncio.run(chosen("", "a", "a", "")))
+        self.assertEqual(asyncio.run(chosen("", "a", "", "l4", "l4 r4", "r4", "")), ["l4", "r4"])
+        self.assertEqual(asyncio.run(chosen("a", "", "steam", "steam a", "")), ["steam", "a"])
+        self.assertIsNone(asyncio.run(chosen("", "l4", "l4 r4")))
+        self.assertEqual(asyncio.run(chosen("", "a b x", "")), ["a", "b", "x"])
+
+    def steam(self, desktop):
+        """A stand-in for Steam, as started in that session."""
+        os.makedirs(os.path.join(self.temp.name, ".steam"), exist_ok=True)
+        process = subprocess.Popen(["sleep", "60"], env={**os.environ, "XDG_CURRENT_DESKTOP": desktop})
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        with open(os.path.join(self.temp.name, ".steam", "steam.pid"), "w") as file:
+            file.write(f"{process.pid}\n")
+        return process
+
+    def test_buttons_are_read_while_steam_is_in_game_mode(self):
+        """Through each change of the mode, told of them and asking nothing meanwhile."""
+        opened = []
+
+        def open_controller():
+            opened.append(os.open("/dev/null", os.O_RDONLY))
+            return opened[-1]
+
+        def is_open(fd):
+            try:
+                os.fstat(fd)
+            except OSError:
+                return False
+            return True
+
+        async def until(check):
+            for _ in range(200):
+                if check():
+                    return
+                await asyncio.sleep(0.01)
+            self.fail("not within 2 s")
+
+        async def scenario():
+            main.state = main.State()
+            main.state.prefs["shortcut"] = True
+            with unittest.mock.patch.object(main, "USER_HOME", self.temp.name), \
+                    unittest.mock.patch.object(main, "open_buttons", open_controller), \
+                    unittest.mock.patch.object(main, "read_buttons", lambda fd: ()), \
+                    unittest.mock.patch.object(main, "game_mode_steam", wraps=main.game_mode_steam) as asked:
+                main.watch_buttons_if_wanted()
+                await asyncio.sleep(0.1)
+                self.assertEqual((opened, asked.call_count), ([], 1))
+                game = self.steam("gamescope")
+                await main.Plugin().get_state()
+                await until(lambda: opened)
+                main.state.shortcut_held = True
+                game.kill()
+                await until(lambda: not is_open(opened[0]))
+                self.assertFalse(main.state.shortcut_held)
+                await until(lambda: asked.call_count == 3)
+                desktop = self.steam("KDE")
+                await main.Plugin().get_state()
+                await asyncio.sleep(0.1)
+                self.assertEqual((len(opened), asked.call_count), (1, 4))
+                desktop.kill()
+                self.steam("gamescope")
+                await main.Plugin().get_state()
+                await until(lambda: len(opened) == 2)
+                self.assertEqual(asked.call_count, 5)
+                # Turned off while there is no Steam to wait for, it ends too.
+                await main.stop_watching_buttons()
+                self.assertFalse(is_open(opened[1]))
+                self.steam("KDE")
+                main.watch_buttons_if_wanted()
+                await asyncio.sleep(0.05)
+                await main.Plugin().set_shortcut(False)
+                await until(main.state.buttons_task.done)
+        asyncio.run(scenario())
+
+    def test_a_controller_that_goes_away_is_looked_for_again(self):
+        """Quietly."""
+        opened = []
+
+        def open_gone():
+            read_fd, write_fd = os.pipe()
+            os.close(write_fd)  # reads end, as a device that has gone
+            opened.append(read_fd)
+            return read_fd
+
+        async def scenario():
+            main.state = main.State()
+            main.state.prefs["shortcut"] = True
+            with unittest.mock.patch.object(main, "open_buttons", open_gone), \
+                    unittest.mock.patch.object(main, "game_mode_steam", lambda: os.pidfd_open(os.getpid())), \
+                    unittest.mock.patch.object(main, "BUTTON_RETRY_SEC", 0.03), \
+                    self.assertLogs(main.log, "WARNING") as logs:
+                main.watch_buttons_if_wanted()
+                await asyncio.sleep(0.15)
+                self.assertFalse(main.state.buttons_task.done())
+                await main.stop_watching_buttons()
+            self.assertGreater(len(opened), 1)
+            self.assertEqual(len(logs.output), 1)
+            for fd in opened:
+                self.assertRaises(OSError, os.fstat, fd)
+        asyncio.run(scenario())
+
     def test_list_mounts_save_folder(self):
         """Opening the list mounts the save folder's drive; while it is still
         missing, the thumbnails of its recordings stay."""
@@ -3066,8 +4145,9 @@ gamescope.config.known_displays.panel = {
         self.addCleanup(setattr, main, "MEDIA_ROOTS", main.MEDIA_ROOTS)
         self.addCleanup(setattr, main, "mount_save_folder", main.mount_save_folder)
         main.MEDIA_ROOTS = (media,)
-        os.makedirs(main.THUMB_DIR)
-        thumb = os.path.join(main.THUMB_DIR, "kept.jpg")
+        place = main.thumb_folder(chosen)  # the card's own
+        os.makedirs(place)
+        thumb = os.path.join(place, "kept.jpg")
         open(thumb, "wb").close()
         mounted = []
         drive_in = [False]
@@ -3330,6 +4410,155 @@ gamescope.config.known_displays.panel = {
         os.makedirs(inside)
         self.assertEqual(asyncio.run(scenario(inside))[0], 0)
 
+    def test_free_space_is_the_save_folders(self):
+        """None, not the internal drive's, while the save folder's card or USB drive is away."""
+        self.addCleanup(setattr, main, "MEDIA_ROOTS", main.MEDIA_ROOTS)
+        self.addCleanup(setattr, main, "MOUNTS_FILE", main.MOUNTS_FILE)
+        main.MEDIA_ROOTS = (os.path.join(self.temp.name, "media") + "/",)
+        main.MOUNTS_FILE = os.path.join(self.temp.name, "mounts")
+        folder = os.path.join(self.temp.name, "media", "deck", "STICK")
+        with open(main.MOUNTS_FILE, "w", encoding="utf-8") as handle:
+            handle.write("/dev/nvme0n1p8 / ext4 rw 0 0\n")
+        main.state = main.State()
+        main.state.prefs["output_dir"] = folder
+        self.assertIsNone(main.snapshot()["free_gb"])
+        os.makedirs(folder)
+        self.assertGreater(main.snapshot()["free_gb"], 0)
+        # Pulled out, its mount still there.
+        with open(main.MOUNTS_FILE, "a", encoding="utf-8") as handle:
+            handle.write(f"/dev/sdz9 {folder} exfat rw 0 0\n")
+        self.assertIsNone(main.snapshot()["free_gb"])
+        # The default folder, before a first recording makes it.
+        main.OUTPUT_DIR = os.path.join(self.temp.name, "none yet")
+        main.state.prefs["output_dir"] = ""
+        self.assertGreater(main.snapshot()["free_gb"], 0)
+
+    def capture_on_a_drive(self, stamp):
+        """A capture left in a save folder on a drive: (the folder, the capture's, the recording's path)."""
+        self.addCleanup(setattr, main, "MEDIA_ROOTS", main.MEDIA_ROOTS)
+        main.MEDIA_ROOTS = (os.path.join(self.temp.name, "media") + "/",)
+        folder = os.path.join(self.temp.name, "media", "deck", "STICK")
+        work_dir = os.path.join(folder, f".rec-{stamp}")
+        os.makedirs(work_dir)
+        subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=30:d=1", "-c:v", "libx264",
+                                             "-preset", "ultrafast", os.path.join(work_dir, "video.mkv")], check=True)
+        main.state = main.State()
+        main.state.prefs["output_dir"] = folder
+        return folder, work_dir, os.path.join(folder, f"Recording_{stamp}_recovered.mp4")
+
+    def test_a_save_on_a_drive_is_written_through_first(self):
+        """On a card or USB drive the recording is synced before its capture goes,
+        and that it went after; the internal drive is left to the kernel."""
+        folder, work_dir, output = self.capture_on_a_drive("20261215-040000")
+        with RootWatch(self.temp.name) as watch:
+            asyncio.run(main.recover_leftovers())
+        self.assertEqual([command for _, command in watch.user_commands if command[0] in ("sync", "rm")],
+                         [["sync", "--", os.path.join(work_dir, main.SAVE_PART)], ["sync", "--", folder],
+                          ["rm", "-rf", "--", work_dir], ["sync", "--", folder]])
+        self.assertEqual((main.state.error, os.listdir(folder)), ("", [os.path.basename(output)]))
+
+        inside = os.path.join(self.temp.name, "inside")
+        os.makedirs(inside)
+        shutil.copytree(folder, os.path.join(inside, ".rec-20261215-040100"))
+        os.rename(os.path.join(inside, ".rec-20261215-040100", os.path.basename(output)),
+                  os.path.join(inside, ".rec-20261215-040100", "video.mkv"))
+        main.state.prefs["output_dir"] = inside
+        with RootWatch(self.temp.name) as watch:
+            asyncio.run(main.recover_leftovers())
+        self.assertEqual(os.listdir(inside), ["Recording_20261215-040100_recovered.mp4"])
+        self.assertNotIn("sync", [command[0] for _, command in watch.user_commands])
+
+    def test_a_save_that_does_not_reach_the_drive_keeps_the_capture(self):
+        """The sync fails: not told as saved, and the capture is there to save again.
+        With the drive pulled out meanwhile that is said, and it is saved once back."""
+        folder, work_dir, output = self.capture_on_a_drive("20261215-040000")
+        run_user, drive_gone = main.run_user, main.drive_gone
+        self.addCleanup(lambda: setattr(main, "run_user", run_user) or setattr(main, "drive_gone", drive_gone))
+
+        def failing(pulled, what):
+            async def run(command, timeout=10):
+                if command != ["sync", "--", what]:
+                    return await run_user(command, timeout)
+                main.drive_gone = lambda path: pulled
+                return 1, "sync: error syncing: Input/output error"
+            main.run_user = run
+            asyncio.run(main.recover_leftovers())
+            main.run_user, main.drive_gone = run_user, drive_gone
+            self.assertEqual(os.listdir(folder), [os.path.basename(work_dir)])
+            self.assertTrue(os.path.getsize(os.path.join(work_dir, "video.mkv")))
+            self.assertEqual((main.state.status, main.state.finished), ("idle", 0))
+            return main.state.error, sorted(main.state.recover_failed)
+
+        self.assertEqual(failing(False, os.path.join(work_dir, main.SAVE_PART)), ("save_failed", [work_dir]))
+        # Already in its place: not left there as well, or it would be saved twice.
+        self.assertEqual(failing(False, folder), ("save_failed", [work_dir]))
+        self.assertIn("Input/output error", main.state.error_detail)
+        main.state = main.State()
+        main.state.prefs["output_dir"] = folder
+        self.assertEqual(failing(True, os.path.join(work_dir, main.SAVE_PART)), ("drive_removed", []))
+        self.assertIs(main.state.output_present, False)
+
+        async def back():
+            main.notice_save_folder_back()
+            for _ in range(100):
+                await asyncio.sleep(0.1)
+                if main.state.finished:
+                    break
+
+        asyncio.run(back())
+        self.assertEqual(os.listdir(folder), [os.path.basename(output)])
+
+    def test_a_save_cut_short_leaves_no_part_of_it(self):
+        """ffmpeg fails with some of the recording written (a full drive) or runs out
+        of time: nothing of it in the list, its room free again, the capture kept."""
+        folder, work_dir, output = self.capture_on_a_drive("20261215-050000")
+        video = os.path.join(work_dir, "video.mkv")
+        size = os.path.getsize(video)
+        mux_cmd = main.mux_cmd
+        self.addCleanup(setattr, main, "mux_cmd", mux_cmd)
+        self.addCleanup(setattr, main, "SAVE_TIMEOUT_SEC", main.SAVE_TIMEOUT_SEC)
+        for end in ("echo No space left on device; exit 1", "exec sleep 30"):
+            made = []
+
+            def cut_short(video, audio, part, *args):
+                made.append(part)
+                return ["sh", "-c", f'head -c 1000 /dev/zero > "$0"; {end}', part]
+
+            main.mux_cmd = cut_short
+            main.SAVE_TIMEOUT_SEC = 0.2
+            asyncio.run(main.recover_leftovers())
+            self.assertEqual(made, [os.path.join(work_dir, main.SAVE_PART)])
+            self.assertEqual((os.listdir(folder), os.listdir(work_dir)), ([os.path.basename(work_dir)], ["video.mkv"]))
+            self.assertEqual((os.path.getsize(video), main.state.error, main.state.finished), (size, "save_failed", 0))
+            self.assertEqual(main.list_recordings(), [])
+        main.mux_cmd, main.SAVE_TIMEOUT_SEC = mux_cmd, 600
+        # Once there is room it is saved, over what a save cut off by a restart left.
+        with open(os.path.join(work_dir, main.SAVE_PART), "wb") as handle:
+            handle.write(b"part")
+        asyncio.run(main.recover_leftovers())
+        self.assertEqual(os.listdir(folder), [os.path.basename(output)])
+        self.assertGreater(os.path.getsize(output), size // 2)
+
+    def test_a_long_save_has_the_time_it_needs(self):
+        path = os.path.join(self.temp.name, "video.mkv")
+        with open(path, "wb") as handle:
+            handle.truncate(4 * 1024 ** 3)
+        self.assertEqual(main.save_timeout(path, path + ".none"), main.SAVE_TIMEOUT_SEC + 4096)
+
+    def test_captures_on_a_drive_pulled_out_are_not_taken_for_empty(self):
+        """Its mount still there but nothing readable: left as they are, for when it is back."""
+        folder, work_dir, _ = self.capture_on_a_drive("20261215-050100")
+        empty = os.path.join(folder, ".rec-20261215-050200")
+        os.makedirs(empty)
+        file_has_data, drive_gone = main.file_has_data, main.drive_gone
+        self.addCleanup(lambda: setattr(main, "file_has_data", file_has_data) or setattr(main, "drive_gone", drive_gone))
+        main.file_has_data, main.drive_gone = lambda path: False, lambda path: True
+        asyncio.run(main.recover_leftovers())
+        self.assertEqual(sorted(os.listdir(folder)), sorted(map(os.path.basename, (work_dir, empty))))
+        main.file_has_data, main.drive_gone = file_has_data, drive_gone
+        asyncio.run(main.recover_leftovers())
+        self.assertEqual(os.listdir(folder), ["Recording_20261215-050100_recovered.mp4"])
+
     def test_custom_save_folder(self):
         """Recordings go to the chosen folder; a bad or missing folder is refused, never created."""
         chosen = os.path.join(self.temp.name, "card")
@@ -3443,7 +4672,7 @@ gamescope.config.known_displays.panel = {
     def test_kms_retries_early_exit(self):
         calls = []
 
-        def flaky(output, kbps, fps=60):
+        def flaky(output, kbps, fps=60, size=None):
             calls.append(output)
             if len(calls) == 1:
                 return ["sh", "-c", "echo 'Plane 80 framebuffer format changed: now 30335258.' >&2; exit 1"]
@@ -3466,7 +4695,7 @@ gamescope.config.known_displays.panel = {
 
     def test_static_screen_passes_start_check(self):
         """A still picture makes tiny packets; with FLUSH_ARGS they reach the file in time."""
-        def static_screen(output, kbps, fps=60):
+        def static_screen(output, kbps, fps=60, size=None):
             return main.ffmpeg_base() + [
                 "-re", "-vaapi_device", main.VAAPI_DEVICE, "-f", "lavfi", "-i", f"color=c=gray:s=1280x800:r={fps}",
                 "-vf", "format=nv12,hwupload",
@@ -3488,7 +4717,7 @@ gamescope.config.known_displays.panel = {
         """A KMS ffmpeg that runs but writes nothing (and ignores SIGINT) is killed at start."""
         calls = []
 
-        def stalled(output, kbps, fps=60):
+        def stalled(output, kbps, fps=60, size=None):
             calls.append(output)
             return ["sh", "-c", "trap '' INT; sleep 60"]
 
@@ -3508,7 +4737,7 @@ gamescope.config.known_displays.panel = {
 
     def test_header_only_kms_start_fails_fast(self):
         """Seen on one external display: ffmpeg writes the file header, reports 0 frames and hangs."""
-        def header_only(output, kbps, fps=60):
+        def header_only(output, kbps, fps=60, size=None):
             self.assertEqual(output, main.KMS_OUTPUT)
             return ["sh", "-c", "trap '' INT; head -c 620 /dev/zero; "
                                 "printf 'frame=0\\nprogress=continue\\n' >&2; sleep 60"]
@@ -3547,7 +4776,7 @@ gamescope.config.known_displays.panel = {
     def test_failed_start_restores_composite(self):
         async def scenario():
             main.state = main.State()
-            main.kms_cmd = lambda output, kbps, fps=60: main.ffmpeg_base() + ["-f", "nonexistent", "-i", "x", output]
+            main.kms_cmd = lambda output, kbps, fps=60, size=None: main.ffmpeg_base() + ["-f", "nonexistent", "-i", "x", output]
             await main.start_recording()
             return main.state.status, main.state.error
 

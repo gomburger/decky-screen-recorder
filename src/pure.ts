@@ -75,16 +75,22 @@ export function transferLine(view: any): { key: string, values: Record<string, n
     };
 }
 
-// The list shows this many recordings at a time; the player steps through all.
-export const PAGE_SIZE = 100;
+// The list shows at most this many recordings at a time; the player steps through all.
+const PAGE_SIZE = 100;
 
-export function pageCount(total: number): number {
-    return Math.max(1, Math.ceil(total / PAGE_SIZE));
+// Whole rows of so many columns, up to PAGE_SIZE: 100 in three columns left one
+// card alone on the last row (99 instead; 96 in six, 98 in seven).
+export function pageSize(columns: number): number {
+    return Math.max(columns, Math.floor(PAGE_SIZE / columns) * columns);
+}
+
+export function pageCount(total: number, size = PAGE_SIZE): number {
+    return Math.max(1, Math.ceil(total / size));
 }
 
 // A page that is there: after deletes or a move the last one can be gone.
-export function clampPage(page: number, total: number): number {
-    return Math.min(Math.max(page, 0), pageCount(total) - 1);
+export function clampPage(page: number, total: number, size = PAGE_SIZE): number {
+    return Math.min(Math.max(page, 0), pageCount(total, size) - 1);
 }
 
 // The selection with all of page added, or, when all of it was in, taken out;
@@ -120,6 +126,17 @@ export function durationLabel(seconds: number): string {
     const hours = Math.floor(total / 3600);
     const minutes = Math.floor(total / 60) % 60;
     return hours ? `${hours}:${pad(minutes)}:${pad(total % 60)}` : `${minutes}:${pad(total % 60)}`;
+}
+
+// A log time, "2026-12-15 14:20:05": its day as "today", "yesterday" or itself, and the
+// time to the minute. now: the same clock, this device's.
+export function logTime(time: string, now: Date): { day: string, clock: string } {
+    const date = (days: number) => {
+        const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days);
+        return [day.getFullYear(), day.getMonth() + 1, day.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
+    };
+    const [day, clock] = time.split(" ");
+    return { day: day === date(0) ? "today" : day === date(1) ? "yesterday" : day, clock: clock.slice(0, 5) };
 }
 
 // At least this many columns; more on wide screens, while cards stay as wide as

@@ -6,7 +6,7 @@ import { deleteLeftover, deleteRecording, listRecordings } from "./backend";
 import { GuardedConfirmModal, MENU_ECHO_MS, guardOpenEcho, markMenuOpen, markModalShown, menuReturnedAt } from "./focus";
 import { PlayerModal, chooseTransfer, confirmDelete, useTransferState } from "./player";
 import {
-    ALBUM_COLUMNS, ALBUM_GAP, PAGE_SIZE, albumColumns, basename, clampPage, durationLabel, pageCount, recordingLabel,
+    ALBUM_COLUMNS, ALBUM_GAP, albumColumns, basename, clampPage, durationLabel, pageCount, pageSize, recordingLabel,
     selectedNames, sizeLabel, togglePage, toggleSelected, transferLine,
 } from "./pure";
 import { ERROR_COLOR, MODAL_TITLE, NOTE, h, t } from "./shared";
@@ -187,13 +187,15 @@ function RecordingsModal({ data, closeModal }: any) {
                 .catch(() => {}),
         }));
     };
-    // A page at a time; the player still gets every recording.
+    // A page at a time, in whole rows; the player still gets every recording.
+    const [columns, setColumns] = useState(ALBUM_COLUMNS);
+    const size = pageSize(columns);
     const [page, setPage] = useState(0);
-    const pages = pageCount(items.length);
-    const current = clampPage(page, items.length);
-    const shown = items.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE);
+    const pages = pageCount(items.length, size);
+    const current = clampPage(page, items.length, size);
+    const shown = items.slice(current * size, (current + 1) * size);
     // Steam keeps focus and the scroll where they were on the new page.
-    const turnPage = (by: number) => setPage(clampPage(current + by, items.length));
+    const turnPage = (by: number) => setPage(clampPage(current + by, items.length, size));
     const onButtonDown = (event: any) => {
         const button = event?.detail?.button;
         if (button === GamepadButton.BUMPER_LEFT) turnPage(-1);
@@ -235,12 +237,11 @@ function RecordingsModal({ data, closeModal }: any) {
     }, [moved]);
     useEffect(markModalShown, []);
     const title = useRef<any>(null);
-    const [columns, setColumns] = useState(ALBUM_COLUMNS);
     // As wide as the player, then as many columns as fit cards of Deck's size.
     useLayoutEffect(() => {
-        const fit = fitPlayerDialog(title.current);
-        const width = title.current.offsetWidth;
-        setColumns(albumColumns(width));
+        const count = () => setColumns(albumColumns(title.current.offsetWidth));
+        const fit = fitPlayerDialog(title.current, undefined, count);
+        count();
         return fit?.restore;
     }, []);
     // Rows of cards, so up/down and left/right move like a grid.

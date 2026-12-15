@@ -21,6 +21,8 @@ const SCROLL_EDGE_ATTR = "data-screen-recorder-scroll";
 // scroller, so the pinned block reaches up to the scroller's top edge (padding
 // as tall as its resting offset, the same amount of negative margin) and covers
 // what scrolls behind the title too.
+export const PANEL_BACKGROUND = "rgb(14, 20, 27)";
+export const PINNED_SHADOW = "0 6px 8px -6px rgba(0, 0, 0, 0.6)";
 export function pinnedTopStyle(offset: number) {
     return {
         position: "sticky",
@@ -28,17 +30,17 @@ export function pinnedTopStyle(offset: number) {
         zIndex: 3,
         paddingTop: `${offset}px`,
         marginTop: `${-offset}px`,
-        background: "rgb(14, 20, 27)",
-        boxShadow: "0 6px 8px -6px rgba(0, 0, 0, 0.6)",
+        background: PANEL_BACKGROUND,
+        boxShadow: PINNED_SHADOW,
     };
 }
 
-// The element that scrolls the Quick Access panel.
-export function findScroller(element: any) {
+// The element that scrolls the Quick Access panel; also while all of it fits (any).
+export function findScroller(element: any, any = false) {
     const view = element?.ownerDocument?.defaultView;
     for (let node = element?.parentElement; node && view; node = node.parentElement) {
         const overflow = view.getComputedStyle(node).overflowY;
-        if ((overflow === "auto" || overflow === "scroll") && node.scrollHeight > node.clientHeight) return node;
+        if ((overflow === "auto" || overflow === "scroll") && (any || node.scrollHeight > node.clientHeight)) return node;
     }
     return null;
 }
@@ -99,6 +101,19 @@ export function TopGroup(...children: any[]) {
         scrollIntoViewWhenChildFocused: "force",
         fnScrollIntoViewHandler: () => {
             findScroller(topGroupElement)?.scrollTo({ top: 0, behavior: "smooth" });
+            return true;
+        },
+    }, ...children));
+}
+
+// The tabs while they are pinned: focus there shows them pinned, with the start of
+// their page under them (scrollUp), and not the top of the panel.
+export function PinnedGroup(scrollUp: () => void, ...children: any[]) {
+    return h("div", { [SCROLL_EDGE_ATTR]: "top" }, h(Focusable, {
+        "flow-children": "column",
+        scrollIntoViewWhenChildFocused: "force",
+        fnScrollIntoViewHandler: () => {
+            scrollUp();
             return true;
         },
     }, ...children));
@@ -236,7 +251,6 @@ export function focusOnceShown(element: any) {
         clearTimeout(timer);
     };
 }
-
 
 // Wraps a control so it can get focus back. For a dropdown, a press is taken as
 // opening its menu, and the echoed press after the menu closes is dropped.

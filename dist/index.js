@@ -37,12 +37,22 @@ const setCustomMbps = callable("set_custom_mbps");
 const setHdrPeak = callable("set_hdr_peak");
 const setHdrPaperWhite = callable("set_hdr_paper_white");
 const setFps = callable("set_fps");
-const setKmsOriginalColor = callable("set_kms_original_color");
+const setMaxHeight = callable("set_max_height");
+const setOriginalColors = callable("set_original_colors");
 const setColorLabelset = callable("set_color_labelset");
+const setAudioCodec = callable("set_audio_codec");
+const setAudioKbps = callable("set_audio_kbps");
 const setMic = callable("set_mic");
 const setMicMode = callable("set_mic_mode");
 const setMicMono = callable("set_mic_mono");
 const setCloseOnStart = callable("set_close_on_start");
+const setSounds = callable("set_sounds");
+const setShortcut = callable("set_shortcut");
+const setShortcutButtons = callable("set_shortcut_buttons");
+const captureShortcut = callable("capture_shortcut");
+const cancelShortcutCapture = callable("cancel_shortcut_capture");
+const setTools = callable("set_tools");
+const getLog = callable("get_log");
 const startRecording = callable("start");
 const stopRecording = callable("stop");
 const startComparison = callable("compare");
@@ -54,6 +64,8 @@ const transferRecordings = callable("transfer_recordings");
 const cancelTransfer = callable("cancel_transfer");
 const listDrives = callable("list_drives");
 const mountDrive = callable("mount_drive");
+const removableDrives = callable("removable_drives");
+const removeDrive = callable("remove_drive");
 // The event main.py sends as the state changes (it has the same name).
 const STATE_EVENT = "state_changed";
 // Decky's API 1 has no events: there, everything is asked for on timers. Where it
@@ -138,14 +150,19 @@ function transferLine(view) {
         values: { index: Math.min((view.index ?? 0) + 1, total), total, percent: view.percent ?? 0 },
     };
 }
-// The list shows this many recordings at a time; the player steps through all.
+// The list shows at most this many recordings at a time; the player steps through all.
 const PAGE_SIZE = 100;
-function pageCount(total) {
-    return Math.max(1, Math.ceil(total / PAGE_SIZE));
+// Whole rows of so many columns, up to PAGE_SIZE: 100 in three columns left one
+// card alone on the last row (99 instead; 96 in six, 98 in seven).
+function pageSize(columns) {
+    return Math.max(columns, Math.floor(PAGE_SIZE / columns) * columns);
+}
+function pageCount(total, size = PAGE_SIZE) {
+    return Math.max(1, Math.ceil(total / size));
 }
 // A page that is there: after deletes or a move the last one can be gone.
-function clampPage(page, total) {
-    return Math.min(Math.max(page, 0), pageCount(total) - 1);
+function clampPage(page, total, size = PAGE_SIZE) {
+    return Math.min(Math.max(page, 0), pageCount(total, size) - 1);
 }
 // The selection with all of page added, or, when all of it was in, taken out;
 // the other pages' selection stays.
@@ -182,6 +199,16 @@ function durationLabel(seconds) {
     const hours = Math.floor(total / 3600);
     const minutes = Math.floor(total / 60) % 60;
     return hours ? `${hours}:${pad(minutes)}:${pad(total % 60)}` : `${minutes}:${pad(total % 60)}`;
+}
+// A log time, "2026-12-15 14:20:05": its day as "today", "yesterday" or itself, and the
+// time to the minute. now: the same clock, this device's.
+function logTime(time, now) {
+    const date = (days) => {
+        const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days);
+        return [day.getFullYear(), day.getMonth() + 1, day.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
+    };
+    const [day, clock] = time.split(" ");
+    return { day: day === date(0) ? "today" : day === date(1) ? "yesterday" : day, clock: clock.slice(0, 5) };
 }
 // At least this many columns; more on wide screens, while cards stay as wide as
 // on Deck (183 px there: three in 573).
@@ -292,14 +319,34 @@ function skipPast(at, duration, last) {
 //   the HDR brightness options show with Steam's HDR off too, as before.
 // - LocalizationManager.LocalizeString("#Settings_HDR_Enable") (openHdrSettings):
 //   the display settings open, with focus where Steam puts it.
-// - Navigation.Navigate("/settings/display"), CloseSideMenus (openHdrSettings, panel.ts,
-//   test-pattern.ts): the page does not open, or the Quick Access menu stays open.
+// - Navigation.Navigate("/settings/display" and "/settings/gamerecording"), CloseSideMenus
+//   (openHdrSettings, openSteamRecordingSettings, panel.ts, watch.ts, test-pattern.ts):
+//   the page does not open, or the Quick Access menu stays open.
+// - settingsStore.m_ClientSettings.gamerecording_background_mode (steamRecordingOff):
+//   STEAM + A is warned about with Steam's own recording off too.
+// - The store behind Steam's menus' background blur (SetForceSuppressBlur), a variable
+//   inside one of Steam's modules, found with DFL.findVar (holdMenuBlur): the game is
+//   blurred behind the Steam menu on Deck's screen, so gamescope composites meanwhile
+//   and the recording goes on as the colors option says.
+// - /sounds/recording_start.wav and recording_stop.wav on steamloopback.host
+//   (playRecordingSound): recordings start and stop in silence.
+// - SteamUIStore.GamepadUIAudio.PlayNavSound (playTabSound): L1 and R1 change the
+//   panel's tab in silence.
+// - The header's component, found with DFL.findVar by its quickAccessHeader prop, the
+//   battery in what it draws, by its neverShowBatteryPercent, and React's fibers of the
+//   headers already up (addHeaderIcon): no recording icon in the header.
+// - FocusNavController.m_rgGamepadInputSources, and OnSystemButtonPress of the one that
+//   hears STEAM and Quick Access (holdSystemButtons): a recording shortcut with STEAM
+//   in it also opens the Steam menu.
+// - /steaminputglyphs/*.svg on steamloopback.host (ButtonGlyph in shared.ts): the
+//   shortcut's buttons, and L1 and R1 beside the panel's tabs, show by name.
 //
 // Steam's focus and React internals
 // - FocusNavController's trees and a node's BTakeFocus (focusSettingRow): the settings
 //   page stays at the top; nothing is focused for the user.
-// - The __reactFiber$ key down to a navigation node's TakeFocus (takeSteamFocus): a
-//   plain browser focus, so the highlight moves but the next d-pad press may not start there.
+// - The __reactFiber$ key down to the context that holds an element's navigation node,
+//   and its BTakeFocus (takeSteamFocus): a plain browser focus, which Steam follows
+//   only where the browser did not have it there already.
 //
 // Steam's DOM
 // - The dialog around the player and the list: its scrolling ancestor and the
@@ -311,6 +358,10 @@ function skipPast(at, duration, last) {
 //   resized, and the test pattern is drawn in this plugin's own window.
 // - vgp_onok and vgp_oncancel DOM events (guardOpenEcho, dropEchoedBack in focus.ts):
 //   an echoed A may choose in a menu just opened, an echoed B may leave the panel.
+// - The vgp_onbuttondown DOM event on the panel (useTab in tabs.ts): L1 and R1 do not
+//   change its tab.
+// - The vgp_ DOM events on a modal's page (holdGamepad): the buttons pressed to choose
+//   the shortcut also work in its modal.
 // - visibilitychange on that page (focusOnceShown in focus.ts, panel.ts): focus is not
 //   handed back after a menu, and the record button's guard counts from mount only.
 // - The Quick Access scroller, found by its overflow style, and .gpfocus
@@ -321,6 +372,32 @@ function skipPast(at, duration, last) {
 // - Focusable's scrollIntoViewWhenChildFocused and fnScrollIntoViewHandler (TopGroup
 //   in focus.ts): Steam's own scrolling, which may leave the status card cut off.
 
+// The sounds of Steam's own recording, loaded with the plugin so that a press is
+// answered at once (loadRecordingSounds).
+const sounds = {};
+function loadRecordingSounds() {
+    for (const name of ["start", "stop"]) {
+        sounds[name] = new Audio(`https://steamloopback.host/sounds/recording_${name}.wav`);
+        sounds[name].preload = "auto";
+    }
+}
+function playRecordingSound(name) {
+    const sound = sounds[name];
+    if (!sound)
+        return;
+    sound.currentTime = 0;
+    sound.play().catch(() => { });
+}
+// The sound of Steam's own tabs as L1 or R1 changes them, or finds no more that way;
+// Steam plays none with its interface sounds off. By ESteamUISound's numbers.
+function playTabSound(changed) {
+    try {
+        window.SteamUIStore?.GamepadUIAudio?.PlayNavSound?.(changed ? 20 : 25);
+    }
+    catch {
+        // Steam changed: no sound.
+    }
+}
 function steamLocale() {
     return window.LocalizationManager?.m_rgLocalesToUse?.[0] || navigator.language || "en";
 }
@@ -328,6 +405,25 @@ function steamLocale() {
 function steamHdrEnabled() {
     const value = window.settingsStore?.m_ClientSettings?.gamescope_hdr_enabled;
     return typeof value === "boolean" ? value : undefined;
+}
+// Whether Steam's own recording is off, when its shortcut does nothing; false too when
+// that cannot be read.
+function steamRecordingOff() {
+    return window.settingsStore?.m_ClientSettings?.gamerecording_background_mode === 0;
+}
+function openSteamRecordingSettings() {
+    DFL.Navigation?.CloseSideMenus?.();
+    DFL.Navigation?.Navigate?.("/settings/gamerecording");
+}
+// Keep the controls from this page, until the function it returns is called.
+const GAMEPAD_EVENTS = ["vgp_onbuttondown", "vgp_onbuttonup", "vgp_onok", "vgp_oncancel"];
+function holdGamepad(page) {
+    const drop = (event) => {
+        event.stopPropagation();
+        event.preventDefault();
+    };
+    GAMEPAD_EVENTS.forEach((name) => page.addEventListener(name, drop, true));
+    return () => GAMEPAD_EVENTS.forEach((name) => page.removeEventListener(name, drop, true));
 }
 // Steam's display settings, with gamepad focus on its "Enable HDR" toggle, which
 // sits below the fold. Scrolling alone left focus at the top, so the first d-pad
@@ -382,21 +478,23 @@ function openHdrSettings() {
     setTimeout(attempt, 100);
 }
 // Give focus the way the controller would, through the navigation node Steam keeps
-// for the element: a browser focus moves the highlight, but not where the next
-// press of up or down starts from.
+// for the element, which its Focusable hands down as a context. Steam hears of a
+// browser focus only as it changes: where the two had come apart, L1 and R1 showed
+// the next tab and left the focus on the last one (2026-12-15).
+const NODE_LEVELS = 30;
+const FOCUS_FROM_APPLICATION = 2;
 function takeSteamFocus(element) {
     const target = element?.querySelector?.("button, [tabindex]") ?? element;
     if (!target)
         return;
     const fiberKey = Object.keys(target).find((key) => key.startsWith("__reactFiber$"));
-    for (let fiber = fiberKey ? target[fiberKey] : null, level = 0; fiber && level < 30; fiber = fiber.return, level++) {
-        for (let hook = fiber.memoizedState; hook && typeof hook === "object"; hook = hook.next) {
-            const node = hook.memoizedState?.current;
-            if (node && typeof node.TakeFocus === "function") {
-                node.TakeFocus();
-                return;
-            }
-        }
+    for (let fiber = fiberKey ? target[fiberKey] : null, level = 0; fiber && level < NODE_LEVELS; fiber = fiber.return, level++) {
+        const node = fiber.memoizedProps?.value;
+        if (typeof node?.BTakeFocus !== "function")
+            continue;
+        if (node.BTakeFocus(FOCUS_FROM_APPLICATION))
+            return;
+        break;
     }
     target.focus?.();
 }
@@ -454,16 +552,7 @@ const PLAYER_GAP = 12;
 // measured it (153 px at 1500x844). The album takes the player's width from it,
 // so both are as wide even before the player has opened.
 let playerFrame = 153;
-// Steam's dialog is 660 px wide whatever the screen, which left a tall, narrow
-// video box on wide, low-scale screens (1500x844 at 1920x1080: a 573x623 box).
-// Widens the dialog holding `inner` until a video box can take the full height
-// between Steam's bars at the screen's shape, within the scroller; never
-// narrows it. Also brings the dialog to PLAYER_GAP from the bars: Steam pads its
-// scroller by 24 px top and bottom, which kept the box 48 px short on Deck.
-// `frameOf(dialog)` measures the dialog outside the video box; without it, the
-// player's last measure is used. Returns the box's height and an undo, or null.
-// Called from a layout effect, so the wider dialog is the first one painted.
-// A short modal (the player's options) narrower than Steam's 660 px, until the
+// A short modal (the player's options, the drives, the shortcut's) narrower than Steam's 660 px, until the
 // function it returns puts the width back.
 function narrowDialog(inner, width) {
     let dialog = inner;
@@ -475,7 +564,20 @@ function narrowDialog(inner, width) {
     dialog.style.width = `${width}px`;
     return () => { dialog.style.width = saved; };
 }
-function fitPlayerDialog(inner, frameOf) {
+// Steam's dialog is 660 px wide whatever the screen, which left a tall, narrow
+// video box on wide, low-scale screens (1500x844 at 1920x1080: a 573x623 box).
+// Widens the dialog holding `inner` until a video box can take the full height
+// between Steam's bars at the screen's shape, within the scroller; never
+// narrows it. Also brings the dialog to PLAYER_GAP from the bars: Steam pads its
+// scroller by 24 px top and bottom, which kept the box 48 px short on Deck.
+// `frameOf(dialog)` measures the dialog outside the video box; without it, the
+// player's last measure is used. Returns the box's height and an undo, or null.
+// Called from a layout effect, so the wider dialog is the first one painted.
+// Fitted again, and told to `onFit`, whenever the scroller's height changes: opened
+// over a game, the dialog comes before Steam's bottom bar, and the scroller was 534 px
+// tall when measured and 492 px once the bar was in (measured 2026-12-15), which left
+// the player 42 px too tall and its bottom under the bar.
+function fitPlayerDialog(inner, frameOf, onFit) {
     let scroller = inner;
     while (scroller && scroller.ownerDocument.defaultView.getComputedStyle(scroller).overflowY !== "auto") {
         scroller = scroller.parentElement;
@@ -490,16 +592,21 @@ function fitPlayerDialog(inner, frameOf) {
     scroller.style.paddingTop = `${PLAYER_GAP}px`;
     scroller.style.paddingBottom = `${PLAYER_GAP}px`;
     const savedWidth = dialog && dialog !== scroller ? dialog.style.width : null;
-    let box = 0;
-    if (savedWidth !== null) {
+    const view = scroller.ownerDocument.defaultView;
+    let height = -1;
+    const fit = () => {
+        height = scroller.clientHeight;
+        if (savedWidth === null)
+            return 0;
+        // From Steam's own width each time, so a shorter scroller narrows it again.
+        dialog.style.width = savedWidth;
         // offset sizes: unaffected by the dialog's opening animation, if any.
         const frame = frameOf ? frameOf(dialog) : playerFrame;
         if (frameOf)
             playerFrame = frame;
         // The scroller spans the space between Steam's bars. A fixed share of
         // the screen let the dialog run 13 px under the bottom bar at 1500x844.
-        box = playerBoxMax(scroller.clientHeight, PLAYER_GAP, frame);
-        const view = scroller.ownerDocument.defaultView;
+        const box = playerBoxMax(height, PLAYER_GAP, frame);
         const style = view.getComputedStyle(scroller);
         const room = scroller.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
         const now = dialog.offsetWidth;
@@ -507,15 +614,170 @@ function fitPlayerDialog(inner, frameOf) {
         const width = playerDialogWidth(box, view.innerWidth, view.innerHeight, sides, room);
         if (width > now)
             dialog.style.width = `${width}px`;
-    }
+        return box;
+    };
+    const box = fit();
+    // Only a change of height: a width set here must not set it off again.
+    const Observer = view.ResizeObserver;
+    const observer = onFit && Observer ? new Observer(() => {
+        if (scroller.clientHeight !== height)
+            onFit(fit());
+    }) : null;
+    observer?.observe(scroller);
     return {
         box,
         restore: () => {
+            observer?.disconnect();
             [scroller.style.paddingTop, scroller.style.paddingBottom] = saved;
             if (savedWidth !== null)
                 dialog.style.width = savedWidth;
         },
     };
+}
+// Keeps Steam from answering its own two buttons, STEAM and Quick Access, while the
+// recording shortcut is held: STEAM opens the menu as it is let go, unless the buttons
+// pressed with it did something in Steam. That comes about when the backend tells of
+// the letting go, so a moment longer. And never for long, should that not be told.
+const SYSTEM_BUTTONS_ECHO_MS = 300;
+const SYSTEM_BUTTONS_LIMIT_MS = 5000;
+let systemButtonsHeld = false;
+let systemButtonsTimer = null;
+let systemButtonsSource = null;
+function freeSystemButtons() {
+    clearTimeout(systemButtonsTimer);
+    if (systemButtonsSource)
+        delete systemButtonsSource.OnSystemButtonPress;
+    systemButtonsSource = null;
+    systemButtonsHeld = false;
+}
+function holdSystemButtons(hold) {
+    if (hold === systemButtonsHeld)
+        return;
+    systemButtonsHeld = hold;
+    clearTimeout(systemButtonsTimer);
+    systemButtonsTimer = setTimeout(freeSystemButtons, hold ? SYSTEM_BUTTONS_LIMIT_MS : SYSTEM_BUTTONS_ECHO_MS);
+    if (!hold || systemButtonsSource)
+        return;
+    const source = window.FocusNavController?.m_rgGamepadInputSources
+        ?.find?.((each) => typeof each?.OnSystemButtonPress === "function");
+    if (!source)
+        return;
+    source.OnSystemButtonPress = () => { };
+    systemButtonsSource = source;
+}
+// Keeps Steam's menu from blurring the game behind it, as Steam itself does on
+// external displays: gamescope composites the screen for that blur, which puts the
+// display's colors into a recording of its planes. What Steam asks for meanwhile,
+// as when the display changes, is kept for when the hold ends.
+let menuBlurHeld = false;
+let releaseMenuBlur = null;
+function holdMenuBlur(hold) {
+    if (hold === menuBlurHeld)
+        return;
+    menuBlurHeld = hold;
+    try {
+        if (!hold) {
+            releaseMenuBlur?.();
+            releaseMenuBlur = null;
+            return;
+        }
+        const store = window.DFL?.findVar?.((value) => typeof value?.SetForceSuppressBlur === "function"
+            && typeof value.m_bForceSuppressBlur === "boolean");
+        if (!store)
+            return;
+        let wanted = store.m_bForceSuppressBlur;
+        store.SetForceSuppressBlur(true);
+        store.SetForceSuppressBlur = (suppress) => { wanted = suppress; };
+        releaseMenuBlur = () => {
+            delete store.SetForceSuppressBlur;
+            store.SetForceSuppressBlur(wanted);
+        };
+    }
+    catch {
+        // Steam changed: its menu blurs the game as ever.
+    }
+}
+// The element in what a component drew whose own component's source has text.
+function drawnBy(node, text) {
+    if (Array.isArray(node)) {
+        for (const child of node) {
+            const found = drawnBy(child, text);
+            if (found)
+                return found;
+        }
+        return null;
+    }
+    if (!node?.props)
+        return null;
+    if (typeof node.type === "function" && String(node.type).includes(text))
+        return node;
+    return drawnBy(node.props.children, text);
+}
+// node with the element found put in place of it, and what is around it made anew.
+function replaced(node, found, by) {
+    if (node === found)
+        return by;
+    if (Array.isArray(node))
+        return node.map((child) => replaced(child, found, by));
+    if (!node?.props?.children)
+        return node;
+    const children = replaced(node.props.children, found, by);
+    return { ...node, props: { ...node.props, children } };
+}
+// Draws icon in Steam's header, left of the battery, where Steam's own recording icon
+// is too: on its pages, and over a game with the Steam or the Quick Access menu open.
+// Returns what takes it out again.
+function addHeaderIcon(icon) {
+    try {
+        const header = window.DFL?.findVar?.((value) => !!value?.$$typeof && typeof value.type === "function"
+            && String(value.type).includes("quickAccessHeader"));
+        if (!header)
+            return () => { };
+        const original = header.type;
+        const patched = (props) => {
+            const drawn = original(props);
+            try {
+                const battery = drawnBy(drawn, "neverShowBatteryPercent");
+                return battery ? replaced(drawn, battery, SP_REACT.createElement(SP_REACT.Fragment, { key: battery.key }, icon, battery)) : drawn;
+            }
+            catch {
+                return drawn;
+            }
+        };
+        patched.toString = () => String(original); // still found by what it says
+        // The headers already up keep the function they were first drawn with; they take
+        // the other the next time they are drawn.
+        const swap = (from, to) => {
+            if (header.type !== from)
+                return; // another plugin's by now, which calls ours
+            header.type = to;
+            const left = [DFL.getReactRoot(document.getElementById("root"))];
+            while (left.length) {
+                const fiber = left.pop();
+                if (!fiber)
+                    continue;
+                for (const side of [fiber, fiber.alternate]) {
+                    if (side?.elementType === header && side.type === from)
+                        side.type = to;
+                }
+                left.push(fiber.sibling, fiber.child);
+            }
+        };
+        const safely = (from, to) => {
+            try {
+                swap(from, to);
+            }
+            catch {
+                // No fibers to read: only headers made from here on change.
+            }
+        };
+        safely(original, patched);
+        return () => safely(patched, original);
+    }
+    catch {
+        // Steam changed: its header stays as it is.
+        return () => { };
+    }
 }
 // Steam's system settings arrive as a serialized CMsgSystemManagerSettings.
 // Field 38 is display_colorgamut_labelset: which end of the color vibrancy
@@ -558,24 +820,63 @@ const STRINGS = {
         "status.saving": "Saving…",
         "action.start": "Start Recording",
         "close_on_start": "Close Menu on Start",
+        "sounds": "Recording Sounds",
+        "sounds.note": "Plays a sound when recording starts and stops. The start sound may be heard in the video",
+        "shortcut": "Recording Shortcut",
+        "shortcut.note": "Starts and stops recording with two buttons. The game gets these presses too, so choose buttons it does not use",
+        "shortcut.title": "Recording Shortcut",
+        "shortcut.first": "Button 1",
+        "shortcut.second": "Button 2",
+        "shortcut.press": "Press to Set",
+        "shortcut.waiting": "Waiting…",
+        "shortcut.two": "Press two buttons together, then let go",
+        "shortcut.save": "Save",
+        "shortcut.cancel": "Cancel",
+        "shortcut.steam": "Overlaps with Steam: {use}",
+        "shortcut.steam.quit": "force quits the game when held",
+        "shortcut.steam.keyboard": "opens the keyboard",
+        "shortcut.steam.record": "starts and stops Steam's own recording",
+        "shortcut.steam.marker": "adds a marker to Steam's recording",
+        "shortcut.steam.clip": "saves a clip of Steam's recording",
+        "shortcut.steam.screenshot": "takes a screenshot",
+        "shortcut.steam.magnifier": "turns on the magnifier",
+        "shortcut.steam.reader": "turns the screen reader on or off",
+        "shortcut.steam.click": "clicks the mouse",
+        "shortcut.steam.key": "presses a key",
+        "shortcut.warn.title": "Used by Steam's Recording",
+        "shortcut.warn": "{buttons} also starts and stops Steam's own recording, so both could record at once. To use it here, turn off Game Recording in Steam's settings",
+        "shortcut.warn.open": "Open Game Recording Settings",
+        "shortcut.warn.ignore": "Ignore",
+        "button.up": "D-pad ↑",
+        "button.down": "D-pad ↓",
+        "button.left": "D-pad ←",
+        "button.right": "D-pad →",
+        "button.menu": "Menu (☰)",
+        "button.view": "View (⧉)",
+        "button.qam": "Quick Access (⋯)",
         "action.stop": "Stop and Save",
-        "section.settings": "Settings",
-        "section.saved": "Saved",
+        "tab.display": "Display",
+        "tab.audio": "Audio",
+        "tab.options": "Settings",
+        "tab.tools": "Tools",
+        "tab.saved": "Saved",
         "method": "Capture Method",
         "method.kms": "KMS",
         "method.pw": "PipeWire",
-        "method.kms.note": "Everything on screen, including the mouse cursor and overlays\nDisplay color settings are applied to the recording",
+        "method.kms.note": "Everything on screen, including the mouse cursor and overlays",
         "method.pw.note": "Game, Steam UI, Quick Access menu and notifications",
-        "original.label": "Record Original Colors",
-        "original.note.oled": "While recording, turns off mura correction, sets color vibrancy to Native, uses the native color temperature and turns off night mode. The screen looks more vivid and panel unevenness may show",
-        "original.note.oled.plain": "While recording, turns off mura correction, sets color vibrancy to Native, uses the native color temperature and turns off night mode. Panel unevenness may show meanwhile",
-        "original.note.pale": "While recording, sets color vibrancy to Native, uses the native color temperature and turns off night mode. The screen looks paler meanwhile",
-        "original.note.vivid": "While recording, sets color vibrancy to Native, uses the native color temperature and turns off night mode. The screen looks more vivid meanwhile",
-        "original.note.plain": "While recording, sets color vibrancy to Native, uses the native color temperature and turns off night mode",
-        "original.note.pale.srgb": "While recording, sets color vibrancy to sRGB, uses the native color temperature and turns off night mode. The screen looks paler meanwhile",
-        "original.note.plain.srgb": "While recording, sets color vibrancy to sRGB, uses the native color temperature and turns off night mode",
-        "original.note.hdr": "While recording, keeps SDR colors as they are in the HDR output (color vibrancy 0), uses the native color temperature and turns off night mode. The screen looks paler meanwhile",
-        "original.note.hdr.plain": "While recording, keeps SDR colors as they are in the HDR output (color vibrancy 0), uses the native color temperature and turns off night mode",
+        "original.label": "Keep Original Colors",
+        "original.auto": "Auto",
+        "original.always": "Always",
+        "original.off": "Off",
+        "original.note.auto": "Records games in their original colors. Your screen's colors change only while a screen effect or scaling needs it, and the recording's colors may be off for a moment as that starts",
+        "original.note.always": "Always records games in their original colors",
+        "original.note.off": "Never changes your screen's colors. Games still record in their original colors, but display settings such as color vibrancy and night mode show in the recording while some screen effects or scaling are in use",
+        "original.note.off.composited": "Never changes your screen's colors. Display settings such as color vibrancy and night mode show in the recording",
+        "original.screen.oled": "Your screen may look more vivid and show panel unevenness while recording",
+        "original.screen.oled.plain": "Your screen may show panel unevenness while recording",
+        "original.screen.vivid": "Your screen may look more vivid while recording",
+        "original.screen.pale": "Your screen may look paler while recording",
         "original.warn.hdr_narrow": "On this monitor, SDR content (non-HDR games, Steam UI) records in different colors while HDR is on. Turn off HDR to record original colors",
         "original.warn.hdr_narrow.game": "This HDR game records in its original colors. Only SDR layers over it, such as the Steam overlay and notifications, record in different colors on this monitor",
         "original.warn.open": "Open HDR Settings",
@@ -590,6 +891,12 @@ const STRINGS = {
         "preset_custom": "Custom",
         "bitrate.custom": "Bit Rate",
         "bitrate.custom.note": "{rate} Mbps at every resolution",
+        "audio.codec": "Audio Codec",
+        "audio.codec.aac": "AAC",
+        "audio.codec.opus": "Opus",
+        "audio.kbps": "Bit Rate",
+        "audio.note.aac": "Opens in every player and video editor",
+        "audio.note.opus": "Sounds better at the same bit rate, but some video editors can't open it",
         "mic": "Record Microphone",
         "mic.mono": "Record in Mono",
         "mic.mono.note": "Combines the microphone channels into one, heard equally on both sides",
@@ -597,6 +904,10 @@ const STRINGS = {
         "mic.note.mix": "Mixed into the game audio as one track",
         "mic.note.separate": "Saved as a second audio track",
         "active": "{width}x{height} · {rate} Mbps",
+        "height": "Max Height",
+        "height.none": "No Limit",
+        "height.pixels": "{height} pixels",
+        "height.note": "Width is set automatically to preserve the screen's aspect ratio. The video is never larger than the screen",
         "fps": "Frame Rate",
         "fps.note": "30 FPS lowers the load while recording. The bit rate stays the same",
         "hdr.peak": "HDR Peak Brightness",
@@ -608,11 +919,14 @@ const STRINGS = {
         "hdr.rgb10.retry": "Retry 10-bit",
         "hdr.rgb10.retry.note": "The next HDR recording tries 10-bit again, and falls back to 8-bit if it still fails",
         "free": "{gb} GB free",
-        "last": "Last recording",
-        "folder.change": "Change Save Folder",
+        "last": "Last Recording",
+        "folder": "Save Folder",
         "folder.default": "Use Default Folder",
+        "folder.unmounted": "Not mounted",
         "folder.fat32": "FAT32: recordings over 4 GB cannot be saved here",
         "recordings": "Recordings",
+        "recordings.all": "{count} saved · {size} {unit}",
+        "recordings.none": "No recordings",
         "recordings.empty": "No recordings in the save folder yet",
         "recovering": "Recovering…",
         "recovering.waiting": "Waiting to recover",
@@ -648,6 +962,18 @@ const STRINGS = {
         "drive.unmounted": "Not mounted · {fstype}",
         "drive.mounting": "Mounting…",
         "drive.mount_failed": "Could not mount this drive",
+        "remove": "Safely Remove Drive",
+        "remove.body": "Choose the drive to remove",
+        "remove.removing": "Removing…",
+        "remove.wait": "Do not pull it out yet. What is left is being written",
+        "remove.games": "Steam games are on {name}. They cannot run until it is connected again",
+        "remove.done": "You can pull out {name} now",
+        "remove.failed": "Could not remove {name}",
+        "remove.err.busy": "{name} is in use by another program. Close it and try again",
+        "remove.err.recording": "A drive cannot be removed while recording or saving",
+        "remove.err.transfer": "A drive cannot be removed while recordings are copied or moved",
+        "remove.err.gone": "{name} is no longer mounted",
+        "remove.err.failed": "Could not remove {name}. Turn the Deck off before pulling it out",
         "transfer.copy.title": "Copying",
         "transfer.move.title": "Moving",
         "transfer.copy.done": "Copy Complete",
@@ -669,15 +995,61 @@ const STRINGS = {
         "err.transfer_no_space": "Not enough free space in that folder",
         "err.transfer_too_large": "Recordings over 4 GB cannot be copied or moved to a FAT32 drive",
         "err.output_invalid": "Can't save to that folder",
-        "section.tools": "Tools",
         "compare": "Compare PipeWire and KMS",
         "compare.note": "Records the same screen with PipeWire, then with KMS, 5 seconds each. Closes this menu first",
         "compare.step": "Comparison {index}/{steps} · {method}",
         "pattern": "Show Color Test Pattern",
         "pattern.note": "Full screen over the Steam UI. Tap the screen or wait 60 seconds to close it. Not visible while a game is running",
+        "tools": "Show Tools Tab",
+        "tools.note": "Color test pattern, capture method comparison and recording log",
+        "log": "View Log",
+        "log.note": "Recent recordings, how they were captured, and any problems",
+        "log.empty": "Nothing has been recorded yet",
+        "log.empty.problems": "No problems",
+        "log.problems": "Problems Only",
+        "log.all": "Show All",
+        "log.kept": "Only recent records are kept",
+        "log.now.usual": "The last recording used the standard method",
+        "log.now.fallback": "The last recording used a fallback method",
+        "log.today": "Today",
+        "log.yesterday": "Yesterday",
+        "log.saved": "Saved",
+        "log.fallback": "Fallback method",
+        "log.switched": "Switched while recording",
+        "log.partly": "Saved with a problem",
+        "log.failed": "Not saved",
+        "log.start": "Did not start",
+        "log.recording": "Recording now",
+        "log.open": "End not recorded",
+        "log.recovered": "Recovered",
+        "log.recover_failed": "Not recovered",
+        "log.problem": "Problem",
+        "log.reason": "Reason: {reason}",
+        "log.detail": "Details: {detail}",
+        "log.way.gst": "Uses more CPU than usual",
+        "log.way.ffmpeg": "Games may slow down more than usual",
+        "log.way.composited": "Games may slow down more than usual",
+        "log.way.ffmpeg_hdr": "Games may slow down more than usual, and it uses more CPU",
+        "log.way.switched": "Games may have slowed down more than usual from then on",
+        "log.reason.off": "The fallback method was chosen with the zerocopy-off file",
+        "log.reason.ffmpeg": "This system's FFmpeg version is not supported. Check for a plugin update",
+        "log.reason.encoder": "This system's FFmpeg has no hardware encoder (h264_vaapi)",
+        "log.reason.no_screen": "There was no picture from the screen. It may have been off, or not in game mode",
+        "log.reason.driver": "This device's graphics driver does not give the information needed",
+        "log.reason.gstreamer": "This system has no GStreamer for Python",
+        "log.reason.buffers": "The screen could not be read directly on the GPU",
+        "log.reason.format": "The screen changed to a format that cannot be read directly",
+        "log.reason.screen": "The screen's format or size changed",
+        "log.reason.space": "There was no free space left",
+        "log.reason.unknown": "Not in the log",
+        "log.recovered.note": "An interrupted recording was recovered",
+        "log.recover_failed.note": "An interrupted recording could not be recovered. It can be deleted in the recordings list",
+        "log.transfer_failed": "Could not be copied or moved",
+        "log.unknown": "An unexpected error occurred",
         "err.start_failed": "Could not start recording",
         "err.kms_no_frames": "KMS capture got no picture from this display. Try PipeWire.",
         "err.capture_stopped": "Recording stopped unexpectedly. The part captured so far was saved.",
+        "err.slept": "Sleep ended the recording. The part before it was saved.",
         "err.save_failed": "Could not save the recording",
         "err.output_missing": "The save folder's drive was not found. Check that it is connected",
         "err.drive_removed": "The save folder's drive was disconnected, so recording stopped. Connect it again to save what was recorded",
@@ -700,30 +1072,69 @@ const STRINGS = {
         "status.saving": "저장하는 중…",
         "action.start": "녹화 시작",
         "close_on_start": "녹화 시작 시 메뉴 닫기",
+        "sounds": "녹화 효과음",
+        "sounds.note": "녹화를 시작하고 끝낼 때 소리를 냅니다. 시작 소리는 영상에 담길 수 있습니다",
+        "shortcut": "녹화 단축키",
+        "shortcut.note": "버튼 두 개로 녹화를 시작하고 중지합니다. 누른 버튼은 게임에도 전달되니 게임에서 쓰지 않는 조합을 고르세요",
+        "shortcut.title": "녹화 단축키",
+        "shortcut.first": "버튼 1",
+        "shortcut.second": "버튼 2",
+        "shortcut.press": "눌러서 지정",
+        "shortcut.waiting": "입력 대기 중…",
+        "shortcut.two": "버튼 두 개를 함께 눌렀다 떼세요",
+        "shortcut.save": "저장",
+        "shortcut.cancel": "취소",
+        "shortcut.steam": "Steam 단축키와 중복됩니다: {use}",
+        "shortcut.steam.quit": "길게 누르면 게임 강제 종료",
+        "shortcut.steam.keyboard": "키보드 열기",
+        "shortcut.steam.record": "Steam 녹화 시작/중지",
+        "shortcut.steam.marker": "Steam 녹화에 마커 추가",
+        "shortcut.steam.clip": "Steam 녹화 클립 저장",
+        "shortcut.steam.screenshot": "스크린샷",
+        "shortcut.steam.magnifier": "돋보기",
+        "shortcut.steam.reader": "화면 낭독기 켜기/끄기",
+        "shortcut.steam.click": "마우스 클릭",
+        "shortcut.steam.key": "키보드 키 입력",
+        "shortcut.warn.title": "Steam 녹화와 겹치는 단축키",
+        "shortcut.warn": "{buttons} 조합은 Steam 게임 녹화의 단축키이기도 해서 두 녹화가 함께 시작될 수 있습니다. 여기서 쓰려면 Steam 설정에서 게임 녹화를 꺼 주세요",
+        "shortcut.warn.open": "게임 녹화 설정 열기",
+        "shortcut.warn.ignore": "무시",
+        "button.up": "방향 ↑",
+        "button.down": "방향 ↓",
+        "button.left": "방향 ←",
+        "button.right": "방향 →",
+        "button.menu": "메뉴 (☰)",
+        "button.view": "보기 (⧉)",
+        "button.qam": "빠른 액세스 (⋯)",
         "action.stop": "중지하고 저장",
-        "section.settings": "설정",
-        "section.saved": "저장 위치",
+        "tab.display": "화면",
+        "tab.audio": "오디오",
+        "tab.options": "설정",
+        "tab.tools": "도구",
+        "tab.saved": "저장",
         "method": "캡처 방식",
         "method.kms": "KMS",
         "method.pw": "PipeWire",
-        "method.kms.note": "마우스 커서와 오버레이 포함 화면 전체 녹화\n디스플레이 색상 설정이 녹화에 반영됩니다",
+        "method.kms.note": "마우스 커서와 오버레이 포함 화면 전체 녹화",
         "method.pw.note": "게임, Steam UI, 빠른 메뉴, 알림 녹화",
-        "original.label": "원본 색으로 녹화",
-        "original.note.oled": "녹화 중에만 무라 보정을 끄고 채도를 Native로, 색온도를 기본으로 바꾸며 야간 모드를 끕니다. 그동안 화면 색이 진해지고 패널 얼룩이 보일 수 있습니다",
-        "original.note.oled.plain": "녹화 중에만 무라 보정을 끄고 채도를 Native로, 색온도를 기본으로 바꾸며 야간 모드를 끕니다. 그동안 패널 얼룩이 보일 수 있습니다",
-        "original.note.pale": "녹화 중에만 채도를 Native로, 색온도를 기본으로 바꾸며 야간 모드를 끕니다. 그동안 화면 색이 흐려 보입니다",
-        "original.note.vivid": "녹화 중에만 채도를 Native로, 색온도를 기본으로 바꾸며 야간 모드를 끕니다. 그동안 화면 색이 진해 보입니다",
-        "original.note.plain": "녹화 중에만 채도를 Native로, 색온도를 기본으로 바꾸며 야간 모드를 끕니다",
-        "original.note.pale.srgb": "녹화 중에만 채도를 sRGB로, 색온도를 기본으로 바꾸며 야간 모드를 끕니다. 그동안 화면 색이 흐려 보입니다",
-        "original.note.plain.srgb": "녹화 중에만 채도를 sRGB로, 색온도를 기본으로 바꾸며 야간 모드를 끕니다",
-        "original.note.hdr": "녹화 중에만 HDR 출력의 SDR 색을 원래 색 그대로(채도 0) 맞추고, 색온도를 기본으로 바꾸며 야간 모드를 끕니다. 그동안 화면 색이 흐려 보입니다",
-        "original.note.hdr.plain": "녹화 중에만 HDR 출력의 SDR 색을 원래 색 그대로(채도 0) 맞추고, 색온도를 기본으로 바꾸며 야간 모드를 끕니다",
+        "original.label": "원본 색 유지",
+        "original.auto": "자동",
+        "original.always": "항상",
+        "original.off": "끔",
+        "original.note.auto": "게임을 원본 색으로 녹화합니다. 화면 효과나 크기 조절 때문에 필요할 때만 화면 색이 바뀌며, 그 순간 녹화 색이 잠깐 다를 수 있습니다",
+        "original.note.always": "게임을 항상 원본 색으로 녹화합니다",
+        "original.note.off": "녹화 중에도 화면 색을 바꾸지 않습니다. 게임은 원본 색으로 녹화되지만, 일부 화면 효과나 크기 조절을 쓰는 동안에는 채도나 야간 모드 같은 화면 설정이 녹화에 담깁니다",
+        "original.note.off.composited": "녹화 중에도 화면 색을 바꾸지 않습니다. 채도나 야간 모드 같은 화면 설정이 녹화에 그대로 담깁니다",
+        "original.screen.oled": "대신 녹화하는 동안 화면 색이 진해지고 패널 얼룩이 보일 수 있습니다",
+        "original.screen.oled.plain": "대신 녹화하는 동안 패널 얼룩이 보일 수 있습니다",
+        "original.screen.vivid": "대신 녹화하는 동안 화면 색이 진해 보일 수 있습니다",
+        "original.screen.pale": "대신 녹화하는 동안 화면 색이 흐려 보일 수 있습니다",
         "original.warn.hdr_narrow": "이 모니터는 HDR을 켜면 SDR 화면(HDR이 아닌 게임, Steam UI)이 원본과 다른 색으로 녹화됩니다. 원본 색으로 녹화하려면 HDR을 끄세요",
         "original.warn.hdr_narrow.game": "HDR 게임 화면은 원본 색으로 녹화됩니다. 이 모니터에서는 그 위의 Steam 오버레이와 알림 같은 SDR 화면만 다른 색으로 녹화됩니다",
         "original.warn.open": "HDR 설정 열기",
         "hdr.external": "HDR10 화면",
         "hdr.external_sdr": "HDR10 화면",
-        "quality": "화질",
+        "quality": "녹화 품질",
         "preset_low": "낮음",
         "preset_medium": "중간",
         "preset_default": "높음",
@@ -732,6 +1143,12 @@ const STRINGS = {
         "preset_custom": "직접 설정",
         "bitrate.custom": "비트레이트",
         "bitrate.custom.note": "모든 해상도에서 {rate} Mbps",
+        "audio.codec": "오디오 코덱",
+        "audio.codec.aac": "AAC",
+        "audio.codec.opus": "Opus",
+        "audio.kbps": "비트레이트",
+        "audio.note.aac": "모든 플레이어와 영상 편집 프로그램에서 열립니다",
+        "audio.note.opus": "같은 비트레이트에서 음질이 더 좋지만, 일부 영상 편집 프로그램에서 열리지 않을 수 있습니다",
         "mic": "마이크 녹음",
         "mic.mono": "모노로 녹음",
         "mic.mono.note": "마이크 채널을 하나로 합쳐 양쪽에서 똑같이 들리게 합니다",
@@ -739,6 +1156,10 @@ const STRINGS = {
         "mic.note.mix": "게임 소리와 섞어 한 트랙으로 저장합니다",
         "mic.note.separate": "두 번째 오디오 트랙으로 저장합니다",
         "active": "{width}x{height} · {rate} Mbps",
+        "height": "최대 세로 길이",
+        "height.none": "제한 없음",
+        "height.pixels": "{height}픽셀",
+        "height.note": "가로 길이는 화면 비율에 맞게 자동으로 정해집니다. 화면보다 크게 녹화하지 않습니다",
         "fps": "프레임 레이트",
         "fps.note": "30 FPS는 녹화 부담이 줄어듭니다. 비트레이트는 같습니다",
         "hdr.peak": "HDR 최대 밝기",
@@ -751,10 +1172,13 @@ const STRINGS = {
         "hdr.rgb10.retry.note": "다음 HDR 녹화에서 10비트를 다시 시도하고, 또 실패하면 8비트로 녹화합니다",
         "free": "남은 공간 {gb}GB",
         "last": "최근 녹화",
-        "folder.change": "저장 위치 변경",
+        "folder": "저장 위치",
         "folder.default": "기본 위치로 되돌리기",
+        "folder.unmounted": "마운트 안 됨",
         "folder.fat32": "FAT32: 4GB가 넘는 녹화는 저장되지 않습니다",
         "recordings": "녹화 목록",
+        "recordings.all": "{count}개 · 총 {size}{unit}",
+        "recordings.none": "녹화 없음",
         "recordings.empty": "저장 위치에 녹화가 아직 없습니다",
         "recovering": "복구 중…",
         "recovering.waiting": "복구 대기",
@@ -790,6 +1214,18 @@ const STRINGS = {
         "drive.unmounted": "마운트 안 됨 · {fstype}",
         "drive.mounting": "마운트하는 중…",
         "drive.mount_failed": "이 드라이브를 마운트하지 못했습니다",
+        "remove": "드라이브 안전하게 제거",
+        "remove.body": "제거할 드라이브를 선택하세요",
+        "remove.removing": "제거하는 중…",
+        "remove.wait": "아직 뽑지 마세요. 남은 데이터를 쓰는 중입니다",
+        "remove.games": "{name}에 Steam 게임이 있습니다. 제거하면 다시 연결할 때까지 실행할 수 없습니다",
+        "remove.done": "이제 {name} 드라이브를 뽑아도 됩니다",
+        "remove.failed": "{name} 드라이브를 제거하지 못했습니다",
+        "remove.err.busy": "다른 프로그램이 {name} 드라이브를 쓰고 있습니다. 그 프로그램을 닫은 뒤 다시 시도하세요",
+        "remove.err.recording": "녹화하거나 저장하는 동안에는 드라이브를 제거할 수 없습니다",
+        "remove.err.transfer": "녹화를 복사하거나 이동하는 동안에는 드라이브를 제거할 수 없습니다",
+        "remove.err.gone": "{name} 드라이브는 이미 마운트가 해제되었습니다",
+        "remove.err.failed": "{name} 드라이브를 제거하지 못했습니다. 뽑기 전에 Deck의 전원을 끄세요",
         "transfer.copy.title": "복사 중",
         "transfer.move.title": "이동 중",
         "transfer.copy.done": "복사 완료",
@@ -811,15 +1247,61 @@ const STRINGS = {
         "err.transfer_no_space": "그 폴더에 남은 공간이 부족합니다",
         "err.transfer_too_large": "FAT32 드라이브에는 4GB가 넘는 녹화를 복사하거나 이동할 수 없습니다",
         "err.output_invalid": "그 폴더에는 저장할 수 없습니다",
-        "section.tools": "도구",
         "compare": "PipeWire·KMS 비교 녹화",
         "compare.note": "같은 화면을 PipeWire, KMS 순서로 5초씩 녹화합니다. 먼저 이 메뉴를 닫습니다",
         "compare.step": "비교 녹화 {index}/{steps} · {method}",
         "pattern": "색상 테스트 패턴 표시",
         "pattern.note": "Steam 화면 위에 전체 화면으로 표시합니다. 화면을 탭하거나 60초가 지나면 닫힙니다. 게임 실행 중에는 보이지 않습니다",
+        "tools": "도구 탭 표시",
+        "tools.note": "색상 테스트 패턴, 비교 녹화, 로그 보기를 사용할 수 있습니다",
+        "log": "로그 보기",
+        "log.note": "최근 녹화의 방식과 결과, 문제를 확인합니다",
+        "log.empty": "아직 녹화 기록이 없습니다",
+        "log.empty.problems": "문제가 없습니다",
+        "log.problems": "문제만 보기",
+        "log.all": "모두 보기",
+        "log.kept": "최근 기록만 보관됩니다",
+        "log.now.usual": "마지막 녹화는 기본 방식으로 녹화되었습니다",
+        "log.now.fallback": "마지막 녹화는 예비 방식으로 녹화되었습니다",
+        "log.today": "오늘",
+        "log.yesterday": "어제",
+        "log.saved": "저장됨",
+        "log.fallback": "예비 방식으로 녹화됨",
+        "log.switched": "도중에 예비 방식으로 바뀜",
+        "log.partly": "문제가 있었지만 저장됨",
+        "log.failed": "저장되지 않음",
+        "log.start": "시작 실패",
+        "log.recording": "녹화 중",
+        "log.open": "종료 기록 없음",
+        "log.recovered": "복구됨",
+        "log.recover_failed": "복구 실패",
+        "log.problem": "문제 발생",
+        "log.reason": "이유: {reason}",
+        "log.detail": "오류 내용: {detail}",
+        "log.way.gst": "CPU를 평소보다 더 많이 사용합니다",
+        "log.way.ffmpeg": "게임 성능이 평소보다 더 떨어질 수 있습니다",
+        "log.way.composited": "게임 성능이 평소보다 더 떨어질 수 있습니다",
+        "log.way.ffmpeg_hdr": "게임 성능이 평소보다 더 떨어질 수 있고, CPU도 더 많이 사용합니다",
+        "log.way.switched": "바뀐 뒤로 게임 성능이 평소보다 더 떨어졌을 수 있습니다",
+        "log.reason.off": "zerocopy-off 파일로 예비 방식을 선택했습니다",
+        "log.reason.ffmpeg": "이 시스템의 FFmpeg 버전을 지원하지 않습니다. 플러그인 업데이트를 확인하세요",
+        "log.reason.encoder": "이 시스템의 FFmpeg에 하드웨어 인코더(h264_vaapi)가 없습니다",
+        "log.reason.no_screen": "화면을 받지 못했습니다. 화면이 꺼졌거나 게임 모드가 아니었을 수 있습니다",
+        "log.reason.driver": "이 기기의 그래픽 드라이버가 필요한 정보를 제공하지 않습니다",
+        "log.reason.gstreamer": "이 시스템에 Python용 GStreamer가 없습니다",
+        "log.reason.buffers": "화면을 GPU에서 바로 읽지 못했습니다",
+        "log.reason.format": "화면이 바로 읽을 수 없는 형식으로 바뀌었습니다",
+        "log.reason.screen": "화면의 형식이나 크기가 바뀌었습니다",
+        "log.reason.space": "저장 공간이 부족합니다",
+        "log.reason.unknown": "로그에 남아 있지 않습니다",
+        "log.recovered.note": "중단된 녹화를 복구했습니다",
+        "log.recover_failed.note": "중단된 녹화를 복구하지 못했습니다. 녹화 목록에서 삭제할 수 있습니다",
+        "log.transfer_failed": "복사하거나 이동하지 못했습니다",
+        "log.unknown": "예상하지 못한 오류가 발생했습니다",
         "err.start_failed": "녹화를 시작하지 못했습니다",
         "err.kms_no_frames": "KMS 캡처가 이 화면의 영상을 받지 못했습니다. PipeWire로 녹화해 보세요.",
         "err.capture_stopped": "녹화가 예기치 않게 중단되었습니다. 그때까지 녹화된 부분은 저장했습니다.",
+        "err.slept": "절전으로 녹화를 마쳤습니다. 절전 전까지 녹화된 부분은 저장했습니다.",
         "err.save_failed": "녹화를 저장하지 못했습니다",
         "err.output_missing": "저장 위치 드라이브를 찾을 수 없습니다. 연결되어 있는지 확인하세요",
         "err.drive_removed": "저장 위치 드라이브 연결이 끊겨 녹화가 중단되었습니다. 다시 연결하면 그때까지 녹화된 부분을 저장합니다",
@@ -865,6 +1347,36 @@ function t(key, values) {
 // The Quick Access title class casts a dark 12 px shadow (for the panel header);
 // in a modal it darkened whatever sat under the title.
 const MODAL_TITLE = { marginBottom: "12px", boxShadow: "none" };
+// A camera's shutter: the plugin's icon in Decky's list, and the record button's with
+// a red dot.
+const SOLID = { fill: "currentColor", stroke: "none" };
+const shutter = (dot = "currentColor") => [["circle", { cx: 12, cy: 12, r: 9.5 }], ["circle", { cx: 12, cy: 12, r: 5.6, ...SOLID, fill: dot }]];
+// An icon drawn in lines in the text's color, on a 24 px square, from [tag, props] pairs.
+function LineIcon({ shapes, size = 20 }) {
+    return h("svg", { viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none" } }, shapes.map(([shape, props], key) => h(shape, { key, ...props })));
+}
+const NAMED = ["up", "down", "left", "right", "menu", "view", "qam"];
+const buttonLabel = (name) => (NAMED.includes(name) ? t(`button.${name}`) : name.toUpperCase());
+// Steam's own pictures of the Deck's buttons: white shapes with the sign cut out. Used
+// as a mask, so that they take the text's color, dark on a focused button. The wide
+// ones fill less of their square: drawn larger, they are about as tall as the rest.
+const WIDE = { steam: "sd_button_steam", qam: "sd_button_aux", menu: "sd_button_menu", view: "sd_button_view" };
+const glyphFile = (name) => WIDE[name]
+    ?? (/^[lr]3$/.test(name) ? `shared_${name[0]}stick_click`
+        : /^[lr]\d$/.test(name) ? `sd_${name}`
+            : name.length === 1 ? `shared_button_${name}` : `shared_dpad_${name}`);
+function ButtonGlyph({ name }) {
+    const [missing, setMissing] = SP_REACT.useState(false);
+    if (missing)
+        return h("span", null, buttonLabel(name));
+    const url = `https://steamloopback.host/steaminputglyphs/${glyphFile(name)}.svg`;
+    const size = name === "steam" ? "50px" : WIDE[name] ? "44px" : "20px";
+    return h("span", {
+        role: "img",
+        "aria-label": buttonLabel(name),
+        style: { display: "block", width: size, height: "20px", flexShrink: 0, background: "currentColor", WebkitMask: `url(${url}) center / ${size} ${size} no-repeat` },
+    }, h("img", { src: url, alt: "", style: { display: "none" }, onError: () => setMissing(true) }));
+}
 
 // Layer 5: where focus and scrolling go in the panel as it is rebuilt, and the
 // echoed button presses it drops. The Steam behaviour this leans on is listed in
@@ -884,6 +1396,8 @@ const SCROLL_EDGE_ATTR = "data-screen-recorder-scroll";
 // scroller, so the pinned block reaches up to the scroller's top edge (padding
 // as tall as its resting offset, the same amount of negative margin) and covers
 // what scrolls behind the title too.
+const PANEL_BACKGROUND = "rgb(14, 20, 27)";
+const PINNED_SHADOW = "0 6px 8px -6px rgba(0, 0, 0, 0.6)";
 function pinnedTopStyle(offset) {
     return {
         position: "sticky",
@@ -891,16 +1405,16 @@ function pinnedTopStyle(offset) {
         zIndex: 3,
         paddingTop: `${offset}px`,
         marginTop: `${-offset}px`,
-        background: "rgb(14, 20, 27)",
-        boxShadow: "0 6px 8px -6px rgba(0, 0, 0, 0.6)",
+        background: PANEL_BACKGROUND,
+        boxShadow: PINNED_SHADOW,
     };
 }
-// The element that scrolls the Quick Access panel.
-function findScroller(element) {
+// The element that scrolls the Quick Access panel; also while all of it fits (any).
+function findScroller(element, any = false) {
     const view = element?.ownerDocument?.defaultView;
     for (let node = element?.parentElement; node && view; node = node.parentElement) {
         const overflow = view.getComputedStyle(node).overflowY;
-        if ((overflow === "auto" || overflow === "scroll") && node.scrollHeight > node.clientHeight)
+        if ((overflow === "auto" || overflow === "scroll") && (any || node.scrollHeight > node.clientHeight))
             return node;
     }
     return null;
@@ -958,6 +1472,18 @@ function TopGroup(...children) {
         scrollIntoViewWhenChildFocused: "force",
         fnScrollIntoViewHandler: () => {
             findScroller(topGroupElement)?.scrollTo({ top: 0, behavior: "smooth" });
+            return true;
+        },
+    }, ...children));
+}
+// The tabs while they are pinned: focus there shows them pinned, with the start of
+// their page under them (scrollUp), and not the top of the panel.
+function PinnedGroup(scrollUp, ...children) {
+    return h("div", { [SCROLL_EDGE_ATTR]: "top" }, h(DFL.Focusable, {
+        "flow-children": "column",
+        scrollIntoViewWhenChildFocused: "force",
+        fnScrollIntoViewHandler: () => {
+            scrollUp();
             return true;
         },
     }, ...children));
@@ -1106,6 +1632,81 @@ function Slot({ id, menu, children }) {
     return h("div", { ref: (element) => { slotElements[id] = element; }, onClickCapture }, children);
 }
 
+// Layer 6: the log, as the backend tells it (read_log in main.py): how recent recordings
+// were made and what went wrong, in words rather than the log file's lines.
+
+const GOOD_COLOR = "#8bc34a";
+const CSS = `
+.sr-log { box-sizing: border-box; padding: 10px 12px; margin-bottom: 8px; border-radius: 4px; background: rgba(255, 255, 255, 0.05); border-left: 3px solid transparent; }
+.sr-log.gpfocus { background: rgba(255, 255, 255, 0.1); }`;
+// Why, in words: the log's own only where they say something not known here.
+function reasonLines(reason) {
+    if (reason?.code)
+        return [t("log.reason", { reason: t(`log.reason.${reason.code}`) })];
+    return reason?.detail ? [t("log.detail", { detail: reason.detail })] : [];
+}
+// What a card says: the state and its color, the lines under it, and whether it is one of
+// the problems. running: the newest recording has not ended yet.
+function describe(entry, running = false) {
+    const card = (state, color, lines = []) => ({ state: t(`log.${state}`), color, lines, problem: color !== GOOD_COLOR });
+    if (entry.kind === "start")
+        return card("start", ERROR_COLOR, [...(entry.code === "start_failed" ? [] : [t(`err.${entry.code}`)]), ...reasonLines(entry.reason)]);
+    if (entry.kind === "recovered")
+        return card("recovered", GOOD_COLOR, [t("log.recovered.note")]);
+    if (entry.kind === "recover_failed")
+        return card("recover_failed", ERROR_COLOR, [t("log.recover_failed.note")]);
+    if (entry.kind === "transfer")
+        return card("problem", ERROR_COLOR, [t("log.transfer_failed")]);
+    if (entry.kind === "problem") {
+        return card("problem", ERROR_COLOR, entry.code === "mount_failed" ? [t("drive.mount_failed")]
+            : entry.code ? [t(`err.${entry.code}`)] : [t("log.unknown"), t("log.detail", { detail: entry.detail })]);
+    }
+    const { fallback, problems } = entry;
+    const lines = problems.flatMap((problem) => [t(`err.${problem.code}`), ...reasonLines(problem.reason)]);
+    if (fallback) {
+        const why = reasonLines(fallback.reason);
+        lines.push(t(`log.way.${fallback.way}`), ...(why.length ? why : [t("log.reason", { reason: t("log.reason.unknown") })]));
+    }
+    if (entry.result === "failed")
+        return card("failed", ERROR_COLOR, lines);
+    if (entry.result === "open" && !running)
+        return card("open", WARN_COLOR, lines);
+    if (fallback)
+        return card(fallback.way === "switched" ? "switched" : "fallback", WARN_COLOR, lines);
+    if (entry.result === "open")
+        return { ...card("recording", problems.length ? WARN_COLOR : IDLE_COLOR, lines), problem: !!problems.length };
+    // Sleep ends a recording as it should.
+    if (problems.some((problem) => problem.code !== "slept"))
+        return card("partly", WARN_COLOR, lines);
+    return card("saved", GOOD_COLOR, lines);
+}
+function Card({ entry, shown }) {
+    const { day, clock } = logTime(entry.time, new Date());
+    const when = `${["today", "yesterday"].includes(day) ? t(`log.${day}`) : day} ${clock}`;
+    const recording = entry.kind === "recording";
+    const about = recording ? [`${entry.width}×${entry.height}`, `${entry.fps} FPS`,
+        entry.hdr && entry.hdr !== "external_sdr" ? "HDR → SDR" : "SDR", durationLabel(entry.seconds)].filter(Boolean).join(" · ") : "";
+    return h(DFL.Focusable, { className: "sr-log", focusable: true, style: { borderLeftColor: shown.color } }, h("div", { style: { display: "flex", justifyContent: "space-between", gap: "12px", fontSize: "14px", lineHeight: "20px" } }, h("div", { style: { color: "#fff" } }, when + (recording ? ` · ${t(`method.${entry.method}`)}` : "")), h("div", { style: { color: shown.color, textAlign: "right" } }, shown.state)), about ? h("div", { style: NOTE }, about) : null, entry.file ? h("div", { style: { ...FILE_NAME, color: NOTE.color } }, entry.file) : null, ...shown.lines.map((line, key) => h("div", { key, style: { ...NOTE, color: "#dcdedf", marginTop: key ? 0 : "4px", overflowWrap: "anywhere" } }, line)));
+}
+function LogModal({ data, closeModal }) {
+    SP_REACT.useEffect(markModalShown, []);
+    const [problems, setProblems] = SP_REACT.useState(false);
+    const entries = data?.entries ?? [];
+    const newest = entries.find((entry) => entry.kind === "recording");
+    const cards = entries.map((entry, key) => ({ key, entry, shown: describe(entry, data.recording && entry === newest) }));
+    const left = problems ? cards.filter((card) => card.shown.problem) : cards;
+    return h(DFL.ModalRoot, { closeModal }, h("style", null, CSS), h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginBottom: "8px" } }, h("div", { className: DFL.staticClasses.Title, style: { ...MODAL_TITLE, marginBottom: 0, paddingLeft: 0 } }, t("log")), entries.length ? h(DFL.Focusable, null, h(DFL.DialogButton, {
+        style: { width: "auto", minWidth: "120px", height: "36px", minHeight: 0, padding: "0 14px" },
+        onClick: () => setProblems(!problems),
+    }, t(problems ? "log.all" : "log.problems"))) : null), newest ? h("div", { style: { ...NOTE, marginBottom: "10px", color: newest.fallback ? WARN_COLOR : NOTE.color } }, t(newest.fallback ? "log.now.fallback" : "log.now.usual")) : null, left.length ? null : h("div", { style: NOTE }, t(entries.length ? "log.empty.problems" : "log.empty")), ...left.map(({ key, entry, shown }) => h(Card, { key, entry, shown })), left.length ? h("div", { style: NOTE }, t("log.kept")) : null);
+}
+function openLog() {
+    getLog().then((data) => {
+        guardOpenEcho();
+        DFL.showModal(h(LogModal, { data }));
+    }).catch(() => { });
+}
+
 // Layer 6: the player, the delete confirmation, and copying or moving recordings.
 // Recording list and player. The backend serves the files on 127.0.0.1 (Steam's
 // pages cannot open local files); Steam's browser engine plays the H.264/AAC MP4s.
@@ -1128,8 +1729,20 @@ const gb = (bytes) => (bytes / 1024 ** 3).toFixed(1);
 // USB drive, whose top is hard to find by browsing from the home folder. Game
 // mode mounts only ext4 ones; the others (exFAT and the like) are mounted here
 // when picked.
+const DRIVES_WIDTH = 500;
+// A drive as a button: what it is at the left, cut short where long, side at the right.
+function DriveButton({ drive, side, disabled, onClick }) {
+    return h(DFL.DialogButton, {
+        style: { display: "flex", justifyContent: "space-between", gap: "12px", marginBottom: "8px" },
+        disabled,
+        onClick,
+    }, h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, drive.kind ? `${t(`drive.${drive.kind}`)} · ${drive.name}` : t("drive.internal")), side ? h("span", { style: { color: "#8b929a", flexShrink: 0, whiteSpace: "nowrap" } }, side) : null);
+}
+const freeSpace = (bytes) => (bytes !== null && bytes !== undefined ? t("free", { gb: gb(bytes) }) : "");
 function DriveModal({ drives, onPick, closeModal }) {
     SP_REACT.useEffect(markModalShown, []);
+    const title = SP_REACT.useRef(null);
+    SP_REACT.useLayoutEffect(() => narrowDialog(title.current, DRIVES_WIDTH), []);
     const [mounting, setMounting] = SP_REACT.useState("");
     const [notice, setNotice] = SP_REACT.useState("");
     const choose = (start) => {
@@ -1148,14 +1761,9 @@ function DriveModal({ drives, onPick, closeModal }) {
                 setNotice(t("drive.mount_failed"));
         }).catch(() => setNotice(t("drive.mount_failed"))).finally(() => setMounting(""));
     };
-    const button = (label, side, onClick) => h(DFL.DialogButton, {
-        style: { display: "flex", justifyContent: "space-between", gap: "12px", marginBottom: "8px" },
-        disabled: !!mounting,
-        onClick,
-    }, h("span", null, label), side ? h("span", { style: { color: "#8b929a" } }, side) : null);
-    const free = (bytes) => (bytes !== null && bytes !== undefined ? t("free", { gb: gb(bytes) }) : "");
+    const button = (drive, side, onClick) => h(DriveButton, { drive, side, disabled: !!mounting, onClick });
     const unmounted = drives.unmounted ?? [];
-    return h(DFL.ModalRoot, { closeModal }, h("div", { className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("drive.title")), h(DFL.Focusable, { "flow-children": "column" }, button(t("drive.internal"), free(drives.internal?.free), () => choose(drives.internal?.start)), ...(drives.drives ?? []).map((drive) => button(`${t(`drive.${drive.kind}`)} · ${drive.name}`, free(drive.free), () => choose(drive.start))), ...unmounted.map((drive) => button(`${t(`drive.${drive.kind}`)} · ${drive.name}`, mounting === drive.device ? t("drive.mounting") : t("drive.unmounted", { fstype: FSTYPE_NAMES[drive.fstype] ?? String(drive.fstype).toUpperCase() }), () => mount(drive)))), notice ? h("div", { style: { ...NOTE, color: ERROR_COLOR } }, notice)
+    return h(DFL.ModalRoot, { closeModal }, h("div", { ref: title, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("drive.title")), h(DFL.Focusable, { "flow-children": "column" }, button({}, freeSpace(drives.internal?.free), () => choose(drives.internal?.start)), ...(drives.drives ?? []).map((drive) => button(drive, freeSpace(drive.free), () => choose(drive.start))), ...unmounted.map((drive) => button(drive, mounting === drive.device ? t("drive.mounting") : t("drive.unmounted", { fstype: FSTYPE_NAMES[drive.fstype] ?? String(drive.fstype).toUpperCase() }), () => mount(drive)))), notice ? h("div", { style: { ...NOTE, color: ERROR_COLOR } }, notice)
         : drives.drives?.length || unmounted.length ? null : h("div", { style: NOTE }, t("drive.none")));
 }
 // Asks for the drive, then opens Decky's folder picker on it: on the last folder
@@ -1179,6 +1787,53 @@ function pickFolder(start) {
         }), undefined, { fnOnClose: () => { if (!picked)
                 resolve(null); } });
     })).catch(() => null);
+}
+// Safely removing a card or USB drive: pressing it here does, so a drive is always
+// named before it goes. Closed meanwhile, a toast tells how it ended.
+function RemoveModal({ drives, closeModal }) {
+    SP_REACT.useEffect(markModalShown, []);
+    const title = SP_REACT.useRef(null);
+    SP_REACT.useLayoutEffect(() => narrowDialog(title.current, DRIVES_WIDTH), []);
+    const shown = SP_REACT.useRef(true);
+    SP_REACT.useEffect(() => () => { shown.current = false; }, []);
+    const [removing, setRemoving] = SP_REACT.useState("");
+    const [removed, setRemoved] = SP_REACT.useState("");
+    const [error, setError] = SP_REACT.useState("");
+    const remove = (drive) => {
+        if (removing)
+            return;
+        setRemoving(drive.disk);
+        setError("");
+        removeDrive(drive.disk).then((result) => result?.error ?? "", () => "failed").then((code) => {
+            const name = drive.name;
+            if (!shown.current) {
+                toaster?.toast?.({ title: t("remove"), body: t(code ? "remove.failed" : "remove.done", { name }) });
+            }
+            else if (code) {
+                setRemoving("");
+                setError(t(`remove.err.${code}`, { name }));
+            }
+            else {
+                setRemoving("");
+                setRemoved(name);
+            }
+        });
+    };
+    const note = (color, text) => h("div", { style: color ? { ...NOTE, color } : NOTE }, text);
+    const games = drives.filter((drive) => drive.games);
+    return h(DFL.ModalRoot, { closeModal }, h("div", { ref: title, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("remove")), removed ? h(DFL.Focusable, { key: "removed", "flow-children": "column" }, h("div", { style: { margin: "4px 0 16px" } }, t("remove.done", { name: removed })), h(DFL.DialogButton, { autoFocus: true, onClick: () => closeModal?.() }, t("ok")))
+        : h(DFL.Focusable, { key: "drives", "flow-children": "column" }, h("div", { style: { ...NOTE, marginBottom: "8px" } }, t(removing ? "remove.wait" : "remove.body")), ...drives.map((drive) => h(DriveButton, {
+            key: drive.disk, drive, disabled: !!removing,
+            side: removing === drive.disk ? t("remove.removing") : freeSpace(drive.free),
+            onClick: () => remove(drive),
+        })), ...games.map((drive) => note(WARN_COLOR, t("remove.games", { name: drive.name }))), error ? note(ERROR_COLOR, error) : null, drives.length ? null : note(undefined, t("drive.none"))));
+}
+// Resolves once the drives are listed and the modal is up; onClose as it closes.
+function openRemoveDrive(onClose) {
+    return removableDrives().then((drives) => {
+        guardOpenEcho();
+        DFL.showModal(h(RemoveModal, { drives: drives ?? [] }), undefined, { fnOnClose: onClose });
+    }).catch(() => { });
 }
 // Picks a folder and copies or moves names there in the background, showing
 // its progress. Resolves with the job's id and "" when it started, why it did
@@ -1472,9 +2127,10 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
     // (35.33 px with its 20 and 16 px text), so the dialog ran a fraction of a pixel
     // past the scroller, which then moved it on each focus change and touch drag.
     SP_REACT.useLayoutEffect(() => {
-        const fit = fitPlayerDialog(holder.current, (dialog) => dialog.offsetHeight - slot.current.offsetHeight + 1);
-        if (fit?.box > 0)
-            setBoxMax(fit.box);
+        const show = (box) => { if (box > 0)
+            setBoxMax(box); };
+        const fit = fitPlayerDialog(holder.current, (dialog) => dialog.offsetHeight - slot.current.offsetHeight + 1, show);
+        show(fit?.box ?? 0);
         return fit?.restore;
     }, []);
     SP_REACT.useLayoutEffect(() => {
@@ -1709,13 +2365,15 @@ function RecordingsModal({ data, closeModal }) {
                 .catch(() => { }),
         }));
     };
-    // A page at a time; the player still gets every recording.
+    // A page at a time, in whole rows; the player still gets every recording.
+    const [columns, setColumns] = SP_REACT.useState(ALBUM_COLUMNS);
+    const size = pageSize(columns);
     const [page, setPage] = SP_REACT.useState(0);
-    const pages = pageCount(items.length);
-    const current = clampPage(page, items.length);
-    const shown = items.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE);
+    const pages = pageCount(items.length, size);
+    const current = clampPage(page, items.length, size);
+    const shown = items.slice(current * size, (current + 1) * size);
     // Steam keeps focus and the scroll where they were on the new page.
-    const turnPage = (by) => setPage(clampPage(current + by, items.length));
+    const turnPage = (by) => setPage(clampPage(current + by, items.length, size));
     const onButtonDown = (event) => {
         const button = event?.detail?.button;
         if (button === DFL.GamepadButton.BUMPER_LEFT)
@@ -1765,12 +2423,11 @@ function RecordingsModal({ data, closeModal }) {
     }, [moved]);
     SP_REACT.useEffect(markModalShown, []);
     const title = SP_REACT.useRef(null);
-    const [columns, setColumns] = SP_REACT.useState(ALBUM_COLUMNS);
     // As wide as the player, then as many columns as fit cards of Deck's size.
     SP_REACT.useLayoutEffect(() => {
-        const fit = fitPlayerDialog(title.current);
-        const width = title.current.offsetWidth;
-        setColumns(albumColumns(width));
+        const count = () => setColumns(albumColumns(title.current.offsetWidth));
+        const fit = fitPlayerDialog(title.current, undefined, count);
+        count();
         return fit?.restore;
     }, []);
     // Rows of cards, so up/down and left/right move like a grid.
@@ -1804,6 +2461,245 @@ function RecordingsModal({ data, closeModal }) {
         onCancelButton: onCancel,
         onButtonDown,
     }, h(DFL.DialogButton, { style: ACTION_BUTTON, disabled: current === 0, onClick: () => turnPage(-1) }, t("page.prev")), h("div", { style: { ...NOTE, fontVariantNumeric: "tabular-nums" } }, t("page.count", { page: current + 1, pages })), h(DFL.DialogButton, { style: ACTION_BUTTON, disabled: current === pages - 1, onClick: () => turnPage(1) }, t("page.next"))) : null);
+}
+
+// Layer 6: choosing the recording shortcut, two of the Deck's buttons.
+
+const shortcutLabel = (buttons) => buttons.map(buttonLabel).join(" + ");
+const shortcutGlyphs = (buttons) => h("span", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" } }, h(ButtonGlyph, { key: buttons[0], name: buttons[0] }), "+", h(ButtonGlyph, { key: buttons[1], name: buttons[1] }));
+// What Steam does with STEAM and each button, where it is left as it comes.
+const STEAM_USES = {
+    a: "record", b: "quit", x: "keyboard", y: "marker", r1: "screenshot", l1: "magnifier", view: "reader",
+    l2: "click", r2: "click", up: "clip", down: "key", left: "key", right: "key",
+};
+function steamUse(buttons) {
+    return buttons.includes("steam") ? STEAM_USES[buttons.find((name) => name !== "steam") ?? ""] ?? "" : "";
+}
+// Two lists of pictures, and a button that keeps its width as its text changes.
+const MODAL_WIDTH = 420;
+const PRESS_BUTTON = { flex: "0 0 112px", minWidth: 0, padding: "10px 0", whiteSpace: "nowrap" };
+const ROW = { display: "flex", gap: "8px" };
+// After the buttons are let go the page still hears of it for a moment.
+const RELEASE_ECHO_MS = 300;
+function ShortcutModal({ buttons, chosen, onSaved, closeModal }) {
+    SP_REACT.useEffect(markModalShown, []);
+    const [pair, setPair] = SP_REACT.useState(chosen);
+    const [pressing, setPressing] = SP_REACT.useState(false);
+    const [notice, setNotice] = SP_REACT.useState("");
+    const element = SP_REACT.useRef(null);
+    const gone = SP_REACT.useRef(false);
+    SP_REACT.useLayoutEffect(() => narrowDialog(element.current, MODAL_WIDTH), []);
+    SP_REACT.useEffect(() => () => {
+        gone.current = true;
+        cancelShortcutCapture().catch(() => { });
+    }, []);
+    const press = () => {
+        if (pressing)
+            return;
+        setPressing(true);
+        setNotice("");
+        // The buttons are only to be heard here, not to work in the modal.
+        const page = element.current?.ownerDocument;
+        const release = page ? holdGamepad(page) : () => { };
+        captureShortcut().then((result) => {
+            if (gone.current)
+                return;
+            if (result?.buttons?.length === 2)
+                setPair(result.buttons);
+            else
+                setNotice(t("shortcut.two"));
+        }).catch(() => { }).finally(() => {
+            setTimeout(release, RELEASE_ECHO_MS);
+            if (!gone.current)
+                setPressing(false);
+        });
+    };
+    const save = () => setShortcutButtons(pair).then((state) => {
+        onSaved(state);
+        closeModal?.();
+    }).catch(() => { });
+    const confirm = () => {
+        if (pressing)
+            return;
+        if (steamUse(pair) !== "record" || steamRecordingOff()) {
+            save();
+            return;
+        }
+        guardOpenEcho();
+        DFL.showModal(h(GuardedConfirmModal, {
+            strTitle: t("shortcut.warn.title"),
+            strDescription: t("shortcut.warn", { buttons: shortcutLabel(pair) }),
+            strOKButtonText: t("shortcut.warn.open"),
+            strMiddleButtonText: t("shortcut.warn.ignore"),
+            onOK: () => save().then(openSteamRecordingSettings),
+            onMiddleButton: save,
+        }));
+    };
+    // The other list's button is not offered: the two differ.
+    const list = (index, label) => h("div", { style: { flex: 1, minWidth: 0 } }, h(DFL.Dropdown, {
+        menuLabel: t(label),
+        rgOptions: buttons.filter((name) => name !== pair[1 - index]).map((data) => ({ data, label: h(ButtonGlyph, { key: data, name: data }) })),
+        selectedOption: pair[index],
+        disabled: pressing,
+        onChange: (option) => setPair((last) => last.map((name, at) => (at === index ? option.data : name))),
+    }));
+    const use = steamUse(pair);
+    const button = (label, onClick, style = { flex: 1, minWidth: 0 }) => h(DFL.DialogButton, { style, onClick }, label);
+    return h(DFL.ModalRoot, { closeModal }, h("div", { ref: element, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("shortcut.title")), h(DFL.Focusable, { "flow-children": "row", style: { ...ROW, alignItems: "center" } }, list(0, "shortcut.first"), "+", list(1, "shortcut.second"), button(t(pressing ? "shortcut.waiting" : "shortcut.press"), press, PRESS_BUTTON)), h("div", { style: { ...NOTE, minHeight: "32px", margin: "12px 0", color: !pressing && (notice || use) ? WARN_COLOR : NOTE.color } }, pressing ? t("shortcut.two") : notice || (use ? t("shortcut.steam", { use: t(`shortcut.steam.${use}`) }) : "")), h(DFL.Focusable, { "flow-children": "row", style: ROW }, button(t("shortcut.save"), confirm), button(t("shortcut.cancel"), () => closeModal?.())));
+}
+function openShortcut(s, onSaved) {
+    guardOpenEcho();
+    DFL.showModal(h(ShortcutModal, { buttons: s.buttons, chosen: s.prefs.shortcut_buttons, onSaved }));
+}
+
+// Layer 6: the panel's tabs, under the record button.
+
+const TABS = ["display", "audio", "options", "tools", "saved"];
+// The tools only where they are asked for.
+const shownTabs = (tools) => TABS.filter((id) => id !== "tools" || tools);
+// Six teeth, the same from every side: at 10.3 from the middle, with 7.4 between them.
+const GEAR = "M9.47 5.05L9.68 1.96L14.32 1.96L14.53 5.05A7.4 7.4 0 0 1 16.76 6.33L19.53 4.98L21.85 8.99L19.29 10.72A7.4 7.4 0 0 1 19.29 13.28L21.85 15.01L19.53 19.02L16.76 17.67"
+    + "A7.4 7.4 0 0 1 14.53 18.95L14.32 22.04L9.68 22.04L9.47 18.95A7.4 7.4 0 0 1 7.24 17.67L4.47 19.02L2.15 15.01L4.71 13.28A7.4 7.4 0 0 1 4.71 10.72L2.15 8.99L4.47 4.98L7.24 6.33A7.4 7.4 0 0 1 9.47 5.05z";
+// For LineIcon.
+const ICONS = {
+    display: [["rect", { x: 2.5, y: 4, width: 19, height: 13, rx: 2 }], ["path", { d: "M8 21h8M12 17v4" }]],
+    audio: [["path", { d: "M3.5 9.5h3.5L11.5 5.5v13l-4.5-4H3.5z" }], ["path", { d: "M15.5 9a4.2 4.2 0 0 1 0 6" }], ["path", { d: "M18.5 6a8.5 8.5 0 0 1 0 12" }]],
+    options: [["path", { d: GEAR }], ["circle", { cx: 12, cy: 12, r: 3 }]],
+    tools: [["path", { d: "M20.5 7.5a5.2 5.2 0 0 1-6.8 5.9L7 20.1a2.2 2.2 0 0 1-3.1-3.1l6.7-6.7a5.2 5.2 0 0 1 5.9-6.8l-2.9 2.9.6 3.4 3.4.6z" }]],
+    saved: [["path", { d: "M21.5 18a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4.6l2.2 3h8.2a2 2 0 0 1 2 2z" }]],
+};
+// No rounded corners: at Deck's 1.5 scale some of their half-clear pixels stayed on
+// screen where the focus had been.
+const STYLE = `
+.sr-tabs { display: flex; gap: 2px; margin: -12px 16px 4px; border-bottom: 1px solid rgba(255, 255, 255, 0.12); }
+.sr-tab { flex: 1 1 0; min-width: 0; box-sizing: border-box; padding: 7px 0 5px; display: flex; flex-direction: column; align-items: center; gap: 4px;
+    color: #8b929a; border-bottom: 2px solid transparent; cursor: pointer; }
+.sr-tab-side { flex: 0 0 20px; align-self: center; color: #8b929a; }
+.sr-tab-label { max-width: 100%; font-size: 12px; font-weight: bold; line-height: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sr-tab.sr-tab-on { color: #fff; border-bottom-color: #1a9fff; }
+.sr-tab.gpfocus { color: #0e141b; background: #fff; }
+.sr-tab-page { overflow-x: clip; }
+.sr-tabs-cover { position: absolute; left: 0; right: 0; bottom: 100%; }`;
+// What Steam's own tabs do: the next one's contents come in from its side. Theirs also
+// push the last one's out, for 80 ms; here those are gone at once, so that focus never
+// has both to go to.
+const SLIDE_FROM = "40%";
+const SLIDE = { duration: 320, easing: "cubic-bezier(0, 0, 0.1, 1)" };
+// The tab last shown, across the panel's rebuilds and sessions.
+const TAB_KEY = "screen-recorder.tab";
+function loadTab() {
+    try {
+        // The audio tab was the microphone's before it had the sound's codec too.
+        const saved = (localStorage.getItem(TAB_KEY) ?? "").replace(/^mic$/, "audio");
+        return TABS.includes(saved) ? saved : TABS[0];
+    }
+    catch {
+        return TABS[0];
+    }
+}
+// As the panel shows, Steam puts focus somewhere by place before the control that
+// opened a menu or modal has it back: that is no choice of a tab.
+const FOCUS_GUARD_MS = 300;
+const elements = {};
+// tabs: those that are shown (shownTabs). The first where the one last shown is not.
+function useTab(tabs) {
+    const [last, setTab] = SP_REACT.useState(loadTab);
+    const tab = tabs.includes(last) ? last : tabs[0];
+    const show = (next) => {
+        setTab(next);
+        try {
+            localStorage.setItem(TAB_KEY, next);
+        }
+        catch {
+            // Only a convenience; the first tab shows next time.
+        }
+    };
+    // L1 and R1 anywhere in the panel, heard as Steam's DOM event on its div, as B is
+    // (dropEchoedBack in focus.ts).
+    SP_REACT.useEffect(() => {
+        const panel = panelTop;
+        if (!panel)
+            return undefined;
+        const onButton = (event) => {
+            const step = event.detail?.button === DFL.GamepadButton.BUMPER_LEFT ? -1
+                : event.detail?.button === DFL.GamepadButton.BUMPER_RIGHT ? 1 : 0;
+            if (!step)
+                return;
+            event.stopPropagation();
+            event.preventDefault();
+            const next = tabs[tabs.indexOf(tab) + step];
+            playTabSound(!!next);
+            if (!next || !elements[next])
+                return;
+            // First, as the row focused now may go with its tab.
+            takeSteamFocus(elements[next]);
+            show(next);
+        };
+        panel.addEventListener("vgp_onbuttondown", onButton);
+        return () => panel.removeEventListener("vgp_onbuttondown", onButton);
+    }, [tab, tabs.length]);
+    // The tab shown went (the tools, turned off), and the focus with it. Not as the
+    // panel comes up, where Steam has yet to put it somewhere.
+    const drawn = SP_REACT.useRef(false);
+    SP_REACT.useEffect(() => {
+        if (drawn.current && tab !== last && !panelTop?.ownerDocument?.querySelector(".gpfocus"))
+            takeSteamFocus(elements[tab]);
+        drawn.current = true;
+    }, [tab]);
+    return [tab, show];
+}
+// The shown tab's contents, under the tabs. Only a change of tab moves them, not the
+// panel coming up or back from a menu.
+function TabPage({ tab, children }) {
+    const page = SP_REACT.useRef(null);
+    const last = SP_REACT.useRef(tab);
+    SP_REACT.useLayoutEffect(() => {
+        const step = TABS.indexOf(tab) - TABS.indexOf(last.current);
+        last.current = tab;
+        if (!step)
+            return;
+        page.current?.animate?.([
+            { transform: `translateX(${step > 0 ? "" : "-"}${SLIDE_FROM})`, opacity: 0 },
+            { transform: "none", opacity: 1 },
+        ], SLIDE);
+    }, [tab]);
+    return h("div", { className: "sr-tab-page" }, h("div", { key: tab, ref: page }, children));
+}
+// stickAt: where the row stays as the panel scrolls, under Decky's title; null
+// while recording, when the status card and the stop button stay there instead.
+// stuck: it is there now, over what scrolls up. It then covers the title's
+// place too, which is see-through; where it rests that was the record button's.
+// pin: scrolls them up to where they stay, for focus on them while pinned.
+function TabRow({ tabs, tab, onTab, stickAt = null, stuck = false, rowRef, pin }) {
+    const [drawnAt] = SP_REACT.useState(Date.now);
+    const onFocus = (id) => {
+        if (id !== tab && Date.now() - Math.max(drawnAt, panelShownAt) >= FOCUS_GUARD_MS)
+            onTab(id);
+    };
+    // L1 and R1 at the ends, where the tools leave them room: with five tabs the names need it.
+    const side = (name) => (tabs.length < TABS.length ? h("div", { key: name, className: "sr-tab-side", "aria-hidden": true }, h(ButtonGlyph, { name })) : null);
+    // In a group as the record button's: the panel's top shows with the tabs.
+    const style = stickAt === null ? undefined : {
+        position: "sticky", top: `${stickAt}px`, zIndex: 3, background: PANEL_BACKGROUND, ...(stuck ? { boxShadow: PINNED_SHADOW } : {}),
+    };
+    return h("div", { ref: rowRef, style }, h("style", null, STYLE), stuck ? h("div", { className: "sr-tabs-cover", style: { height: `${stickAt}px`, background: PANEL_BACKGROUND } }) : null, (stickAt !== null && pin ? (row) => PinnedGroup(pin, row) : TopGroup)(h(DFL.Focusable, {
+        className: "sr-tabs",
+        role: "tablist",
+        "flow-children": "row",
+        // From above and below to the tab that is shown, not to the nearest.
+        navEntryPreferPosition: DFL.NavEntryPositionPreferences.PREFERRED_CHILD,
+    }, side("l1"), tabs.map((id) => h(DFL.Focusable, {
+        key: id,
+        ref: (element) => { elements[id] = element; },
+        className: id === tab ? "sr-tab sr-tab-on" : "sr-tab",
+        role: "tab",
+        "aria-selected": id === tab,
+        preferredFocus: id === tab,
+        noFocusRing: true,
+        onGamepadFocus: () => onFocus(id),
+        onActivate: () => onTab(id),
+        onClick: () => onTab(id),
+    }, h(LineIcon, { shapes: ICONS[id] }), h("div", { className: "sr-tab-label" }, t(`tab.${id}`)))), side("r1"))));
 }
 
 // Layer 6: the color test pattern.
@@ -1882,12 +2778,9 @@ let cachedState = null;
 function rememberState(state) {
     cachedState = state;
 }
-function RecordIcon() {
-    return h("svg", { width: "1em", height: "1em", viewBox: "0 0 24 24", fill: "currentColor" }, h("circle", { cx: 12, cy: 12, r: 10, fill: "none", stroke: "currentColor", strokeWidth: 2 }), h("circle", { cx: 12, cy: 12, r: 5 }));
-}
-// The icon in Decky's plugin list turns red while recording. Each time the list
-// appears it asks for the state, and the panel and the recording watcher tell
-// it right away when the state changes.
+// The icon in Decky's plugin list turns red while recording, and Steam's header
+// shows one (HeaderIcon). Each time the list appears it asks for the state, and the
+// panel and the recording watcher tell it right away when the state changes.
 const listIconListeners = new Set();
 // The newest state the icon has shown, and the newest the watch has read: an
 // answer that comes after a newer event must not undo it.
@@ -1902,7 +2795,7 @@ function notifyListIcon(state) {
     iconCapturing = capturing;
     listIconListeners.forEach((listener) => listener(capturing));
 }
-function PluginListIcon() {
+function useCapturing() {
     const [capturing, setCapturing] = SP_REACT.useState(!!cachedState?.capturing);
     SP_REACT.useEffect(() => {
         listIconListeners.add(setCapturing);
@@ -1912,10 +2805,42 @@ function PluginListIcon() {
         getState().then(notifyListIcon).catch(() => { });
         return () => { listIconListeners.delete(setCapturing); };
     }, []);
-    return h("span", { style: { display: "flex", color: capturing ? RECORDING_COLOR : undefined } }, h(RecordIcon, null));
+    return capturing;
 }
-function toast(title, body) {
-    toaster?.toast?.({ title, body });
+// In Steam's header while recording (addHeaderIcon): as Steam's own it can be focused,
+// turns white then, and stops the recording when pressed.
+const HEADER_ICON_STYLE = `
+.sr-header-icon { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.sr-header-icon:hover { background: #ffffff4d; }
+.sr-header-icon.gpfocus { background: #fff; }`;
+function HeaderStopButton() {
+    const element = SP_REACT.useRef(null);
+    SP_REACT.useLayoutEffect(() => () => {
+        // Gone while focused, as after a press: the battery next to it takes the
+        // focus, which would else be nowhere.
+        const next = element.current?.classList.contains("gpfocus") && element.current.nextElementSibling;
+        if (next)
+            setTimeout(() => takeSteamFocus(next));
+    }, []);
+    return h(DFL.Focusable, {
+        ref: element,
+        className: "sr-header-icon",
+        noFocusRing: true,
+        role: "button",
+        "aria-label": t("action.stop"),
+        onOKActionDescription: t("action.stop"),
+        onActivate: () => { stopRecording().catch(() => { }); },
+    }, h("style", null, HEADER_ICON_STYLE), h("div", { style: { ...DOT, background: "#d94126", border: "0.5px solid #000", boxShadow: "0 0 4px 4px #ff000040" } }));
+}
+function HeaderIcon() {
+    return useCapturing() ? h(HeaderStopButton, null) : null;
+}
+function PluginListIcon() {
+    const capturing = useCapturing();
+    return h("span", { style: { display: "flex", color: capturing ? RECORDING_COLOR : undefined } }, h(LineIcon, { shapes: shutter(), size: "1em" }));
+}
+function toast(title, body, silent = false) {
+    toaster?.toast?.({ title, body, ...(silent ? { playSound: false } : {}) });
 }
 // Toasts must also work with the Quick Access menu closed, when the panel is gone.
 // The backend is asked only while a recording runs and for a short while after it
@@ -1933,7 +2858,13 @@ let seenErrorCount = null;
 let comparing = false;
 let compareSaved = 0;
 let compareError = "";
+let seenEnded = null;
+let seenShortcutStarts = null;
 const busy = (s) => s.status !== "idle" || !!s.compare_step;
+// From before the first frame. A comparison goes through the methods one by one.
+// An answer has the method among its prefs, an event by itself (watch_state).
+const recordsKms = (s) => ["starting", "recording"].includes(s.status)
+    && (s.compare_step || s.method || s.prefs?.method) === "kms";
 // One state, asked for or told: raises the toasts for what changed since the last
 // one. They are totals, so a state seen twice, or one missed, changes nothing but
 // when. Quiet outside a watch: only what was seen is brought up to date.
@@ -1941,6 +2872,20 @@ function observe(s, quiet) {
     if (s.seq < watchSeq)
         return;
     watchSeq = s.seq ?? watchSeq;
+    holdMenuBlur(recordsKms(s));
+    holdSystemButtons(!!s.shortcut_held);
+    const sounds = !!(s.sounds ?? s.prefs?.sounds);
+    if (!quiet && sounds && seenEnded !== null && s.ended > seenEnded)
+        playRecordingSound("stop");
+    seenEnded = s.ended;
+    // The shortcut started one: what the record button does here, done here.
+    if (!quiet && seenShortcutStarts !== null && s.shortcut_starts > seenShortcutStarts) {
+        if (sounds)
+            playRecordingSound("start");
+        if (s.close_on_start ?? s.prefs?.close_on_start)
+            DFL.Navigation?.CloseSideMenus?.();
+    }
+    seenShortcutStarts = s.shortcut_starts;
     const saved = seenFinished !== null ? Math.max(s.finished - seenFinished, 0) : 0;
     const failed = seenErrorCount !== null && s.error && s.error_count > seenErrorCount;
     if (s.compare_step || comparing) {
@@ -1959,9 +2904,12 @@ function observe(s, quiet) {
         }
     }
     else if (!quiet) {
+        // The stop sound has just said it.
+        // A sleep's recording is saved as any other, with why it ended instead of its name.
+        const slept = failed && s.error === "slept";
         if (saved)
-            toast(t("toast.saved"), basename(s.last_file));
-        if (failed)
+            toast(t("toast.saved"), slept ? t("err.slept") : basename(s.last_file), sounds);
+        if (failed && !(slept && saved))
             toast(t("toast.failed"), t(`err.${s.error}`));
     }
     notifyListIcon(s);
@@ -2036,7 +2984,6 @@ function saveSlider(key, save, value, current, setS) {
         delete pendingPrefs[key];
     }), SLIDER_SAVE_MS);
 }
-// Decky's folder picker (FileSelectionType.FOLDER); missing on old Decky versions.
 const POLL_MS = 1000;
 const TICK_MS = 250;
 function Note({ color, children }) {
@@ -2055,9 +3002,28 @@ function OptionNote({ divider, disabled, children }) {
             ...(divider ? { paddingBottom: "12px", borderBottom: "1px solid rgba(255, 255, 255, 0.12)" } : {}),
         } }, children);
 }
-function Chevron({ up }) {
-    return h("svg", { viewBox: "0 0 24 24", width: 18, height: 18, style: { display: "block" } }, h("path", { d: up ? "M6 15l6-6 6 6" : "M6 9l6 6 6-6", fill: "none", stroke: "currentColor",
-        strokeWidth: 2.5, strokeLinecap: "round", strokeLinejoin: "round" }));
+// The record button's as a camera's shutter; the last recording's, a video, and the
+// list's, a stack of them; the save folder's, with the pencil that changes it.
+const BUTTON_ICONS = {
+    start: shutter(RECORDING_COLOR),
+    stop: [["circle", { cx: 12, cy: 12, r: 9.5 }], ["rect", { x: 8, y: 8, width: 8, height: 8, rx: 1.2, ...SOLID }]],
+    recordings: [["rect", { x: 2.5, y: 8.5, width: 19, height: 12.5, rx: 2 }], ["path", { d: "M5 5.2h14M7.5 2h9" }],
+        ["path", { d: "M10 11.6v6.3l5.4-3.15z", ...SOLID }]],
+    last: [["rect", { x: 2.5, y: 4.5, width: 19, height: 15, rx: 2.5 }], ["path", { d: "M10 8.2v7.6l6.2-3.8z", ...SOLID }]],
+    folder: [["path", { d: "M21.5 10V9a2 2 0 0 0-2-2h-8.2L9.1 4H4.5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2H10" }],
+        ["path", { d: "M13.2 21l.7-3.1 5.6-5.6a1.7 1.7 0 0 1 2.4 2.4l-5.6 5.6z" }]],
+    eject: [["path", { d: "M12 4.5l7.5 9h-15z" }], ["path", { d: "M4.5 18.5h15" }]],
+    log: [["path", { d: "M14 2.5H6.5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V8z" }], ["path", { d: "M14 2.5V8h5.5M8.5 12.5h7M8.5 16.5h5" }]],
+};
+function IconLabel({ icon, children }) {
+    return h("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "9px" } }, icon ? h(LineIcon, { shapes: BUTTON_ICONS[icon] }) : null, h("span", null, children));
+}
+// A button that also tells what it is about, under its name. Fainter by opacity: a
+// focused button is light, its text dark. Into the button's wide sides, for long paths;
+// without an icon it stands by itself, not on a button.
+const DETAIL = { fontSize: "12px", lineHeight: "16px", opacity: 0.7 };
+function DetailLabel({ icon, name, side, children }) {
+    return h("div", { style: { display: "flex", alignItems: "center", gap: "10px", margin: icon ? "0 -10px" : 0, textAlign: "left" } }, icon ? h(LineIcon, { shapes: BUTTON_ICONS[icon] }) : null, h("div", { style: { flex: 1, minWidth: 0 } }, h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "14px", lineHeight: "20px" } }, h("span", null, name), side ? h("span", { style: DETAIL }, side) : null), h("div", { style: { ...DETAIL, overflowWrap: "anywhere" } }, children)));
 }
 function Row(child) {
     return h(DFL.PanelSectionRow, null, child);
@@ -2074,24 +3040,6 @@ function InfoRow(props, ...children) {
         ...props,
     }, ...children));
 }
-// Whether the tools section is unfolded; kept across panel remounts and sessions.
-const TOOLS_OPEN_KEY = "screen-recorder.tools-open";
-function loadToolsOpen() {
-    try {
-        return localStorage.getItem(TOOLS_OPEN_KEY) === "1";
-    }
-    catch {
-        return false;
-    }
-}
-function saveToolsOpen(open) {
-    try {
-        localStorage.setItem(TOOLS_OPEN_KEY, open ? "1" : "0");
-    }
-    catch {
-        // Only a convenience; the section just opens folded next time.
-    }
-}
 function App() {
     const [s, setState] = SP_REACT.useState(cachedState);
     const setS = SP_REACT.useCallback((received) => {
@@ -2104,19 +3052,23 @@ function App() {
     }, []);
     const [now, setNow] = SP_REACT.useState(Date.now());
     const pinnedTop = SP_REACT.useRef(null);
-    // Where the top block rests below the scroller's top edge, measured unpinned.
+    const tabRow = SP_REACT.useRef(null);
+    // Where the top block rests below the scroller's top edge (under Decky's
+    // title), measured once, before anything is pinned.
     const [pinOffset, setPinOffset] = SP_REACT.useState(null);
-    const [toolsOpen, setToolsOpen] = SP_REACT.useState(loadToolsOpen);
+    // The tabs are pinned under the title while not recording (TabRow stickAt),
+    // and stuck while they are there and not where they rest.
+    const [tabsStuck, setTabsStuck] = SP_REACT.useState(false);
+    // How far below the top block the tabs rest (its margin), seen while not stuck.
+    const tabsGap = SP_REACT.useRef(0);
+    const shown = shownTabs(!!s?.prefs.tools);
+    const [tab, setTab] = useTab(shown);
     // Mount Again is running; the button stays off until it answers.
     const [remounting, setRemounting] = SP_REACT.useState(false);
     const remount = () => {
         setRemounting(true);
         remountSaveFolder().then(setS).catch(() => { }).finally(() => setRemounting(false));
     };
-    const toggleTools = SP_REACT.useCallback(() => setToolsOpen((open) => {
-        saveToolsOpen(!open);
-        return !open;
-    }), []);
     const capturing = !!(s && s.capturing);
     SP_REACT.useEffect(() => {
         if (!capturing)
@@ -2125,30 +3077,77 @@ function App() {
         return () => clearInterval(timer);
     }, [capturing]);
     SP_REACT.useEffect(() => {
-        if (!capturing) {
-            setPinOffset(null);
-            return;
-        }
         if (pinOffset !== null)
             return;
         const element = pinnedTop.current;
-        const scroller = findScroller(element);
+        const scroller = findScroller(element, true);
         if (!element || !scroller)
             return;
         const top = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
         setPinOffset(Math.max(Math.round(top), 0));
-    }, [capturing, pinOffset]);
-    // Rows Steam scrolls into view must not end up under the pinned top: the
+    });
+    const tabsPinned = !capturing && pinOffset !== null;
+    SP_REACT.useEffect(() => {
+        const scroller = findScroller(pinnedTop.current, true);
+        if (!tabsPinned || !scroller) {
+            setTabsStuck(false);
+            return undefined;
+        }
+        // Stuck once they are up where they stay; where they rest they are lower.
+        const check = () => {
+            if (!tabRow.current || !pinnedTop.current)
+                return;
+            const top = tabRow.current.getBoundingClientRect().top;
+            const stuck = top - scroller.getBoundingClientRect().top <= pinOffset + 1;
+            if (!stuck)
+                tabsGap.current = top - pinnedTop.current.getBoundingClientRect().bottom;
+            setTabsStuck(stuck);
+        };
+        check();
+        scroller.addEventListener("scroll", check, { passive: true });
+        return () => scroller.removeEventListener("scroll", check);
+    }, [tabsPinned, pinOffset]);
+    // Where the panel is scrolled with the tabs just pinned: the start of their page under them.
+    const tabsPinnedAt = (scroller) => Math.round(pinnedTop.current.getBoundingClientRect().bottom
+        - scroller.getBoundingClientRect().top + scroller.scrollTop + tabsGap.current - pinOffset);
+    const pinTabs = () => {
+        const scroller = findScroller(pinnedTop.current, true);
+        if (!scroller || !pinnedTop.current)
+            return;
+        // Already there or further down: they show as they are.
+        if (scroller.scrollTop >= tabsPinnedAt(scroller) - 1)
+            return;
+        scroller.scrollTo({ top: Math.min(tabsPinnedAt(scroller), scroller.scrollHeight - scroller.clientHeight), behavior: "smooth" });
+    };
+    // Another tab: its page from the start, under the tabs pinned. From further
+    // down at once; from above, as focus on them scrolls, now that its page is
+    // there: the last one may have been too short to reach (the Saved tab).
+    const shownTab = SP_REACT.useRef(tab);
+    SP_REACT.useLayoutEffect(() => {
+        if (shownTab.current === tab)
+            return;
+        shownTab.current = tab;
+        const scroller = findScroller(pinnedTop.current, true);
+        if (!tabsPinned || !scroller || !pinnedTop.current)
+            return;
+        const at = tabsPinnedAt(scroller);
+        if (scroller.scrollTop > at)
+            scroller.scrollTop = at;
+        else
+            pinTabs();
+    }, [tab]);
+    // Rows Steam scrolls into view must not end up under what is pinned: the
     // scroller's scroll-padding-top keeps them below it.
     SP_REACT.useEffect(() => {
         const element = pinnedTop.current;
-        const scroller = findScroller(element);
+        const scroller = findScroller(element, true);
         if (pinOffset === null || !scroller)
             return undefined;
         const saved = scroller.style.scrollPaddingTop;
-        scroller.style.scrollPaddingTop = `${element.offsetHeight}px`;
+        const pinned = capturing ? element.offsetHeight : pinOffset + (tabRow.current?.offsetHeight ?? 0);
+        scroller.style.scrollPaddingTop = `${pinned}px`;
         return () => { scroller.style.scrollPaddingTop = saved; };
-    }, [pinOffset, s?.error]);
+    }, [pinOffset, capturing, s?.error, tab]);
     const refresh = SP_REACT.useCallback(() => getState().then((next) => {
         if (next.status !== "idle")
             watchRecording();
@@ -2188,9 +3187,20 @@ function App() {
         // Back from a menu or modal: the opener takes focus and is shown.
         return recent ? focusOnceShown(slotElements[id]) : resetPanelScroll();
     }, []);
+    // The last drive went, and its remove button with the focus on it: to the save folder's.
+    const drivesMounted = !!s?.drives_mounted;
+    const hadDrives = SP_REACT.useRef(false);
+    SP_REACT.useEffect(() => {
+        if (hadDrives.current && !drivesMounted && tab === "saved" && !panelTop?.ownerDocument?.querySelector(".gpfocus")) {
+            takeSteamFocus(slotElements.change ?? slotElements.recordings);
+        }
+        hadDrives.current = drivesMounted;
+    }, [drivesMounted]);
     const choose = (call, value) => call(value).then(setS).catch(() => { });
     if (!s) {
-        return ScrollPanel(h(DFL.PanelSection, null, TopGroup(Row(h("div", { style: { ...CARD, background: "rgba(255, 255, 255, 0.06)" } }, h("div", { style: { display: "flex", alignItems: "center", gap: "10px" } }, h("div", { style: { ...DOT, background: IDLE_COLOR } }), h("div", { style: { fontWeight: "bold", color: "#d6dade" } }, t("status.loading"))))), Row(h(DFL.ButtonItem, { layout: "below", disabled: true }, t("action.start"))))));
+        return ScrollPanel(h(DFL.PanelSection, null, TopGroup(Row(h("div", { style: { ...CARD, background: "rgba(255, 255, 255, 0.06)" } }, h("div", { style: { display: "flex", alignItems: "center", gap: "10px" } }, h("div", { style: { ...DOT, background: IDLE_COLOR } }), h("div", { style: { fontWeight: "bold", color: "#d6dade" } }, t("status.loading"))))), 
+        // As the record button it stands for: no line under it.
+        Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", disabled: true }, t("action.start"))))));
     }
     const recording = s.status === "recording";
     const idle = s.status === "idle";
@@ -2217,10 +3227,21 @@ function App() {
     const hdrNarrow = method === "kms" && s.original_color && s.original_color_warning === "hdr_narrow";
     // The same monitor with an HDR game in front: its picture keeps its colors.
     const hdrNarrowGame = method === "kms" && s.original_color && s.original_color_warning === "hdr_narrow.game";
+    // Where the planes cannot be read all is composited: "auto" is "always" then, and
+    // "off" records the display's settings throughout.
+    const original = s.planes_usable ? s.prefs.original_colors
+        : { auto: "always", off: "off.composited" }[s.prefs.original_colors] || s.prefs.original_colors;
+    // How the screen looks meanwhile (original_color_note), "plain" for no change.
+    const screen = String(s.original_color).replace(".srgb", "").replace(/^hdr(?=$|\.)/, "pale");
+    const originalNote = t(`original.note.${original}`)
+        + (original === "always" && !["plain", "pale.plain"].includes(screen) ? `. ${t(`original.screen.${screen}`)}` : "");
     const changeHdrPeak = (value) => saveSlider("hdr_peak", setHdrPeak, value, s, setS);
     const toggle = () => {
         if (Date.now() - panelShownAt < RECORD_GUARD_MS)
             return undefined;
+        // Before anything else: it answers the press.
+        if (!recording && s.prefs.sounds)
+            playRecordingSound("start");
         watchRecording();
         // The menu goes first, so the recording does not show it closing.
         if (!recording && s.prefs.close_on_start)
@@ -2229,6 +3250,263 @@ function App() {
     };
     const accent = capturing ? RECORDING_COLOR : IDLE_COLOR;
     const transfer = transferLine(s.transfer);
+    // The save folder's card or USB drive is out, or not mounted: what it holds is not known.
+    const away = s.free_gb === null && s.output_removable;
+    const folder = { name: t("folder"), side: away ? t("folder.unmounted") : s.free_gb !== null ? t("free", { gb: s.free_gb }) : "" };
+    const [size, unit] = sizeLabel(s.recordings_bytes).split(" ");
+    const recordings = away ? t("folder.unmounted") : s.recordings ? t("recordings.all", { count: s.recordings, size, unit }) : t("recordings.none");
+    const folderFree = idle && !s.compare_step;
+    const tabs = {
+        display: () => [
+            Row(h(Slot, { id: "method", menu: true }, h(DFL.DropdownItem, {
+                label: t("method"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                rgOptions: ["kms", "pw"].map((data) => ({ data, label: t(`method.${data}`) })),
+                selectedOption: method,
+                onChange: (option) => choose(setMethod, option.data),
+            }))),
+            Row(h(OptionNote, { divider: true, disabled: !idle }, t(`method.${method}.note`))),
+            // Hidden where the backend has nothing to change (unknown vibrancy range).
+            method === "kms" && s.original_color ? Row(h(Slot, { id: "original", menu: true }, h(DFL.DropdownItem, {
+                label: t("original.label"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                rgOptions: ["auto", "always", "off"].map((data) => ({ data, label: t(`original.${data}`) })),
+                selectedOption: s.prefs.original_colors,
+                onChange: (option) => choose(setOriginalColors, option.data),
+            }))) : null,
+            // An HDR output gamescope treats as narrow gamut: no setting gives the
+            // original colors, so the warning comes first.
+            hdrNarrow || hdrNarrowGame ? Row(h(Note, { color: hdrNarrow ? WARN_COLOR : undefined }, t(hdrNarrow ? "original.warn.hdr_narrow" : "original.warn.hdr_narrow.game"))) : null,
+            method === "kms" && s.original_color ? Row(h(OptionNote, { divider: !hdrNarrow, disabled: !idle }, originalNote)) : null,
+            hdrNarrow ? Row(h(Slot, { id: "openHdr" }, h(DFL.ButtonItem, {
+                layout: "below",
+                disabled: !idle,
+                onClick: openHdrSettings,
+            }, t("original.warn.open")))) : null,
+            Row(h(Slot, { id: "quality", menu: true }, h(DFL.DropdownItem, {
+                label: t("quality"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                rgOptions: qualityOptions,
+                selectedOption: s.prefs.quality,
+                onChange: (option) => choose(setQuality, option.data),
+            }))),
+            custom ? Row(h(Slot, { id: "customMbps" }, h(DFL.SliderField, {
+                label: t("bitrate.custom"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                value: s.prefs.custom_mbps,
+                min: minMbps,
+                max: maxMbps,
+                step: 1,
+                showValue: true,
+                valueSuffix: " Mbps",
+                onChange: changeCustomMbps,
+            }))) : null,
+            Row(h(OptionNote, { divider: true, disabled: !idle }, custom
+                ? t("bitrate.custom.note", { rate: s.prefs.custom_mbps })
+                : t("bitrate", { rate: mbps(s.preview_kbps["800"]), rate1080: mbps(s.preview_kbps["1080"]) }))),
+            // As in Steam's own recording settings: the choices and what they are called.
+            Row(h(Slot, { id: "maxHeight", menu: true }, h(DFL.DropdownItem, {
+                label: t("height"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                rgOptions: s.max_heights.map((data) => ({ data, label: data ? t("height.pixels", { height: data }) : t("height.none") })),
+                selectedOption: s.prefs.max_height,
+                onChange: (option) => choose(setMaxHeight, option.data),
+            }))),
+            Row(h(OptionNote, { divider: true, disabled: !idle }, t("height.note"))),
+            Row(h(Slot, { id: "fps", menu: true }, h(DFL.DropdownItem, {
+                label: t("fps"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                rgOptions: [60, 30].map((data) => ({ data, label: `${data} FPS` })),
+                selectedOption: s.prefs.fps,
+                onChange: (option) => choose(setFps, option.data),
+            }))),
+            // No line at the end of the tab, where the HDR options are not.
+            Row(h(OptionNote, { divider: showHdr, disabled: !idle }, t("fps.note"))),
+            showHdr ? Row(h(Slot, { id: "hdrPeak" }, h(DFL.SliderField, {
+                label: t("hdr.peak"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                value: peakValue,
+                min: minPeak,
+                max: maxPeak,
+                step: 10,
+                showValue: true,
+                valueSuffix: " nits",
+                onChange: changeHdrPeak,
+            }))) : null,
+            showHdr ? Row(h(OptionNote, { divider: true, disabled: !idle }, t("hdr.note"))) : null,
+            showHdr ? Row(h(Slot, { id: "hdrPaperWhite" }, h(DFL.ToggleField, {
+                label: t("hdr.white"),
+                description: t(keepHighlights ? "hdr.white.300.note" : "hdr.white.203.note"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                checked: keepHighlights,
+                onChange: (enabled) => choose(setHdrPaperWhite, enabled ? paperWhiteOn : paperWhiteOff),
+            }))) : null,
+        ],
+        audio: () => [
+            // Game sound and microphone alike.
+            Row(h(Slot, { id: "audioCodec", menu: true }, h(DFL.DropdownItem, {
+                label: t("audio.codec"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                rgOptions: s.audio_codecs.map((data) => ({ data, label: t(`audio.codec.${data}`) })),
+                selectedOption: s.prefs.audio_codec,
+                onChange: (option) => choose(setAudioCodec, option.data),
+            }))),
+            Row(h(OptionNote, { divider: true, disabled: !idle }, t(`audio.note.${s.prefs.audio_codec}`))),
+            Row(h(Slot, { id: "audioKbps", menu: true }, h(DFL.DropdownItem, {
+                label: t("audio.kbps"),
+                bottomSeparator: "standard",
+                disabled: !idle,
+                rgOptions: s.audio_kbps_choices.map((data) => ({ data, label: `${data} kbps` })),
+                selectedOption: s.prefs.audio_kbps,
+                onChange: (option) => choose(setAudioKbps, option.data),
+            }))),
+            Row(h(Slot, { id: "mic" }, h(DFL.ToggleField, {
+                label: t("mic"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                checked: s.prefs.mic,
+                onChange: (enabled) => setMic(enabled).then(setS),
+            }))),
+            // Shown with the microphone off too, but then they do nothing.
+            Row(h(Slot, { id: "micMono" }, h(DFL.ToggleField, {
+                label: t("mic.mono"),
+                description: t("mic.mono.note"),
+                bottomSeparator: "none",
+                disabled: !idle || !s.prefs.mic,
+                checked: s.prefs.mic_mono,
+                onChange: (enabled) => setMicMono(enabled).then(setS),
+            }))),
+            Row(h(Slot, { id: "micMode" }, h(DFL.ToggleField, {
+                label: t("mic.separate"),
+                bottomSeparator: "none",
+                disabled: !idle || !s.prefs.mic,
+                checked: s.prefs.mic_mode === "separate",
+                onChange: (enabled) => setMicMode(enabled ? "separate" : "mix").then(setS),
+            }))),
+            Row(h(OptionNote, { disabled: !idle || !s.prefs.mic }, t(`mic.note.${s.prefs.mic_mode}`))),
+        ],
+        options: () => [
+            Row(h(Slot, { id: "closeOnStart" }, h(DFL.ToggleField, {
+                label: t("close_on_start"),
+                bottomSeparator: "standard",
+                disabled: !idle,
+                checked: !!s.prefs.close_on_start,
+                onChange: (enabled) => setCloseOnStart(enabled).then(setS),
+            }))),
+            Row(h(Slot, { id: "sounds" }, h(DFL.ToggleField, {
+                label: t("sounds"),
+                description: t("sounds.note"),
+                bottomSeparator: "standard",
+                disabled: !idle,
+                checked: !!s.prefs.sounds,
+                onChange: (enabled) => setSounds(enabled).then(setS),
+            }))),
+            // Hidden where the buttons cannot be read: not a Steam Deck.
+            !s.buttons?.length ? null : Row(h(Slot, { id: "shortcut" }, h(DFL.ToggleField, {
+                label: t("shortcut"),
+                description: t("shortcut.note"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                checked: !!s.prefs.shortcut,
+                onChange: (enabled) => setShortcut(enabled).then(setS),
+            }))),
+            // Also while it is off: the buttons can be chosen first.
+            !s.buttons?.length ? null : Row(h(Slot, { id: "shortcutButtons", menu: true }, h(DFL.ButtonItem, {
+                layout: "below",
+                bottomSeparator: "standard",
+                disabled: !idle,
+                onClick: () => openShortcut(s, setS),
+            }, shortcutGlyphs(s.prefs.shortcut_buttons)))),
+            Row(h(Slot, { id: "tools" }, h(DFL.ToggleField, {
+                label: t("tools"),
+                description: t("tools.note"),
+                bottomSeparator: "none",
+                disabled: !idle,
+                checked: !!s.prefs.tools,
+                onChange: (enabled) => setTools(enabled).then(setS),
+            }))),
+        ],
+        tools: () => [
+            Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: showTestPattern }, t("pattern"))),
+            Row(h(OptionNote, { divider: true }, t("pattern.note"))),
+            Row(h(DFL.ButtonItem, {
+                layout: "below",
+                bottomSeparator: "none",
+                disabled: !idle || !!s.compare_step,
+                onClick: () => {
+                    watchRecording();
+                    // The menu goes first, as with the start button's option.
+                    DFL.Navigation?.CloseSideMenus?.();
+                    startComparison().then(setS).catch(() => { });
+                },
+            }, t("compare"))),
+            Row(h(OptionNote, { divider: true, disabled: !idle || !!s.compare_step }, t("compare.note"))),
+            Row(h(Slot, { id: "log", menu: true }, h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: openLog }, h(IconLabel, { icon: "log" }, t("log"))))),
+            Row(h(OptionNote, null, t("log.note"))),
+        ],
+        saved: () => [
+            // The newest recording in the save folder, also after a restart; opens the player on it.
+            s.latest_file ? Row(h(Slot, { key: "last", id: "last" }, h(DFL.ButtonItem, {
+                layout: "below",
+                bottomSeparator: "none",
+                onClick: () => openLastRecording(s.latest_file),
+            }, h(DetailLabel, { icon: "last", name: t("last") }, recordingLabel({ name: basename(s.latest_file) }))))) : null,
+            // A modal hides the menu and the panel is built anew; as a "menu" slot
+            // the button gets focus back afterwards, like the dropdowns.
+            Row(h(Slot, { key: "recordings", id: "recordings", menu: true }, h(DFL.ButtonItem, {
+                layout: "below",
+                bottomSeparator: "none",
+                onClick: openRecordings,
+            }, h(DetailLabel, { icon: "recordings", name: t("recordings") }, recordings)))),
+            // While it cannot be changed a press does nothing; it looks the same, to be read.
+            // The drive choice and the picker are modals too. Browsing can outlast
+            // MENU_RETURN_MS, so the return is marked again when they close,
+            // keeping the first scroll.
+            typeof openFilePicker === "function" ? Row(h(Slot, { key: "change", id: "change", menu: folderFree }, h(DFL.ButtonItem, {
+                layout: "below",
+                bottomSeparator: "none",
+                onClick: () => {
+                    if (!folderFree)
+                        return;
+                    pickFolder(s.output_dir)
+                        .finally(() => {
+                        if (menuOpenId !== "change")
+                            return;
+                        restartMenuReturn();
+                    })
+                        .then((chosen) => (chosen ? setOutputDir(chosen).then(setS) : null))
+                        .catch(() => { });
+                },
+            }, h(DetailLabel, { icon: "folder", ...folder }, s.output_dir)))) : InfoRow({ key: "folder" }, h(DetailLabel, folder, s.output_dir)),
+            // FAT32 holds no file of 4 GiB: a long recording stops there.
+            s.output_fat32 ? Row(h(Note, { key: "fat32", color: WARN_COLOR }, t("folder.fat32"))) : null,
+            s.output_dir_custom ? Row(h(DFL.ButtonItem, {
+                key: "default",
+                layout: "below",
+                bottomSeparator: "none",
+                disabled: !idle || !!s.compare_step,
+                onClick: () => setOutputDir("").then(setS).catch(() => { }),
+            }, t("folder.default"))) : null,
+            // Any card's or USB drive's, not only the save folder's.
+            s.drives_mounted ? Row(h(Slot, { key: "eject", id: "eject", menu: folderFree && !s.transfer?.running }, h(DFL.ButtonItem, {
+                layout: "below",
+                bottomSeparator: "none",
+                disabled: !folderFree || !!s.transfer?.running,
+                // Writing what is left can outlast MENU_RETURN_MS, as browsing can above.
+                onClick: () => openRemoveDrive(() => { if (menuOpenId === "eject")
+                    restartMenuReturn(); }),
+            }, h(IconLabel, { icon: "eject" }, t("remove"))))) : null,
+        ],
+    };
     return ScrollPanel(
     // While recording, the status card and the stop button stay pinned at the
     // top of the panel; the rest scrolls under them.
@@ -2238,169 +3516,17 @@ function App() {
         index: s.compare_index, steps: s.compare_steps, method: t(`method.${s.compare_step}`),
     })) : null, 
     // A copy or move runs beside a recording or on its own.
-    transfer ? h(Note, null, t(transfer.key, transfer.values)) : null)), capturing ? h("div", { style: { fontSize: "22px", fontWeight: "bold", fontVariantNumeric: "tabular-nums", color: RECORDING_COLOR } }, formatTime(Math.floor(elapsed))) : null)), 
-    // Idle, the option below closes the group with its line; while capturing
-    // it is hidden, and the stop button takes the line.
-    Row(h(Slot, { id: "toggle" }, h(DFL.ButtonItem, { layout: "below", bottomSeparator: capturing ? "standard" : "none", disabled: (!idle && !recording) || (idle && !!s.compare_step), onClick: toggle }, t(capturing ? "action.stop" : "action.start")))), 
-    // Hidden while capturing, so the pinned top stays small.
-    capturing ? null : Row(h(Slot, { id: "closeOnStart" }, h(DFL.ToggleField, {
-        label: t("close_on_start"),
-        bottomSeparator: "standard",
-        disabled: !idle,
-        checked: !!s.prefs.close_on_start,
-        onChange: (enabled) => setCloseOnStart(enabled).then(setS),
-    }))), s.error ? Row(h(Note, { color: ERROR_COLOR }, t(`err.${s.error}`) + (s.error_detail ? ` (${s.error_detail})` : ""))) : null, DRIVE_ERRORS.includes(s.error) && idle && s.output_removable ? Row(h(DFL.ButtonItem, { layout: "below", disabled: remounting, onClick: remount }, t("remount"))) : null, s.error ? Row(h(DFL.ButtonItem, { layout: "below", onClick: () => clearError().then(setS) }, t("dismiss"))) : null, 
+    transfer ? h(Note, null, t(transfer.key, transfer.values)) : null)), capturing ? h("div", { style: { fontSize: "22px", fontWeight: "bold", fontVariantNumeric: "tabular-nums", color: RECORDING_COLOR } }, formatTime(Math.floor(elapsed))) : null)), Row(h(Slot, { id: "toggle" }, h(DFL.ButtonItem, { layout: "below", bottomSeparator: capturing ? "standard" : "none", disabled: (!idle && !recording) || (idle && !!s.compare_step), onClick: toggle }, 
+    // None while it cannot be pressed.
+    h(IconLabel, { icon: recording ? "stop" : idle && !s.compare_step ? "start" : "" }, t(capturing ? "action.stop" : "action.start"))))), s.error ? Row(h(Note, { color: s.error === "slept" ? WARN_COLOR : ERROR_COLOR }, t(`err.${s.error}`) + (s.error_detail ? ` (${s.error_detail})` : ""))) : null, DRIVE_ERRORS.includes(s.error) && idle && s.output_removable ? Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", disabled: remounting, onClick: remount }, t("remount"))) : null, s.error ? Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: () => clearError().then(setS) }, t("dismiss"))) : null, 
     // 10-bit HDR input failed: recordings use NV12 until this retry. Under the
     // start button, where it is seen before recording; hidden while capturing.
     showRgb10Retry ? Row(h(Note, { color: ERROR_COLOR }, t("hdr.rgb10.failed"))) : null, showRgb10Retry ? Row(h(Slot, { id: "rgb10Retry" }, h(DFL.ButtonItem, {
         layout: "below",
+        bottomSeparator: "none",
         description: t("hdr.rgb10.retry.note"),
         onClick: () => retryRgb10().then(setS).catch(() => { }),
-    }, t("hdr.rgb10.retry")))) : null))), h(DFL.PanelSection, { title: t("section.settings") }, Row(h(Slot, { id: "method", menu: true }, h(DFL.DropdownItem, {
-        label: t("method"),
-        bottomSeparator: "none",
-        disabled: !idle,
-        rgOptions: ["kms", "pw"].map((data) => ({ data, label: t(`method.${data}`) })),
-        selectedOption: method,
-        onChange: (option) => choose(setMethod, option.data),
-    }))), Row(h(OptionNote, { divider: true, disabled: !idle }, t(`method.${method}.note`))), 
-    // Hidden where the backend has nothing to change (unknown vibrancy range).
-    method === "kms" && s.original_color ? Row(h(Slot, { id: "original" }, h(DFL.ToggleField, {
-        label: t("original.label"),
-        // An HDR output gamescope treats as narrow gamut: no setting gives the
-        // original colors, on or off, so the warning comes first.
-        description: hdrNarrow || hdrNarrowGame ? h("div", null, h("div", { style: { color: hdrNarrow ? WARN_COLOR : undefined, marginBottom: "4px" } }, t(hdrNarrow ? "original.warn.hdr_narrow" : "original.warn.hdr_narrow.game")), t(`original.note.${s.original_color}`)) : t(`original.note.${s.original_color}`),
-        bottomSeparator: hdrNarrow ? "none" : "standard",
-        disabled: !idle,
-        checked: s.prefs.kms_original_color,
-        onChange: (enabled) => setKmsOriginalColor(enabled).then(setS),
-    }))) : null, hdrNarrow ? Row(h(Slot, { id: "openHdr" }, h(DFL.ButtonItem, {
-        layout: "below",
-        disabled: !idle,
-        onClick: openHdrSettings,
-    }, t("original.warn.open")))) : null, showHdr ? Row(h(Slot, { id: "hdrPeak" }, h(DFL.SliderField, {
-        label: t("hdr.peak"),
-        bottomSeparator: "none",
-        disabled: !idle,
-        value: peakValue,
-        min: minPeak,
-        max: maxPeak,
-        step: 10,
-        showValue: true,
-        valueSuffix: " nits",
-        onChange: changeHdrPeak,
-    }))) : null, showHdr ? Row(h(OptionNote, { divider: true, disabled: !idle }, t("hdr.note"))) : null, showHdr ? Row(h(Slot, { id: "hdrPaperWhite" }, h(DFL.ToggleField, {
-        label: t("hdr.white"),
-        description: t(keepHighlights ? "hdr.white.300.note" : "hdr.white.203.note"),
-        bottomSeparator: "standard",
-        disabled: !idle,
-        checked: keepHighlights,
-        onChange: (enabled) => choose(setHdrPaperWhite, enabled ? paperWhiteOn : paperWhiteOff),
-    }))) : null, Row(h(Slot, { id: "quality", menu: true }, h(DFL.DropdownItem, {
-        label: t("quality"),
-        bottomSeparator: "none",
-        disabled: !idle,
-        rgOptions: qualityOptions,
-        selectedOption: s.prefs.quality,
-        onChange: (option) => choose(setQuality, option.data),
-    }))), custom ? Row(h(Slot, { id: "customMbps" }, h(DFL.SliderField, {
-        label: t("bitrate.custom"),
-        bottomSeparator: "none",
-        disabled: !idle,
-        value: s.prefs.custom_mbps,
-        min: minMbps,
-        max: maxMbps,
-        step: 1,
-        showValue: true,
-        valueSuffix: " Mbps",
-        onChange: changeCustomMbps,
-    }))) : null, Row(h(OptionNote, { divider: true, disabled: !idle }, custom
-        ? t("bitrate.custom.note", { rate: s.prefs.custom_mbps })
-        : t("bitrate", { rate: mbps(s.preview_kbps["800"]), rate1080: mbps(s.preview_kbps["1080"]) }))), Row(h(Slot, { id: "fps", menu: true }, h(DFL.DropdownItem, {
-        label: t("fps"),
-        bottomSeparator: "none",
-        disabled: !idle,
-        rgOptions: [60, 30].map((data) => ({ data, label: `${data} FPS` })),
-        selectedOption: s.prefs.fps,
-        onChange: (option) => choose(setFps, option.data),
-    }))), Row(h(OptionNote, { divider: true, disabled: !idle }, t("fps.note"))), Row(h(Slot, { id: "mic" }, h(DFL.ToggleField, {
-        label: t("mic"),
-        // Mic off: this is the last setting, and its line sits above the tools button.
-        // Mic on: its options follow as one group, without a line.
-        bottomSeparator: s.prefs.mic ? "none" : "standard",
-        disabled: !idle,
-        checked: s.prefs.mic,
-        onChange: (enabled) => setMic(enabled).then(setS),
-    }))), s.prefs.mic ? Row(h(Slot, { id: "micMono" }, h(DFL.ToggleField, {
-        label: t("mic.mono"),
-        description: t("mic.mono.note"),
-        bottomSeparator: "none",
-        disabled: !idle,
-        checked: s.prefs.mic_mono,
-        onChange: (enabled) => setMicMono(enabled).then(setS),
-    }))) : null, s.prefs.mic ? Row(h(Slot, { id: "micMode" }, h(DFL.ToggleField, {
-        label: t("mic.separate"),
-        bottomSeparator: "none",
-        disabled: !idle,
-        checked: s.prefs.mic_mode === "separate",
-        onChange: (enabled) => setMicMode(enabled ? "separate" : "mix").then(setS),
-    }))) : null, s.prefs.mic ? Row(h(OptionNote, { divider: true, disabled: !idle }, t(`mic.note.${s.prefs.mic_mode}`))) : null, 
-    // The tools stay in the settings section, with no section gap above them.
-    // The button folds them away.
-    // The line under the button only closes the folded section.
-    Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: toolsOpen ? "none" : "standard", onClick: toggleTools }, h("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" } }, t("section.tools"), h(Chevron, { up: toolsOpen })))), toolsOpen ? h(SP_REACT.Fragment, null, Row(h(DFL.ButtonItem, {
-        layout: "below",
-        bottomSeparator: "none",
-        disabled: !idle || !!s.compare_step,
-        onClick: () => {
-            watchRecording();
-            // The menu goes first, as with the start button's option.
-            DFL.Navigation?.CloseSideMenus?.();
-            startComparison().then(setS).catch(() => { });
-        },
-    }, t("compare"))), Row(h(OptionNote, { divider: true, disabled: !idle || !!s.compare_step }, t("compare.note"))), Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: showTestPattern }, t("pattern"))), Row(h(OptionNote, { divider: true }, t("pattern.note")))) : null), h(DFL.PanelSection, { title: t("section.saved") }, ScrollGroup(InfoRow({ key: "folder" }, h(Note, null, s.output_dir), s.free_gb !== null ? h(Note, null, t("free", { gb: s.free_gb })) : null, 
-    // FAT32 holds no file of 4 GiB: a long recording stops there.
-    s.output_fat32 ? h("div", { style: { ...NOTE, color: WARN_COLOR } }, t("folder.fat32")) : null), 
-    // The drive choice and the picker are modals too. Browsing can outlast
-    // MENU_RETURN_MS, so the return is marked again when they close,
-    // keeping the first scroll.
-    typeof openFilePicker === "function" ? Row(h(Slot, { key: "change", id: "change", menu: true }, h(DFL.ButtonItem, {
-        layout: "below",
-        bottomSeparator: "none",
-        disabled: !idle || !!s.compare_step,
-        onClick: () => pickFolder(s.output_dir)
-            .finally(() => {
-            if (menuOpenId !== "change")
-                return;
-            restartMenuReturn();
-        })
-            .then((folder) => (folder ? setOutputDir(folder).then(setS) : null))
-            .catch(() => { }),
-    }, t("folder.change")))) : null, s.output_dir_custom ? Row(h(DFL.ButtonItem, {
-        key: "default",
-        layout: "below",
-        bottomSeparator: "none",
-        disabled: !idle || !!s.compare_step,
-        onClick: () => setOutputDir("").then(setS).catch(() => { }),
-    }, t("folder.default"))) : null, 
-    // Opens the player on this recording; A on a Field may also arrive as a
-    // click, so the second call within a moment is dropped.
-    // The newest recording in the save folder, also after a restart.
-    s.latest_file ? Row(h(Slot, { key: "last", id: "last" }, h(DFL.Field, {
-        focusable: true,
-        childrenLayout: "below",
-        childrenContainerWidth: "max",
-        bottomSeparator: "none",
-        onActivate: () => openLastRecording(s.latest_file),
-        onClick: () => openLastRecording(s.latest_file),
-    }, h(Note, null, t("last")), h("div", { style: FILE_NAME }, basename(s.latest_file))))) : null, 
-    // A modal hides the menu and the panel is built anew; as a "menu" slot
-    // the button gets focus back afterwards, like the dropdowns.
-    Row(h(Slot, { key: "recordings", id: "recordings", menu: true }, h(DFL.ButtonItem, {
-        layout: "below",
-        bottomSeparator: "none",
-        onClick: openRecordings,
-    }, t("recordings")))))));
+    }, t("hdr.rgb10.retry")))) : null))), h(TabRow, { tabs: shown, tab, onTab: setTab, stickAt: tabsPinned ? pinOffset : null, stuck: tabsStuck, rowRef: tabRow, pin: pinTabs }), h(TabPage, { tab }, h(DFL.PanelSection, null, ScrollGroup(...tabs[tab]()))));
 }
 
 // Layer 8: what starts and stops with the plugin. A module imports only from lower
@@ -2414,6 +3540,8 @@ var index = definePlugin(() => {
             watchRecording();
     });
     watchDisplaySettings();
+    loadRecordingSounds();
+    const removeHeaderIcon = addHeaderIcon(h(HeaderIcon, { key: "screen-recorder" }));
     return {
         name: {"name":"Screen Recorder"}.name,
         content: h(App, null),
@@ -2421,6 +3549,10 @@ var index = definePlugin(() => {
         onDismount() {
             stopListening();
             stopWatching();
+            removeHeaderIcon();
+            notifyListIcon(null); // gone from the header before that is drawn again
+            holdMenuBlur(false);
+            freeSystemButtons();
             unwatchDisplaySettings();
         },
     };

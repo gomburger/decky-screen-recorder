@@ -1,6 +1,6 @@
 // Layer 4: what the parts of the UI draw with.
 
-import { createElement } from "react";
+import { createElement, useState } from "react";
 import { pickLang, translate } from "./pure";
 import { steamLocale } from "./steam-internals";
 import { STRINGS } from "./strings";
@@ -28,7 +28,6 @@ export const DOT = { width: "10px", height: "10px", borderRadius: "50%", flexShr
 
 const LANG = pickLang(steamLocale());
 
-
 export function t(key: string, values?: Record<string, string | number>): string {
     return translate(STRINGS, LANG, key, values);
 }
@@ -36,3 +35,38 @@ export function t(key: string, values?: Record<string, string | number>): string
 // The Quick Access title class casts a dark 12 px shadow (for the panel header);
 // in a modal it darkened whatever sat under the title.
 export const MODAL_TITLE = { marginBottom: "12px", boxShadow: "none" };
+
+// A camera's shutter: the plugin's icon in Decky's list, and the record button's with
+// a red dot.
+export const SOLID = { fill: "currentColor", stroke: "none" };
+export const shutter = (dot = "currentColor") => [["circle", { cx: 12, cy: 12, r: 9.5 }], ["circle", { cx: 12, cy: 12, r: 5.6, ...SOLID, fill: dot }]];
+
+// An icon drawn in lines in the text's color, on a 24 px square, from [tag, props] pairs.
+export function LineIcon({ shapes, size = 20 }: any) {
+    return h("svg", { viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none" } },
+        shapes.map(([shape, props]: any, key: number) => h(shape, { key, ...props })));
+}
+
+const NAMED = ["up", "down", "left", "right", "menu", "view", "qam"];
+export const buttonLabel = (name: string) => (NAMED.includes(name) ? t(`button.${name}`) : name.toUpperCase());
+
+// Steam's own pictures of the Deck's buttons: white shapes with the sign cut out. Used
+// as a mask, so that they take the text's color, dark on a focused button. The wide
+// ones fill less of their square: drawn larger, they are about as tall as the rest.
+const WIDE: Record<string, string> = { steam: "sd_button_steam", qam: "sd_button_aux", menu: "sd_button_menu", view: "sd_button_view" };
+const glyphFile = (name: string) => WIDE[name]
+    ?? (/^[lr]3$/.test(name) ? `shared_${name[0]}stick_click`
+        : /^[lr]\d$/.test(name) ? `sd_${name}`
+            : name.length === 1 ? `shared_button_${name}` : `shared_dpad_${name}`);
+
+export function ButtonGlyph({ name }: any) {
+    const [missing, setMissing] = useState(false);
+    if (missing) return h("span", null, buttonLabel(name));
+    const url = `https://steamloopback.host/steaminputglyphs/${glyphFile(name)}.svg`;
+    const size = name === "steam" ? "50px" : WIDE[name] ? "44px" : "20px";
+    return h("span", {
+        role: "img",
+        "aria-label": buttonLabel(name),
+        style: { display: "block", width: size, height: "20px", flexShrink: 0, background: "currentColor", WebkitMask: `url(${url}) center / ${size} ${size} no-repeat` },
+    }, h("img", { src: url, alt: "", style: { display: "none" }, onError: () => setMissing(true) }));
+}

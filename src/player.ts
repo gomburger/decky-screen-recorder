@@ -1,14 +1,14 @@
 // Layer 6: the player, the delete confirmation, and copying or moving recordings.
 
-import { openFilePicker } from "@decky/api";
+import { openFilePicker, toaster } from "@decky/api";
 import { DialogButton, Focusable, GamepadButton, ModalRoot, showModal, staticClasses } from "@decky/ui";
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { cancelTransfer, deleteRecording, getState, listDrives, listenState, mountDrive, transferRecordings } from "./backend";
+import { cancelTransfer, deleteRecording, getState, listDrives, listenState, mountDrive, removableDrives, removeDrive, transferRecordings } from "./backend";
 import { GuardedConfirmModal, guardOpenEcho, markModalShown } from "./focus";
 import { pixelExactBox, recordingLabel, skipPast, transferLine, videoLabel } from "./pure";
 import type { Skip } from "./pure";
-import { ERROR_COLOR, FOLDER_PICKER, MODAL_TITLE, NOTE, h, t } from "./shared";
+import { ERROR_COLOR, FOLDER_PICKER, MODAL_TITLE, NOTE, WARN_COLOR, h, t } from "./shared";
 import { fitFilePicker, fitPlayerDialog, narrowDialog } from "./steam-internals";
 
 // Recording list and player. The backend serves the files on 127.0.0.1 (Steam's
@@ -35,8 +35,25 @@ const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
 // USB drive, whose top is hard to find by browsing from the home folder. Game
 // mode mounts only ext4 ones; the others (exFAT and the like) are mounted here
 // when picked.
+const DRIVES_WIDTH = 500;
+
+// A drive as a button: what it is at the left, cut short where long, side at the right.
+function DriveButton({ drive, side, disabled, onClick }: any) {
+    return h(DialogButton, {
+        style: { display: "flex", justifyContent: "space-between", gap: "12px", marginBottom: "8px" },
+        disabled,
+        onClick,
+    }, h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+        drive.kind ? `${t(`drive.${drive.kind}`)} · ${drive.name}` : t("drive.internal")),
+        side ? h("span", { style: { color: "#8b929a", flexShrink: 0, whiteSpace: "nowrap" } }, side) : null);
+}
+
+const freeSpace = (bytes: any) => (bytes !== null && bytes !== undefined ? t("free", { gb: gb(bytes) }) : "");
+
 function DriveModal({ drives, onPick, closeModal }: any) {
     useEffect(markModalShown, []);
+    const title = useRef<any>(null);
+    useLayoutEffect(() => narrowDialog(title.current, DRIVES_WIDTH), []);
     const [mounting, setMounting] = useState("");
     const [notice, setNotice] = useState("");
     const choose = (start: string) => {
@@ -52,21 +69,15 @@ function DriveModal({ drives, onPick, closeModal }: any) {
             else setNotice(t("drive.mount_failed"));
         }).catch(() => setNotice(t("drive.mount_failed"))).finally(() => setMounting(""));
     };
-    const button = (label: string, side: string, onClick: () => void) => h(DialogButton, {
-        style: { display: "flex", justifyContent: "space-between", gap: "12px", marginBottom: "8px" },
-        disabled: !!mounting,
-        onClick,
-    }, h("span", null, label), side ? h("span", { style: { color: "#8b929a" } }, side) : null);
-    const free = (bytes: any) => (bytes !== null && bytes !== undefined ? t("free", { gb: gb(bytes) }) : "");
+    const button = (drive: any, side: string, onClick: () => void) => h(DriveButton, { drive, side, disabled: !!mounting, onClick });
     const unmounted = drives.unmounted ?? [];
     return h(ModalRoot, { closeModal },
-        h("div", { className: staticClasses.Title, style: MODAL_TITLE }, t("drive.title")),
+        h("div", { ref: title, className: staticClasses.Title, style: MODAL_TITLE }, t("drive.title")),
         h(Focusable, { "flow-children": "column" },
-            button(t("drive.internal"), free(drives.internal?.free), () => choose(drives.internal?.start)),
-            ...(drives.drives ?? []).map((drive: any) =>
-                button(`${t(`drive.${drive.kind}`)} · ${drive.name}`, free(drive.free), () => choose(drive.start))),
+            button({}, freeSpace(drives.internal?.free), () => choose(drives.internal?.start)),
+            ...(drives.drives ?? []).map((drive: any) => button(drive, freeSpace(drive.free), () => choose(drive.start))),
             ...unmounted.map((drive: any) =>
-                button(`${t(`drive.${drive.kind}`)} · ${drive.name}`,
+                button(drive,
                     mounting === drive.device ? t("drive.mounting") : t("drive.unmounted", { fstype: FSTYPE_NAMES[drive.fstype] ?? String(drive.fstype).toUpperCase() }),
                     () => mount(drive)))),
         notice ? h("div", { style: { ...NOTE, color: ERROR_COLOR } }, notice)
@@ -92,6 +103,61 @@ export function pickFolder(start: string): Promise<string | null> {
             },
         }), undefined, { fnOnClose: () => { if (!picked) resolve(null); } });
     })).catch(() => null);
+}
+
+// Safely removing a card or USB drive: pressing it here does, so a drive is always
+// named before it goes. Closed meanwhile, a toast tells how it ended.
+function RemoveModal({ drives, closeModal }: any) {
+    useEffect(markModalShown, []);
+    const title = useRef<any>(null);
+    useLayoutEffect(() => narrowDialog(title.current, DRIVES_WIDTH), []);
+    const shown = useRef(true);
+    useEffect(() => () => { shown.current = false; }, []);
+    const [removing, setRemoving] = useState("");
+    const [removed, setRemoved] = useState("");
+    const [error, setError] = useState("");
+    const remove = (drive: any) => {
+        if (removing) return;
+        setRemoving(drive.disk);
+        setError("");
+        removeDrive(drive.disk).then((result: any) => result?.error ?? "", () => "failed").then((code: string) => {
+            const name = drive.name;
+            if (!shown.current) {
+                toaster?.toast?.({ title: t("remove"), body: t(code ? "remove.failed" : "remove.done", { name }) });
+            } else if (code) {
+                setRemoving("");
+                setError(t(`remove.err.${code}`, { name }));
+            } else {
+                setRemoving("");
+                setRemoved(name);
+            }
+        });
+    };
+    const note = (color: string | undefined, text: string) => h("div", { style: color ? { ...NOTE, color } : NOTE }, text);
+    const games = drives.filter((drive: any) => drive.games);
+    return h(ModalRoot, { closeModal },
+        h("div", { ref: title, className: staticClasses.Title, style: MODAL_TITLE }, t("remove")),
+        removed ? h(Focusable, { key: "removed", "flow-children": "column" },
+            h("div", { style: { margin: "4px 0 16px" } }, t("remove.done", { name: removed })),
+            h(DialogButton, { autoFocus: true, onClick: () => closeModal?.() }, t("ok")))
+        : h(Focusable, { key: "drives", "flow-children": "column" },
+            h("div", { style: { ...NOTE, marginBottom: "8px" } }, t(removing ? "remove.wait" : "remove.body")),
+            ...drives.map((drive: any) => h(DriveButton, {
+                key: drive.disk, drive, disabled: !!removing,
+                side: removing === drive.disk ? t("remove.removing") : freeSpace(drive.free),
+                onClick: () => remove(drive),
+            })),
+            ...games.map((drive: any) => note(WARN_COLOR, t("remove.games", { name: drive.name }))),
+            error ? note(ERROR_COLOR, error) : null,
+            drives.length ? null : note(undefined, t("drive.none"))));
+}
+
+// Resolves once the drives are listed and the modal is up; onClose as it closes.
+export function openRemoveDrive(onClose: () => void): Promise<void> {
+    return removableDrives().then((drives: any) => {
+        guardOpenEcho();
+        showModal(h(RemoveModal, { drives: drives ?? [] }), undefined, { fnOnClose: onClose });
+    }).catch(() => {});
 }
 
 // Picks a folder and copies or moves names there in the background, showing
@@ -382,8 +448,9 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
     // (35.33 px with its 20 and 16 px text), so the dialog ran a fraction of a pixel
     // past the scroller, which then moved it on each focus change and touch drag.
     useLayoutEffect(() => {
-        const fit = fitPlayerDialog(holder.current, (dialog: any) => dialog.offsetHeight - slot.current.offsetHeight + 1);
-        if (fit?.box! > 0) setBoxMax(fit!.box);
+        const show = (box: number) => { if (box > 0) setBoxMax(box); };
+        const fit = fitPlayerDialog(holder.current, (dialog: any) => dialog.offsetHeight - slot.current.offsetHeight + 1, show);
+        show(fit?.box ?? 0);
         return fit?.restore;
     }, []);
     useLayoutEffect(() => {

@@ -6,8 +6,8 @@ import manifest from "@decky/manifest";
 import { listenState } from "./backend";
 import { App } from "./panel";
 import { h } from "./shared";
-import { unwatchDisplaySettings, watchDisplaySettings } from "./steam-internals";
-import { PluginListIcon, checkRecording, stateTold, stopWatching, watchRecording } from "./watch";
+import { addHeaderIcon, freeSystemButtons, holdMenuBlur, loadRecordingSounds, unwatchDisplaySettings, watchDisplaySettings } from "./steam-internals";
+import { HeaderIcon, PluginListIcon, checkRecording, notifyListIcon, stateTold, stopWatching, watchRecording } from "./watch";
 
 var index = definePlugin(() => {
     // Heard by the plugin, not the panel: toasts come with the menu closed too.
@@ -17,6 +17,8 @@ var index = definePlugin(() => {
         if (s && s.status !== "idle") watchRecording();
     });
     watchDisplaySettings();
+    loadRecordingSounds();
+    const removeHeaderIcon = addHeaderIcon(h(HeaderIcon, { key: "screen-recorder" }));
     return {
         name: manifest.name,
         content: h(App, null),
@@ -24,6 +26,10 @@ var index = definePlugin(() => {
         onDismount() {
             stopListening();
             stopWatching();
+            removeHeaderIcon();
+            notifyListIcon(null);  // gone from the header before that is drawn again
+            holdMenuBlur(false);
+            freeSystemButtons();
             unwatchDisplaySettings();
         },
     };

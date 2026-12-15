@@ -134,6 +134,18 @@ test("the list pages 100 recordings at a time", () => {
     assert.equal(pure.clampPage(-1, 150), 0);
 });
 
+test("a page is whole rows of the album's columns", () => {
+    // Deck's three columns: 33 full rows, not a last card alone.
+    assert.equal(pure.pageSize(3), 99);
+    assert.equal(pure.pageSize(4), 100);
+    assert.equal(pure.pageSize(5), 100);
+    assert.equal(pure.pageSize(6), 96);
+    assert.equal(pure.pageSize(7), 98);
+    assert.equal(pure.pageCount(99, 99), 1);
+    assert.equal(pure.pageCount(100, 99), 2);
+    assert.equal(pure.clampPage(5, 200, 99), 2);
+});
+
 test("Select All takes the page, or takes it out when all of it is in", () => {
     const other = new Set(["x"]);
     let selected = pure.togglePage(other, ["a", "b"]);
