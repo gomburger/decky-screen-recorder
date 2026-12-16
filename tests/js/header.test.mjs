@@ -83,6 +83,11 @@ test("the icon shows while capturing, and pressing it stops the recording", () =
     rememberState({ capturing: true });
     const shown = HeaderIcon().type();
     assert.equal(shown.type, "Focusable");
+    // Its dot blinks as Steam's: out and back three times in 9 s, then it stays.
+    const [style, dot] = shown.props.children;
+    assert.equal(dot.props.className, "sr-header-dot");
+    assert.match(style.props.children, /\.sr-header-dot \{ animation: sr-header-blink 1\.5s cubic-bezier\(0\.5, 0, 1, 1\) 6 alternate; \}/);
+    assert.match(style.props.children, /@keyframes sr-header-blink \{ from \{ opacity: 1; \} to \{ opacity: 0; \} \}/);
     asked.length = 0;
     answers.stop = () => Promise.reject(new Error("gone"));
     shown.props.onActivate();

@@ -44,7 +44,9 @@ function popup(chosen) {
     const draw = () => {
         at = 0;
         const nodes = all(ShortcutModal({ buttons: ["steam", "menu", "a", "r1"], chosen, closeModal: () => closed++, onSaved: (s) => saved.push(s) }));
-        return { lists: nodes.filter((n) => n.type === "Dropdown"), buttons: nodes.filter((n) => n.type === "DialogButton"), text: JSON.stringify(nodes[0]) };
+        const note = nodes.find((n) => n.props?.style?.minHeight === "32px");
+        return { lists: nodes.filter((n) => n.type === "Dropdown"), buttons: nodes.filter((n) => n.type === "DialogButton"), text: JSON.stringify(nodes[0]),
+            note: { text: JSON.stringify(note), glyphs: all(note).filter((n) => n.type === ButtonGlyph).map((n) => n.props.name) } };
     };
     return draw;
 }
@@ -85,6 +87,19 @@ test("two lists, neither offering the other's button, and a save", async () => {
     await turn();
     assert.equal(shown, null);
     assert.deepEqual([saved, closed], [[{ chosen: ["steam", "r1"] }], 1]);
+});
+
+test("with nothing else to say, the note tells that the game may get the buttons, with STEAM's and ⋯'s pictures", async () => {
+    const draw = popup(["steam", "menu"]);
+    assert.ok(draw().note.text.includes("the game gets these presses too"));
+    assert.deepEqual(draw().note.glyphs, ["steam", "qam"]);
+    draw().lists[1].props.onChange({ data: "r1" });  // Steam's screenshot: that is said instead
+    assert.ok(draw().note.text.includes("takes a screenshot"));
+    assert.deepEqual(draw().note.glyphs, []);
+    answers.capture_shortcut = () => new Promise(() => {});
+    draw().buttons[0].props.onClick();  // and while pressing, what to press
+    assert.ok(draw().note.text.includes("then let go"));
+    assert.deepEqual(draw().note.glyphs, []);
 });
 
 test("STEAM + A warns: settings, ignore or cancel", async () => {

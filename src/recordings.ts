@@ -1,6 +1,6 @@
 // Layer 6: the recordings list, and the ways into the player.
 
-import { DialogButton, Focusable, GamepadButton, ModalRoot, showModal, staticClasses } from "@decky/ui";
+import { DialogButton, Focusable, GamepadButton, ModalRoot, NavEntryPositionPreferences, showModal, staticClasses } from "@decky/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { deleteLeftover, deleteRecording, listRecordings } from "./backend";
 import { GuardedConfirmModal, MENU_ECHO_MS, guardOpenEcho, markMenuOpen, markModalShown, menuReturnedAt } from "./focus";
@@ -9,7 +9,7 @@ import {
     ALBUM_COLUMNS, ALBUM_GAP, albumColumns, basename, clampPage, durationLabel, pageCount, pageSize, recordingLabel,
     selectedNames, sizeLabel, togglePage, toggleSelected, transferLine,
 } from "./pure";
-import { ERROR_COLOR, MODAL_TITLE, NOTE, h, t } from "./shared";
+import { ButtonGlyph, ERROR_COLOR, MODAL_TITLE, NOTE, h, t } from "./shared";
 import { fitPlayerDialog } from "./steam-internals";
 
 export function openRecordings() {
@@ -70,6 +70,8 @@ const ALBUM_CSS = `
 // The title line keeps one height whether it holds the selection's buttons, a
 // running copy or move, or the hint: the cards below never move, and Steam's
 // focus box stays on the card it was on.
+const PAGE_COUNT = { ...MODAL_TITLE, marginBottom: 0, display: "flex", alignItems: "center", gap: "10px", flex: "0 0 auto",
+    fontSize: "20px", color: "#8b929a", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" };
 const ACTION_BUTTON = { width: "auto", minWidth: "72px", flex: "0 0 auto", height: "36px", minHeight: 0, padding: "0 14px" };
 
 function AlbumCard({ item, baseUrl, columns, infos, selecting, selected, onOpen, onDelete, onSelect, onCancel, onButtonDown }: any) {
@@ -244,7 +246,9 @@ function RecordingsModal({ data, closeModal }: any) {
         count();
         return fit?.restore;
     }, []);
-    // Rows of cards, so up/down and left/right move like a grid.
+    // Rows of cards, so up/down and left/right move like a grid. Up or down, into the
+    // card nearest across: Steam otherwise went to the row's first or last focused one.
+    const across = { navEntryPreferPosition: NavEntryPositionPreferences.MAINTAIN_X };
     const rows = [];
     const cards = current === 0 ? [...recovering.map((item: any) => ({ ...item, recovering: true })), ...shown] : shown;
     for (let i = 0; i < cards.length; i += columns) rows.push(cards.slice(i, i + columns));
@@ -260,13 +264,14 @@ function RecordingsModal({ data, closeModal }: any) {
                 button(t("move"), () => start("move"), !names.length || !!line),
                 button(t("delete"), removeSelected, !names.length || !!line),
                 // This page: all of it, or, when it all is, none of it.
-                button(t("select.all"), () => setSelected((last) => togglePage(last, shown.map((item: any) => item.name)))))
+                button(t(shown.length && shown.every((item: any) => selected.has(item.name)) ? "select.none" : "select.all"), () => setSelected((last) => togglePage(last, shown.map((item: any) => item.name)))))
             : items.length ? h("div", { className: "sr-actions" },
                 line ? h("div", { style: { flex: "0 1 260px", minWidth: 0 } },
                     h("div", { className: "sr-fit", style: { ...NOTE, fontVariantNumeric: "tabular-nums" } }, t(line.key, line.values)),
                     h("div", { className: "sr-bar" }, h("div", { style: { width: `${line.values.percent}%` } })))
-                : pages > 1 ? h("div", { className: "sr-fit", style: { ...NOTE, fontVariantNumeric: "tabular-nums" } },
-                    t("page.hint", { page: current + 1, pages })) : null) : null),
+                // L1 and R1 on either side of the page, which reads like the player's count.
+                : pages > 1 ? h("div", { className: staticClasses.Title, style: PAGE_COUNT },
+                    h(ButtonGlyph, { name: "l1" }), `${current + 1} / ${pages}`, h(ButtonGlyph, { name: "r1" })) : null) : null),
         // Steam's footer already shows A, X, the menu button and B; only an empty
         // folder needs a line.
         items.length || recovering.length ? null : h("div", { style: { ...NOTE, marginBottom: "10px" } }, t("recordings.empty")),
@@ -274,6 +279,7 @@ function RecordingsModal({ data, closeModal }: any) {
         ...rows.map((row) => h(Focusable, {
             key: row[0].name,
             "flow-children": "row",
+            ...across,
             style: { display: "flex", gap: `${ALBUM_GAP}px`, marginBottom: `${ALBUM_GAP}px` },
         }, ...row.map((item: any) => item.recovering ? h(RecoveringCard, { key: item.name, item, columns, onCancel, onButtonDown, onDelete: () => removeLeftover(item) }) : h(AlbumCard, {
             key: item.name, item, baseUrl, columns, infos, selecting,
@@ -286,6 +292,7 @@ function RecordingsModal({ data, closeModal }: any) {
         })))),
         pages > 1 ? h(Focusable, {
             "flow-children": "row",
+            ...across,
             style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "12px" },
             onCancelButton: onCancel,
             onButtonDown,

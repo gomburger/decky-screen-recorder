@@ -2436,6 +2436,7 @@ class Lifecycle(unittest.TestCase):
         main.read_root_prop, main.write_root_prop = self.root_prop_originals
         main.RESTORE_FILE = self.restore_file
         main._rgb10_order = None
+        main._planes_unreadable.clear()
         self.temp.cleanup()
 
     def test_root_ffmpeg_keeps_no_mesa_cache(self):
@@ -2686,6 +2687,83 @@ class Lifecycle(unittest.TestCase):
         asleep = main.time_asleep
         for how in ("watch", "capture", "hand"):
             asyncio.run(scenario(how))
+
+    def test_a_coming_sleep_saves_the_recording(self):
+        """Told by logind before it comes: saved while the sleep is held off, then let go."""
+        pid_file = os.path.join(self.temp.name, "hold.pid")
+        told = "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)"
+        holding = []
+
+        async def scenario():
+            main.state = main.State()
+            await main.start_recording()
+            self.assertEqual(main.state.status, "recording", main.state.error_detail)
+            watch = main.state.sleep_watch
+            for _ in range(150):
+                if main.state.status == "idle":
+                    break
+                await asyncio.sleep(0.1)
+            await asyncio.wait_for(watch, 5)
+
+        def hold_alive():
+            with open(pid_file) as file:
+                return os.path.exists(f"/proc/{file.read().strip()}")
+
+        async def mux_recording(*args, **kwargs):
+            holding.append(hold_alive())
+            return await mux(*args, **kwargs)
+
+        cmds, mux = main.sleep_watch_cmds, main.mux_recording
+        main.sleep_watch_cmds = lambda: (["sh", "-c", f"sleep 2; echo '{told}'; exec sleep 60"],
+                                         ["sh", "-c", f"echo $$ > {pid_file}; exec sleep 60"])
+        main.mux_recording = mux_recording
+        try:
+            asyncio.run(scenario())
+        finally:
+            main.sleep_watch_cmds, main.mux_recording = cmds, mux
+        self.assertEqual((main.state.error, main.state.error_detail, main.state.finished), ("slept", "", 1))
+        self.assertTrue(os.path.exists(main.state.last_file))
+        self.assertEqual(holding, [True])  # held off while saving
+        self.assertFalse(hold_alive())  # and let go after
+
+    def test_a_recording_goes_on_without_hearing_of_sleep(self):
+        """No watch: the recording is as before. A stop by hand lets the hold go."""
+        pid_file = os.path.join(self.temp.name, "hold.pid")
+
+        async def scenario(listen):
+            main.state = main.State()
+            main.sleep_watch_cmds = lambda: (listen, ["sh", "-c", f"echo $$ > {pid_file}; exec sleep 60"])
+            await main.start_recording()
+            self.assertEqual(main.state.status, "recording", main.state.error_detail)
+            watch = main.state.sleep_watch
+            await asyncio.sleep(1.5)
+            self.assertEqual(main.state.status, "recording")
+            await main.finish_recording()
+            await asyncio.wait_for(asyncio.gather(watch, return_exceptions=True), 5)
+
+        cmds = main.sleep_watch_cmds
+        try:
+            for listen in (["/nonexistent/gdbus"], ["sleep", "60"]):
+                with self.assertLogs(main.log, logging.INFO) as logs:
+                    asyncio.run(scenario(listen))
+                self.assertEqual((main.state.error, main.state.finished), ("", 1), listen)
+                if listen[0] == "sleep":
+                    with open(pid_file) as file:
+                        self.assertFalse(os.path.exists(f"/proc/{file.read().strip()}"))
+                else:
+                    self.assertTrue(any("cannot hear of a sleep" in line for line in logs.output))
+        finally:
+            main.sleep_watch_cmds = cmds
+
+    def test_sleep_watch_commands(self):
+        listen, hold = main.sleep_watch_cmds()
+        self.assertEqual(listen[:2], ["gdbus", "monitor"])
+        self.assertIn("--mode=delay", hold)
+        self.assertIn("--what=sleep", hold)
+        self.assertTrue(main.SLEEP_SIGNAL_RE.search(
+            "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)"))
+        self.assertFalse(main.SLEEP_SIGNAL_RE.search(
+            "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (false,)"))
 
     def test_sound_after_a_sleep_is_left_out(self):
         """Its times are as much later as the sleep took."""
@@ -3763,7 +3841,7 @@ gamescope.config.known_displays.panel = {
             begun = time.monotonic()
             if after is not None:
                 asyncio.get_running_loop().call_later(0.1, monitor, after)
-            await main.new_screen_shaders(mode)
+            await main.new_screen_shaders((*mode, mode != (800, 1280)))  # KMS: HDR10 on the monitor
             await asyncio.sleep(0)
             return list(outputs), time.monotonic() - begun
 
@@ -3784,6 +3862,63 @@ gamescope.config.known_displays.panel = {
                 answers, took = await changed(True, (1234, 567))
             self.assertEqual(answers, [True, True])
             self.assertLess(took, main.LIT_OUTPUT_WAIT_SEC + 0.2)
+
+        with unittest.mock.patch.multiple(main, DRM_CLASS_DIR=drm, read_root_prop=read, plane_shaders=shaders,
+                                          new_screen_colors=colors):
+            asyncio.run(scenario())
+
+    def test_hdr_turned_on_or_off_is_waited_for_until_gamescope_tells_it(self):
+        """KMS sees HDR turned on or off in the same mode a moment after gamescope's property: shaders and colors as both say."""
+        drm = os.path.join(self.temp.name, "drm")
+
+        def output(name, enabled, modes):
+            os.makedirs(os.path.join(drm, name), exist_ok=True)
+            for file, text in (("enabled", "enabled" if enabled else "disabled"), ("modes", modes)):
+                with open(os.path.join(drm, name, file), "w") as out:
+                    out.write(text + "\n")
+        gamescope = {}
+
+        async def read(name):
+            return gamescope["hdr"] if name == main.HDR_OUTPUT_PROP else "0"
+        outputs = []
+
+        async def shaders(output_hdr):
+            outputs.append(output_hdr)
+            return []
+
+        async def colors(output_hdr):
+            outputs.append(output_hdr)
+
+        async def changed(screen, before, after=None):
+            outputs.clear()
+            gamescope["hdr"] = before
+            begun = time.monotonic()
+            if after is not None:
+                asyncio.get_running_loop().call_later(0.1, gamescope.__setitem__, "hdr", after)
+            await main.new_screen_shaders(screen)
+            await asyncio.sleep(0)
+            return list(outputs), time.monotonic() - begun
+
+        async def scenario():
+            main.state = main.State()
+            output("card0-eDP-1", False, "800x1280")
+            output("card0-DP-1", True, "1920x1080")
+            for hdr in (1, 0):
+                answers, took = await changed((1920, 1080, hdr), str(1 - hdr), after=str(hdr))
+                self.assertEqual(answers, [bool(hdr)] * 2)
+                self.assertTrue(0.09 < took < 0.3, took)
+            answers, took = await changed((1920, 1080, 1), "1")  # told at once
+            self.assertEqual(answers, [True, True])
+            self.assertLess(took, 0.09)
+            with self.assertLogs(main.log, "WARNING"):  # as KMS has it
+                answers, took = await changed((1920, 1080, 1), "0")
+            self.assertEqual(answers, [True, True])
+            self.assertLess(took, main.LIT_OUTPUT_WAIT_SEC + 0.2)
+            output("card0-eDP-1", True, "800x1280")  # Deck's panel: gamescope says HDR, KMS sends no metadata
+            output("card0-DP-1", False, "")
+            answers, took = await changed((800, 1280, 0), "1")
+            self.assertEqual(answers, [False, False])
+            self.assertLess(took, 0.09)
 
         with unittest.mock.patch.multiple(main, DRM_CLASS_DIR=drm, read_root_prop=read, plane_shaders=shaders,
                                           new_screen_colors=colors):
@@ -3857,6 +3992,20 @@ gamescope.config.known_displays.panel = {
         main.state = main.State()
         main.load_prefs()
         self.assertFalse(main.watch_state()["sounds"])
+
+    def test_saved_toast_is_kept(self):
+        prefs_file = main.PREFS_FILE
+        main.PREFS_FILE = os.path.join(self.temp.name, "prefs.json")
+        self.addCleanup(setattr, main, "PREFS_FILE", prefs_file)
+        plugin = main.Plugin()
+        main.state = main.State()
+        self.assertTrue(main.watch_state()["saved_toast"])
+        self.assertFalse(asyncio.run(plugin.set_saved_toast(False))["prefs"]["saved_toast"])
+        main.state.status = "recording"
+        self.assertFalse(asyncio.run(plugin.set_saved_toast(True))["prefs"]["saved_toast"])
+        main.state = main.State()
+        main.load_prefs()
+        self.assertFalse(main.watch_state()["saved_toast"])
 
     def test_tools_are_kept(self):
         prefs_file = main.PREFS_FILE

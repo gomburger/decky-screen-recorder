@@ -170,3 +170,30 @@ test("a damaged stretch is skipped further each time it fails again", () => {
     assert.equal(pure.skipPast(129.5, 130, null), null);
     assert.equal(pure.skipPast(10, NaN, null), null);
 });
+
+test("the pinned tabs' names fold as far as the panel scrolls past where they were pinned", () => {
+    assert.equal(pure.tabsFold(100, 120, 18), 0);
+    assert.equal(pure.tabsFold(120, 120, 18), 0);
+    assert.equal(pure.tabsFold(129, 120, 18), 0.5);
+    assert.equal(pure.tabsFold(138, 120, 18), 1);
+    assert.equal(pure.tabsFold(900, 120, 18), 1);
+});
+
+test("a page too short to pin the tabs gets room under it, and only what is missing", () => {
+    // The Saved tab: 59 px to scroll, 138 needed (the tabs at 120, their names 18).
+    assert.equal(pure.pageRoom(138, 559, 500, 0), 79);
+    // With that room in, it stays as it is rather than growing.
+    assert.equal(pure.pageRoom(138, 559 + 79, 500, 79), 79);
+    // A long page needs none, and gives back what it had.
+    assert.equal(pure.pageRoom(138, 1400, 500, 0), 0);
+    assert.equal(pure.pageRoom(138, 1400 + 79, 500, 79), 0);
+    // Fractions of a pixel round up, so the names fold all the way.
+    assert.equal(pure.pageRoom(138.4, 559, 500, 0), 80);
+});
+
+test("the pinned record card folds pixel for pixel as the panel scrolls", () => {
+    assert.deepEqual([-3, 0, 11, 22, 200].map((top) => pure.cardFold(top, 64, 42)), [
+        { fold: 0, height: 64 }, { fold: 0, height: 64 }, { fold: 0.5, height: 53 }, { fold: 1, height: 42 }, { fold: 1, height: 42 }]);
+    // Nothing to fold: it stays as it is.
+    assert.deepEqual(pure.cardFold(50, 42, 42), { fold: 0, height: 42 });
+});

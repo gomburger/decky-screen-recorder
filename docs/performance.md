@@ -37,6 +37,8 @@ The game's own benchmark (65 seconds), repeated for each state. The GPU was abou
 | HDR: recording CPU | | 15% | **13%** |
 | Extra gamescope CPU | | **0%** | +1% |
 
+Each run's change is taken against the not-recording runs just before and after it ([How It Was Measured](#how-it-was-measured)), so the same average FPS can show a slightly different change, as KMS and PipeWire do in HDR.
+
 ### Placid Plastic Duck Simulator
 
 A light game that runs at the display's 90 Hz. Measured for 30 seconds at a time from a fixed view.
@@ -106,7 +108,7 @@ The system's used memory (total minus available) and the GPU memory that the dri
 
 ## Where the Cost Comes From
 
-**KMS** reads the layers that the display hardware shows (the game, and overlays such as Steam's menus and the performance overlay) and combines them on the GPU for the recording only. It does this when a new frame of the game reaches the screen, so each game frame is recorded once. gamescope keeps handing the game straight to the display, as it does when nothing records. Some rare pictures, such as video in the NV12 format, cannot be read this way. Then KMS turns on gamescope's forced composition, which combines every frame on the GPU and costs about as much as KMS did in 0.13.0.
+**KMS** reads the layers that the display hardware shows (the game, and overlays such as Steam's menus and the performance overlay) and combines them on the GPU for the recording only. It does this when a new frame of the game reaches the screen, so each game frame is recorded once. gamescope keeps handing the game straight to the display, as it does when nothing records. Some rare pictures, such as video in the NV12 format, cannot be read this way. Then KMS turns on gamescope's forced composition and keeps it on until the recording ends, even after that picture is gone. Forced composition combines every frame on the GPU and costs about as much as KMS did in 0.13.0.
 
 **PipeWire and Steam recording** leave the screen as it is, but gamescope draws a second copy of every frame for the recording, which shows in gamescope's CPU and GPU use. PipeWire hands that copy straight to the GPU's encoder. Steam's recording encodes it inside the `steam` process.
 

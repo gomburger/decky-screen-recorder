@@ -26,11 +26,13 @@ const ICONS: Record<string, any[]> = {
 // No rounded corners: at Deck's 1.5 scale some of their half-clear pixels stayed on
 // screen where the focus had been.
 const STYLE = `
-.sr-tabs { display: flex; gap: 2px; margin: -12px 16px 4px; border-bottom: 1px solid rgba(255, 255, 255, 0.12); }
-.sr-tab { flex: 1 1 0; min-width: 0; box-sizing: border-box; padding: 7px 0 5px; display: flex; flex-direction: column; align-items: center; gap: 4px;
+.sr-tabs { display: flex; gap: 2px; margin: -12px 16px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.12); }
+.sr-tab { flex: 1 1 0; min-width: 0; box-sizing: border-box; padding: 7px 0 5px; display: flex; flex-direction: column; align-items: center;
+    gap: calc(4px * (1 - var(--sr-fold, 0)));
     color: #8b929a; border-bottom: 2px solid transparent; cursor: pointer; }
 .sr-tab-side { flex: 0 0 20px; align-self: center; color: #8b929a; }
-.sr-tab-label { max-width: 100%; font-size: 12px; font-weight: bold; line-height: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sr-tab-label { max-width: 100%; font-size: 12px; font-weight: bold; line-height: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    flex: none; height: calc(14px * (1 - var(--sr-fold, 0))); opacity: calc(1 - var(--sr-fold, 0)); }
 .sr-tab.sr-tab-on { color: #fff; border-bottom-color: #1a9fff; }
 .sr-tab.gpfocus { color: #0e141b; background: #fff; }
 .sr-tab-page { overflow-x: clip; }
@@ -106,7 +108,9 @@ export function useTab(tabs: string[]): [string, (tab: string) => void] {
 
 // The shown tab's contents, under the tabs. Only a change of tab moves them, not the
 // panel coming up or back from a menu.
-export function TabPage({ tab, children }: any) {
+// onTap: a finger lifted on them, not after dragging (a drag cancels the pointer).
+// A touch puts focus on a row without the tabs on the way, as the gamepad has.
+export function TabPage({ tab, onTap, children }: any) {
     const page = useRef<HTMLElement | null>(null);
     const last = useRef(tab);
     useLayoutEffect(() => {
@@ -118,15 +122,30 @@ export function TabPage({ tab, children }: any) {
             { transform: "none", opacity: 1 },
         ], SLIDE);
     }, [tab]);
-    return h("div", { className: "sr-tab-page" }, h("div", { key: tab, ref: page }, children));
+    return h("div", { className: "sr-tab-page", onPointerUp: onTap }, h("div", { key: tab, ref: page }, children));
 }
 
-// stickAt: where the row stays as the panel scrolls, under Decky's title; null
-// while recording, when the status card and the stop button stay there instead.
-// stuck: it is there now, over what scrolls up. It then covers the title's
-// place too, which is see-through; where it rests that was the record button's.
+// The names and the gap above them, folded away as the panel scrolls on past where
+// the tabs were pinned (--sr-fold, 0 to 1, set by the panel as it scrolls). The row
+// keeps its place in the panel with a margin as tall as what is folded, so nothing
+// under it moves but with the scrolling. The 4 px under the tabs is in that margin
+// too: as their own, it collapsed into it, and the page jumped by it as they folded.
+export const TAB_FOLD_PX = 18;
+// As the names fold, the row also goes up to the record card over it, from where it
+// stuck to this much closer, the room between them shrinking with it: the panel
+// folds them over both, so what is under the row still moves with the scrolling.
+export const TAB_GAP_FOLD_PX = 8;
+export function foldTabs(row: any, fold: number) {
+    row?.style?.setProperty?.("--sr-fold", String(fold));
+}
+
+// stickAt: where the row stays as the panel scrolls, under the record card pinned
+// over it; null until the panel has measured where that is.
+// stuck: it is there now, over what scrolls up. It then covers as much above it
+// (cover, the room between it and the card, less what has folded), where what
+// scrolls up would show.
 // pin: scrolls them up to where they stay, for focus on them while pinned.
-export function TabRow({ tabs, tab, onTab, stickAt = null, stuck = false, rowRef, pin }: any) {
+export function TabRow({ tabs, tab, onTab, stickAt = null, stuck = false, cover = 0, rowRef, pin }: any) {
     const [drawnAt] = useState(Date.now);
     const onFocus = (id: string) => {
         if (id !== tab && Date.now() - Math.max(drawnAt, panelShownAt) >= FOCUS_GUARD_MS) onTab(id);
@@ -134,11 +153,12 @@ export function TabRow({ tabs, tab, onTab, stickAt = null, stuck = false, rowRef
     // L1 and R1 at the ends, where the tools leave them room: with five tabs the names need it.
     const side = (name: string) => (tabs.length < TABS.length ? h("div", { key: name, className: "sr-tab-side", "aria-hidden": true }, h(ButtonGlyph, { name })) : null);
     // In a group as the record button's: the panel's top shows with the tabs.
-    const style = stickAt === null ? undefined : {
-        position: "sticky", top: `${stickAt}px`, zIndex: 3, background: PANEL_BACKGROUND, ...(stuck ? { boxShadow: PINNED_SHADOW } : {}),
+    const style = stickAt === null ? { marginBottom: "4px" } : {
+        position: "sticky", top: `calc(${stickAt}px - ${TAB_GAP_FOLD_PX}px * var(--sr-fold, 0))`, zIndex: 3, background: PANEL_BACKGROUND, ...(stuck ? { boxShadow: PINNED_SHADOW } : {}),
+        marginBottom: `calc(4px + ${TAB_FOLD_PX}px * var(--sr-fold, 0))`,
     };
     return h("div", { ref: rowRef, style }, h("style", null, STYLE),
-        stuck ? h("div", { className: "sr-tabs-cover", style: { height: `${stickAt}px`, background: PANEL_BACKGROUND } }) : null,
+        stuck && cover > 0 ? h("div", { className: "sr-tabs-cover", style: { height: `max(0px, calc(${cover}px - ${TAB_GAP_FOLD_PX}px * var(--sr-fold, 0)))`, background: PANEL_BACKGROUND } }) : null,
         (stickAt !== null && pin ? (row: any) => PinnedGroup(pin, row) : TopGroup)(h(Focusable, {
         className: "sr-tabs",
         role: "tablist",

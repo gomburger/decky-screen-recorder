@@ -58,7 +58,7 @@
 //   handed back after a menu, and the record button's guard counts from mount only.
 // - The Quick Access scroller, found by its overflow style, and .gpfocus
 //   (findScroller, resetPanelScroll in focus.ts; panel.ts): the panel may open
-//   scrolled, and the status card is not pinned while recording.
+//   scrolled, and the record card and the tabs are not pinned or folded.
 //
 // @decky/ui props its types do not list
 // - Focusable's scrollIntoViewWhenChildFocused and fnScrollIntoViewHandler (TopGroup

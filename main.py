@@ -619,10 +619,11 @@ SCREEN_REPLY = struct.Struct("<IIIIIQI4I4II")
 PLANES_REQUEST = b"p"
 # zerocopy.COMPOSITED and APART, which get no answer: whether gamescope composites.
 PLANES_TOLD = {b"c": True, b"a": False}
-# zerocopy.SCREEN_CHANGED, then SCREEN_MODE: another screen is lit, in this mode;
-# answered with the shaders for it.
+# zerocopy.SCREEN_CHANGED, then SCREEN_MODE: another screen is lit, in this mode, or
+# HDR was turned on or off for it; whether its output takes HDR10. Answered with the
+# shaders for it.
 PLANES_SCREEN_CHANGED = b"d"
-SCREEN_MODE = struct.Struct("=2I")
+SCREEN_MODE = struct.Struct("=2IB")
 # The answer to PLANES_REQUEST: how many, then for each lit plane its id, the CRTC it
 # is on, and SCREEN_REPLY's fields from the fb id to the pitches; the fds in that order.
 PLANES_COUNT = struct.Struct("<I")
@@ -815,8 +816,8 @@ def serve_screen(sock, grab, grab_planes=None, composited=None, changed=None):
     """Answer zerocopy.py's requests on sock until it hangs up (a thread's work: it
     blocks). grab() gives (SCREEN_REPLY's fields after ok, fds) or None, and
     grab_planes(), for PLANES_REQUEST, (the reply, fds); the fds go with the reply
-    and are closed here. composited(whether) hears what PLANES_TOLD says; changed(mode),
-    for PLANES_SCREEN_CHANGED, gives plane_shaders' list, empty to keep those it has."""
+    and are closed here. composited(whether) hears what PLANES_TOLD says; changed(screen),
+    SCREEN_MODE's (width, height, HDR) for PLANES_SCREEN_CHANGED, gives plane_shaders' list, empty to keep those it has."""
     with sock:
         while True:
             try:
@@ -2581,6 +2582,9 @@ class State:
             "close_on_start": False,
             # Steam's recording sounds at the start and the end (the frontend plays them).
             "sounds": True,
+            # A notification for each recording saved as asked (the frontend raises it);
+            # one that ended by itself is always told.
+            "saved_toast": True,
             # Start and stop recording with two of the Deck's buttons.
             "shortcut": False, "shortcut_buttons": list(DEFAULT_SHORTCUT),
             # Show the panel's tools tab.
@@ -2647,6 +2651,7 @@ class State:
         self.size = (0, 0)
         self.scaled_to = None  # the video's size, when not the screen's (limit_size)
         self.monitor = None
+        self.sleep_watch = None  # watch_sleep, until the recording is saved
         self.panel_saved = None
         # CompositeColors, when this recording sets original colors by it ("auto").
         self.composite_colors = None
@@ -2714,6 +2719,8 @@ def load_prefs():
         state.prefs["close_on_start"] = saved["close_on_start"]
     if isinstance(saved.get("sounds"), bool):
         state.prefs["sounds"] = saved["sounds"]
+    if isinstance(saved.get("saved_toast"), bool):
+        state.prefs["saved_toast"] = saved["saved_toast"]
     if isinstance(saved.get("shortcut"), bool):
         state.prefs["shortcut"] = saved["shortcut"]
     if isinstance(saved.get("tools"), bool):
@@ -3277,8 +3284,9 @@ async def refresh_original_note():
 
 def planes_usable():
     """Whether KMS can read the screen's planes, as far as known: only checked by a
-    recording (zerocopy_supported)."""
-    return _zerocopy_ok is not False and zerocopy_wanted()
+    recording (zerocopy_supported, _planes_unreadable)."""
+    return (_zerocopy_ok is not False and zerocopy_wanted()
+            and (not _planes_unreadable or display_devices()[0] not in _planes_unreadable))
 
 
 def original_color_warning(output_hdr, app_hdr=False):
@@ -3355,6 +3363,7 @@ def watch_state():
         "compare_step": state.compare_step,
         "method": state.prefs["method"],
         "sounds": state.prefs["sounds"],
+        "saved_toast": state.prefs["saved_toast"],
         "close_on_start": state.prefs["close_on_start"],
         "shortcut_starts": state.shortcut_starts,
         "shortcut_held": state.shortcut_held,
@@ -3801,6 +3810,12 @@ ZEROCOPY_IN_NONE, ZEROCOPY_IN_GAMMA22, ZEROCOPY_IN_PQ = 0, 1, 2
 # otherwise is asked again at the next recording.
 _zerocopy_ok = None
 ZEROCOPY_UNSUPPORTED = 3  # zerocopy.EXIT_UNSUPPORTED
+# zerocopy.py's words (Display) for a display driver that does not give what reading
+# the planes needs. Kept for that KMS device while the plugin runs, so the next
+# recordings go at once the way such a start falls back to (start_recording); any
+# other failure to start, such as nothing on the screen, is tried again.
+PLANES_DRIVER_ERRORS = ("does not list its planes", "no KMS planes", "does not tell what its planes hold")
+_planes_unreadable = {}  # KMS device -> zerocopy.py's line
 
 
 def zerocopy_wanted():
@@ -3931,15 +3946,24 @@ def lit_outputs_have(mode):
     return bool(lit) and all(lit)
 
 
-async def new_screen_shaders(mode):
-    """plane_shaders for the screen lit now, in this mode; its original colors follow."""
+async def new_screen_shaders(screen):
+    """plane_shaders for the screen lit now: SCREEN_MODE's (width, height, whether it
+    takes HDR10 as KMS has it); its original colors follow."""
+    mode, hdr = tuple(screen[:2]), screen[2]
     deadline = time.monotonic() + LIT_OUTPUT_WAIT_SEC
     while not await asyncio.to_thread(lit_outputs_have, mode):
         if time.monotonic() > deadline:  # a mode gamescope made up is in no list
             log.warning("no lit output has the new mode %dx%d", *mode)
             break
         await asyncio.sleep(0.005)
-    output_hdr = external_display() and await read_root_prop(HDR_OUTPUT_PROP) == "1"
+    external = await asyncio.to_thread(external_display)
+    output_hdr = external and bool(hdr)
+    # gamescope's properties, which the shaders and colors read too, change first.
+    while external and (await read_root_prop(HDR_OUTPUT_PROP) == "1") != output_hdr:
+        if time.monotonic() > deadline:
+            log.warning("gamescope does not tell the screen's HDR as KMS does (%s)", "on" if output_hdr else "off")
+            break
+        await asyncio.sleep(0.005)
     shaders = await plane_shaders(output_hdr)
     task = asyncio.create_task(new_screen_colors(output_hdr))
     state.screen_tasks.add(task)
@@ -3962,10 +3986,10 @@ async def new_screen_colors(output_hdr):
             note_display_change(state.panel_saved)
 
 
-def screen_changed(loop, mode):
+def screen_changed(loop, screen):
     """new_screen_shaders, from the thread that serves the screen."""
     try:
-        shaders = asyncio.run_coroutine_threadsafe(new_screen_shaders(mode), loop).result(SCREEN_SHADERS_LIMIT_SEC)
+        shaders = asyncio.run_coroutine_threadsafe(new_screen_shaders(screen), loop).result(SCREEN_SHADERS_LIMIT_SEC)
     except Exception:  # or a time-out; the plugin may be unloading
         log.exception("no shaders for the new screen")
         return []
@@ -4214,6 +4238,12 @@ async def start_recording(method=None):
             if not zerocopy_wanted():
                 log.info("capture without copies is turned off (%s)", ZEROCOPY_OFF_MARK)
             state.planes = method == "kms" and state.zerocopy
+            card = display_devices()[0] if state.planes else ""
+            if card in _planes_unreadable:
+                # Where a start that fails so falls back to: ffmpeg for SDR.
+                log.warning("KMS capture from the planes skipped, as it failed before: %s", _planes_unreadable[card])
+                state.planes = False
+                state.zerocopy = bool(hdr)
             # ffmpeg's KMS HDR filters record the screen's own size.
             size, kbps = limit_size(screen, method != "kms" or state.zerocopy or not hdr)
             if method == "kms":
@@ -4255,6 +4285,10 @@ async def start_recording(method=None):
                     raise
                 video = None
                 from_planes, state.planes = state.planes, False
+                told = next((line for line in state.capture_log.tail().splitlines()
+                             if any(words in line for words in PLANES_DRIVER_ERRORS)), None)
+                if from_planes and told:
+                    _planes_unreadable[card] = told
                 if from_planes:
                     # The composited screen instead, with its colors set throughout.
                     if state.composite_colors:
@@ -4353,6 +4387,7 @@ async def start_recording(method=None):
             state.starts_written = True
         state.status = "recording"
         state.monitor = asyncio.create_task(monitor_capture())
+        state.sleep_watch = asyncio.create_task(watch_sleep())
         publish()
         if state.prefs["mic"] and mic is None:
             fail("mic_missing")
@@ -4395,6 +4430,50 @@ SLEPT_SEC = 1
 
 def slept_while_recording():
     return time_asleep() - state.slept_before > SLEPT_SEC
+
+
+# logind tells of a sleep before it comes (PrepareForSleep) and waits for the delay
+# locks taken before, up to InhibitDelayMaxSec (5 s on Deck): the recording is stopped
+# and saved then, ending where the sleep begins. A save that takes longer goes on after
+# it. One not told of (the watch did not start) is found after it, as before.
+SLEEP_SIGNAL_RE = re.compile(r"\.PrepareForSleep \(true,?\)")
+
+
+def sleep_watch_cmds():
+    """(what tells of a coming sleep, what holds it off), both as the user."""
+    return (["gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1",
+             "--object-path", "/org/freedesktop/login1"],
+            ["systemd-inhibit", "--what=sleep", "--mode=delay", "--who=Screen Recorder",
+             "--why=Saving the recording", "sleep", "infinity"])
+
+
+async def watch_sleep():
+    """From the start of a recording until it is saved (finish_recording ends this)."""
+    listen = hold = None
+    try:
+        listen_cmd, hold_cmd = sleep_watch_cmds()
+        # Listening first: a hold with no one to hear the sleep would only delay it.
+        listen = await asyncio.create_subprocess_exec(
+            *as_user(listen_cmd), env=clean_env(), stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        hold = await asyncio.create_subprocess_exec(
+            *as_user(hold_cmd), env=clean_env(), stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        async for line in listen.stdout:
+            if SLEEP_SIGNAL_RE.search(line.decode(errors="replace")):
+                log.info("a sleep is coming: saving the recording")
+                if state.compare_step:
+                    state.compare_cancel = True
+                await finish_recording("slept")
+                return
+        log.warning("cannot hear of a sleep before it comes: the watch ended")
+    except OSError as error:
+        log.warning("cannot hear of a sleep before it comes: %s", error)
+    finally:
+        for process in (hold, listen):
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.wait()
 
 
 async def monitor_capture():
@@ -4515,6 +4594,8 @@ async def finish_recording(error=""):
             except Exception as mux_error:
                 log.exception("save failed")
                 fail_save(mux_error, work_dir)
+        if state.sleep_watch is not None and state.sleep_watch is not asyncio.current_task():
+            state.sleep_watch.cancel()  # saved: a sleep may come
         state.reset_capture()
         refresh_latest()
         state.status = "idle"
@@ -5066,6 +5147,7 @@ LOG_REASONS = (
     ("turned off (", "off"),
     ("FFmpeg is libavcodec", "ffmpeg"), ("no FFmpeg ", "ffmpeg"), ("AVCodecContext is not laid out", "ffmpeg"),
     ("FFmpeg has no h264_vaapi", "encoder"),
+    ("first picture cannot be read", "format"),
     ("target not found", "no_screen"), ("nothing on the screen", "no_screen"), ("had no picture for a second", "no_screen"),
     ("had no framebuffer", "no_screen"), ("has no framebuffer", "no_screen"),
     ("does not tell what its planes hold", "driver"), ("does not list its planes", "driver"), ("no KMS planes", "driver"),
@@ -5152,6 +5234,8 @@ def log_entries(text):
             else:
                 unsupported = reason
         elif first.startswith("capture without copies is turned off"):
+            why = log_reason(first)
+        elif first.startswith("KMS capture from the planes skipped"):
             why = log_reason(first)
         elif first.startswith("capture attempt "):
             attempt = log_reason(message.partition("\n")[2] or message)
@@ -5408,6 +5492,12 @@ class Plugin:
     async def set_sounds(self, enabled):
         if state.status == "idle":
             state.prefs["sounds"] = enabled is True
+            save_prefs()
+        return snapshot()
+
+    async def set_saved_toast(self, enabled):
+        if state.status == "idle":
+            state.prefs["saved_toast"] = enabled is True
             save_prefs()
         return snapshot()
 

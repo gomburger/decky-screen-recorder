@@ -30,8 +30,8 @@ Install updates the same way. Your settings are kept.
 ## Quick Start
 
 1. Open **Decky → Screen Recorder** in the Quick Access menu.
-2. Press **Start Recording**. The recording card shows the elapsed time.
-3. Open the Quick Access menu again and press **Stop and Save**. You can also select the recording icon in Steam's top bar, or use the [recording shortcut](#settings).
+2. Press the **Start Recording** card at the top. While recording, it shows the elapsed time.
+3. Open the Quick Access menu again and press the card to stop and save. You can also select the recording icon in Steam's top bar, or use the [recording shortcut](#settings).
 4. Recordings are saved to `~/Videos/ScreenRecorder` (can be changed) as `Recording_<date-time>_<method>.mp4`.
 
 ## Capture Methods
@@ -40,7 +40,7 @@ Choose one from the **Capture Method** dropdown. The default is KMS.
 
 | Method | What it records | Notes |
 |---|---|---|
-| **KMS** | Everything on screen, including the mouse cursor and overlays | Reads what the display shows directly. Turns on gamescope's forced composition only for what it cannot read, such as some rare video formats. |
+| **KMS** | Everything on screen, including the mouse cursor and overlays | Reads what the display shows directly. If it meets something it cannot read, such as some rare video formats, it turns on gamescope's forced composition from then until the recording ends, which costs more performance. |
 | **PipeWire** | Game, Steam UI, Quick Access menu, and notifications | Records the copy of the screen that gamescope draws for recording. |
 
 Connecting or disconnecting a monitor does not stop the recording. The video keeps the size of the screen it started on, with black bars if the new screen has another shape. Only the fallback methods (see [Known Limitations](#known-limitations)) save and stop instead.
@@ -58,7 +58,7 @@ See the [performance report](docs/performance.md) for the full results and chart
 
 ## Settings
 
-The panel has five tabs: **Display**, **Audio**, **Settings**, **Tools** and **Saved**. Move between them with L1/R1. The recording button and the recording card stay above the tabs. The Tools tab is hidden until you turn on **Show Tools Tab**.
+The panel has five tabs: **Display**, **Audio**, **Settings**, **Tools** and **Saved**. Move between them with L1/R1. The recording card at the top is the record button, and it stays there as you scroll. The Tools tab is hidden until you turn on **Show Tools Tab**.
 
 ### <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/tab-display-dark.svg"><img src="docs/icons/tab-display-light.svg" width="20" height="20" alt=""></picture> Display Tab
 
@@ -72,19 +72,19 @@ The panel has five tabs: **Display**, **Audio**, **Settings**, **Tools** and **S
 
 With **Auto**, your screen changes the same way only while gamescope combines the screen. Color vibrancy is matched to the color gamut of the connected display. If a display does not support it, the option is hidden.
 
-**Quality** (High by default): Uses the same presets as Steam's game recording (Ultra, High, Medium, Low). With **Custom**, you pick a bit rate from 2–50 Mbps for every resolution.
+**Quality** (High by default): Uses the same presets as Steam's game recording (Ultra, High, Medium, Low). With **Custom**, you pick a bitrate from 2–50 Mbps for every resolution.
 
-**Max Height** (No Limit by default): Limits the recording to 1440, 1200, 1080, 800, 720 or 480 pixels high. The width keeps the screen's aspect ratio, and the video is never larger than the screen. The bit rate follows the recorded size.
+**Max Height** (No Limit by default): Limits the recording to 1440, 1200, 1080, 800, 720 or 480 pixels high. The width keeps the screen's aspect ratio, and the video is never larger than the screen. The bitrate follows the recorded size.
 
-**Frame Rate** (60 FPS by default): 30 FPS lowers the load while recording. The bit rate stays the same.
+**Frame Rate** (60 FPS by default): 30 FPS lowers the load while recording. The bitrate stays the same.
 
 **HDR Peak Brightness** and **Keep HDR Highlights**: See [HDR](#hdr).
 
 ### <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/tab-audio-dark.svg"><img src="docs/icons/tab-audio-light.svg" width="20" height="20" alt=""></picture> Audio Tab
 
-**Audio Codec** (AAC by default): AAC opens in every player and video editor. Opus sounds better at the same bit rate, but some video editors cannot open it. If SteamOS's FFmpeg has no Opus encoder, the plugin records AAC.
+**Audio Codec** (AAC by default): AAC opens in every player and video editor. Opus sounds better at the same bitrate, but some video editors cannot open it. If SteamOS's FFmpeg has no Opus encoder, the plugin records AAC.
 
-**Bit Rate** (160 kbps by default): 128 to 320 kbps, for the game audio and the microphone.
+**Bitrate** (160 kbps by default): 128 to 320 kbps, for the game audio and the microphone.
 
 **Record Microphone** (off by default): Also records the default input device.
 
@@ -97,7 +97,9 @@ With **Auto**, your screen changes the same way only while gamescope combines th
 
 **Recording Sounds** (on by default): Plays Steam's recording sounds when recording starts and stops. The start sound may be heard in the video.
 
-**Recording Shortcut** (off by default, Steam Deck only): Starts and stops recording with two buttons, STEAM + Menu (☰) by default. Change them with the button below the toggle. The game also gets these presses, so choose buttons it does not use. The panel tells you when a combination is also a Steam shortcut.
+**Saved Notification** (on by default): Shows a notification when a recording is saved. Errors are always shown.
+
+**Recording Shortcut** (off by default, Steam Deck only): Starts and stops recording with two buttons, STEAM + Menu (☰) by default. Change them with the button below the toggle. Hold STEAM or Quick Access (⋯) first to keep the game from getting the presses. Otherwise the game gets them too, so pick buttons it does not use. The shortcut window tells you when a combination is also a Steam shortcut.
 
 **Show Tools Tab** (off by default): Shows the Tools tab.
 
@@ -198,8 +200,8 @@ SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 
 ## 빠른 시작
 
 1. 빠른 메뉴에서 **Decky → Screen Recorder**를 엽니다.
-2. **녹화 시작**을 누릅니다. 녹화 카드에 경과 시간이 표시됩니다.
-3. 다시 빠른 메뉴를 열고 **중지하고 저장**을 누릅니다. Steam 상단바의 녹화 아이콘이나 [녹화 단축키](#설정)로도 중지할 수 있습니다.
+2. 맨 위의 **녹화 시작** 카드를 누릅니다. 녹화하는 동안 카드에 경과 시간이 표시됩니다.
+3. 다시 빠른 메뉴를 열고 카드를 누르면 중지하고 저장합니다. Steam 상단바의 녹화 아이콘이나 [녹화 단축키](#설정)로도 중지할 수 있습니다.
 4. 녹화는 `~/Videos/ScreenRecorder`(변경 가능)에 `Recording_날짜시간_방식.mp4`로 저장됩니다.
 
 ## 캡처 방식
@@ -208,7 +210,7 @@ SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 
 
 | 방식 | 녹화 범위 | 참고 |
 |---|---|---|
-| **KMS** | 화면 전체 (마우스 커서, 오버레이 포함) | 디스플레이가 보여 주는 화면을 직접 읽습니다. 드문 영상 형식처럼 읽을 수 없는 것이 있을 때만 gamescope 강제 합성을 켭니다. |
+| **KMS** | 화면 전체 (마우스 커서, 오버레이 포함) | 디스플레이가 보여 주는 화면을 직접 읽습니다. 드문 영상 형식처럼 읽을 수 없는 화면을 만나면 그때부터 녹화가 끝날 때까지 gamescope 강제 합성을 켜며, 그동안 성능 비용이 늘어납니다. |
 | **PipeWire** | 게임, Steam UI, 빠른 메뉴, 알림 | gamescope가 녹화용으로 한 장 더 그리는 화면을 녹화합니다. |
 
 녹화 중에 모니터를 연결하거나 분리해도 녹화가 이어집니다. 영상은 녹화를 시작한 화면의 크기를 유지하고, 새 화면의 비율이 다르면 검은 띠가 생깁니다. 이전 방식으로 녹화할 때만([알려진 제한](#알려진-제한) 참고) 그때까지 저장하고 멈춥니다.
@@ -226,7 +228,7 @@ Steam Deck OLED에서 1.0.0-beta.1로 60 FPS 녹화하며 측정했습니다.
 
 ## 설정
 
-패널은 **화면**, **오디오**, **설정**, **도구**, **저장** 다섯 탭으로 나뉩니다. L1/R1로 탭을 옮깁니다. 녹화 버튼과 녹화 카드는 탭 위에 있습니다. 도구 탭은 **도구 탭 표시**를 켜야 보입니다.
+패널은 **화면**, **오디오**, **설정**, **도구**, **저장** 다섯 탭으로 나뉩니다. L1/R1로 탭을 옮깁니다. 맨 위의 녹화 카드가 녹화 버튼이며, 스크롤해도 위에 남습니다. 도구 탭은 **도구 탭 표시**를 켜야 보입니다.
 
 ### <picture><source media="(prefers-color-scheme: dark)" srcset="docs/icons/tab-display-dark.svg"><img src="docs/icons/tab-display-light.svg" width="20" height="20" alt=""></picture> 화면 탭
 
@@ -265,7 +267,9 @@ Steam Deck OLED에서 1.0.0-beta.1로 60 FPS 녹화하며 측정했습니다.
 
 **녹화 효과음** (기본 켜짐): 녹화를 시작하고 끝낼 때 Steam의 녹화 효과음을 냅니다. 시작 소리는 영상에 담길 수 있습니다.
 
-**녹화 단축키** (기본 꺼짐, Steam Deck만): 버튼 두 개로 녹화를 시작하고 중지합니다. 기본은 STEAM + 메뉴(☰)이고, 토글 아래 버튼으로 바꿉니다. 누른 버튼은 게임에도 전달되니 게임에서 쓰지 않는 조합을 고르세요. Steam 단축키와 겹치는 조합이면 패널이 알려 줍니다.
+**저장 완료 알림** (기본 켜짐): 녹화가 저장되면 알림을 띄웁니다. 오류 알림은 항상 표시됩니다.
+
+**녹화 단축키** (기본 꺼짐, Steam Deck만): 버튼 두 개로 녹화를 시작하고 중지합니다. 기본은 STEAM + 메뉴(☰)이고, 토글 아래 버튼으로 바꿉니다. STEAM이나 빠른 메뉴(⋯) 버튼을 먼저 누르면 게임에 전달되지 않습니다. 그렇지 않은 조합은 게임에도 눌리니, 게임에서 쓰지 않는 버튼을 고르세요. Steam 단축키와 겹치는 조합이면 단축키 지정 창이 알려 줍니다.
 
 **도구 탭 표시** (기본 꺼짐): 도구 탭을 보여 줍니다.
 

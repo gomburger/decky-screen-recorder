@@ -4,7 +4,7 @@ import { DialogButton, Dropdown, Focusable, ModalRoot, showModal, staticClasses 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cancelShortcutCapture, captureShortcut, setShortcutButtons } from "./backend";
 import { GuardedConfirmModal, guardOpenEcho, markModalShown } from "./focus";
-import { ButtonGlyph, MODAL_TITLE, NOTE, WARN_COLOR, buttonLabel, h, t } from "./shared";
+import { ButtonGlyph, MODAL_TITLE, NOTE, WARN_COLOR, buttonLabel, glyphText, h, t } from "./shared";
 import { holdGamepad, narrowDialog, openSteamRecordingSettings, steamRecordingOff } from "./steam-internals";
 
 export const shortcutLabel = (buttons: string[]) => buttons.map(buttonLabel).join(" + ");
@@ -93,8 +93,9 @@ export function ShortcutModal({ buttons, chosen, onSaved, closeModal }: any) {
         h(Focusable, { "flow-children": "row", style: { ...ROW, alignItems: "center" } },
             list(0, "shortcut.first"), "+", list(1, "shortcut.second"),
             button(t(pressing ? "shortcut.waiting" : "shortcut.press"), press, PRESS_BUTTON)),
+        // Without anything else to say, that the game may get the buttons too.
         h("div", { style: { ...NOTE, minHeight: "32px", margin: "12px 0", color: !pressing && (notice || use) ? WARN_COLOR : NOTE.color } },
-            pressing ? t("shortcut.two") : notice || (use ? t("shortcut.steam", { use: t(`shortcut.steam.${use}`) }) : "")),
+            pressing ? t("shortcut.two") : notice || (use ? t("shortcut.steam", { use: t(`shortcut.steam.${use}`) }) : glyphText(t("shortcut.game")))),
         h(Focusable, { "flow-children": "row", style: ROW },
             button(t("shortcut.save"), confirm),
             button(t("shortcut.cancel"), () => closeModal?.())));

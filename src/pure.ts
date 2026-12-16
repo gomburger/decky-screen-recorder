@@ -80,6 +80,27 @@ const PAGE_SIZE = 100;
 
 // Whole rows of so many columns, up to PAGE_SIZE: 100 in three columns left one
 // card alone on the last row (99 instead; 96 in six, 98 in seven).
+// How far the pinned tabs' names are folded away, 0 to 1: as far as the panel is
+// scrolled past where the tabs were pinned, over the names' height.
+export function tabsFold(scrollTop: number, pinnedAt: number, height: number): number {
+    return Math.min(Math.max((scrollTop - pinnedAt) / height, 0), 1);
+}
+
+// The record card pinned at the top folds from its full height to one line as the
+// panel scrolls, pixel for pixel: how far (0 to 1), and how tall it is then.
+export function cardFold(scrollTop: number, full: number, folded: number): { fold: number, height: number } {
+    const room = Math.max(full - folded, 0);
+    const fold = room > 0 ? Math.min(Math.max(scrollTop / room, 0), 1) : 0;
+    return { fold, height: full - room * fold };
+}
+
+// Room to add under a page too short to scroll as far as `needed` (the tabs pinned
+// and their names folded): what is missing, from what the scroller would reach
+// without the room it has now (`room`), so the room does not feed on itself.
+export function pageRoom(needed: number, scrollHeight: number, clientHeight: number, room: number): number {
+    return Math.max(Math.ceil(needed - (scrollHeight - room - clientHeight)), 0);
+}
+
 export function pageSize(columns: number): number {
     return Math.max(columns, Math.floor(PAGE_SIZE / columns) * columns);
 }

@@ -1,11 +1,11 @@
-// Layer 6: toasts, the watch that raises them, and the icon in Decky's list.
+// Layer 6: toasts, the watch that raises them, and the icons in Decky's list and Steam's header.
 
 import { toaster } from "@decky/api";
 import { Focusable, Navigation } from "@decky/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { eventsHeard, getState, stopRecording } from "./backend";
 import { basename } from "./pure";
-import { DOT, LineIcon, RECORDING_COLOR, h, shutter, t } from "./shared";
+import { DOT, LineIcon, h, shutter, t } from "./shared";
 import { holdMenuBlur, holdSystemButtons, playRecordingSound, takeSteamFocus } from "./steam-internals";
 
 const WATCH_MS = 2000;
@@ -21,10 +21,10 @@ export function rememberState(state: any) {
     cachedState = state;
 }
 
-// The icon in Decky's plugin list turns red while recording, and Steam's header
-// shows one (HeaderIcon). Each time the list appears it asks for the state, and the
-// panel and the recording watcher tell it right away when the state changes.
-const listIconListeners = new Set<(capturing: boolean) => void>();
+// Steam's header shows an icon while recording (HeaderIcon). Each time the header
+// appears it asks for the state, and the panel and the recording watcher tell it
+// right away when the state changes.
+const capturingListeners = new Set<(capturing: boolean) => void>();
 
 // The newest state the icon has shown, and the newest the watch has read: an
 // answer that comes after a newer event must not undo it.
@@ -32,32 +32,35 @@ let iconSeq = 0;
 let iconCapturing: boolean | null = null;
 let watchSeq = 0;
 
-export function notifyListIcon(state: any) {
+export function notifyCapturing(state: any) {
     if (state?.seq < iconSeq) return;
     iconSeq = state?.seq ?? iconSeq;
     const capturing = !!(state && state.capturing);
     iconCapturing = capturing;
-    listIconListeners.forEach((listener) => listener(capturing));
+    capturingListeners.forEach((listener) => listener(capturing));
 }
 
 function useCapturing() {
     const [capturing, setCapturing] = useState(!!cachedState?.capturing);
     useEffect(() => {
-        listIconListeners.add(setCapturing);
+        capturingListeners.add(setCapturing);
         // Newer than the panel's last state, where an event came since.
         if (iconCapturing !== null) setCapturing(iconCapturing);
-        getState().then(notifyListIcon).catch(() => {});
-        return () => { listIconListeners.delete(setCapturing); };
+        getState().then(notifyCapturing).catch(() => {});
+        return () => { capturingListeners.delete(setCapturing); };
     }, []);
     return capturing;
 }
 
 // In Steam's header while recording (addHeaderIcon): as Steam's own it can be focused,
-// turns white then, and stops the recording when pressed.
+// turns white then, and stops the recording when pressed. Its dot blinks as Steam's
+// does each time the header comes up: out and back three times, then it stays.
 const HEADER_ICON_STYLE = `
 .sr-header-icon { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .sr-header-icon:hover { background: #ffffff4d; }
-.sr-header-icon.gpfocus { background: #fff; }`;
+.sr-header-icon.gpfocus { background: #fff; }
+.sr-header-dot { animation: sr-header-blink 1.5s cubic-bezier(0.5, 0, 1, 1) 6 alternate; }
+@keyframes sr-header-blink { from { opacity: 1; } to { opacity: 0; } }`;
 
 function HeaderStopButton() {
     const element = useRef<HTMLElement | null>(null);
@@ -77,16 +80,16 @@ function HeaderStopButton() {
         onActivate: () => { stopRecording().catch(() => {}); },
     },
         h("style", null, HEADER_ICON_STYLE),
-        h("div", { style: { ...DOT, background: "#d94126", border: "0.5px solid #000", boxShadow: "0 0 4px 4px #ff000040" } }));
+        h("div", { className: "sr-header-dot", style: { ...DOT, background: "#d94126", border: "0.5px solid #000", boxShadow: "0 0 4px 4px #ff000040" } }));
 }
 
 export function HeaderIcon() {
     return useCapturing() ? h(HeaderStopButton, null) : null;
 }
 
+// The same while recording: Steam's header, above the list, tells that.
 export function PluginListIcon() {
-    const capturing = useCapturing();
-    return h("span", { style: { display: "flex", color: capturing ? RECORDING_COLOR : undefined } }, h(LineIcon, { shapes: shutter(), size: "1em" }));
+    return h("span", { style: { display: "flex" } }, h(LineIcon, { shapes: shutter(), size: "1em" }));
 }
 
 function toast(title: string, body: string, silent = false) {
@@ -154,10 +157,12 @@ function observe(s: any, quiet: boolean) {
         // The stop sound has just said it.
         // A sleep's recording is saved as any other, with why it ended instead of its name.
         const slept = failed && s.error === "slept";
-        if (saved) toast(t("toast.saved"), slept ? t("err.slept") : basename(s.last_file), sounds);
+        // Only one saved as asked can go untold.
+        const told = (s.saved_toast ?? s.prefs?.saved_toast) !== false;
+        if (saved && (slept || told)) toast(t("toast.saved"), slept ? t("err.slept") : basename(s.last_file), sounds);
         if (failed && !(slept && saved)) toast(t("toast.failed"), t(`err.${s.error}`));
     }
-    notifyListIcon(s);
+    notifyCapturing(s);
     seenFinished = s.finished;
     seenErrorCount = s.error_count;
     if (busy(s)) {

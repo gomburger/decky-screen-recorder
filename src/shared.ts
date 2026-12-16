@@ -47,6 +47,12 @@ export function LineIcon({ shapes, size = 20 }: any) {
         shapes.map(([shape, props]: any, key: number) => h(shape, { key, ...props })));
 }
 
+// The mark on a button that opens a list.
+export function Chevron() {
+    return h("svg", { viewBox: "0 0 24 24", width: 18, height: 18, fill: "none", stroke: "currentColor", strokeWidth: 2.5, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", opacity: 0.7 } },
+        h("path", { d: "M6 9l6 6 6-6" }));
+}
+
 const NAMED = ["up", "down", "left", "right", "menu", "view", "qam"];
 export const buttonLabel = (name: string) => (NAMED.includes(name) ? t(`button.${name}`) : name.toUpperCase());
 
@@ -59,14 +65,22 @@ const glyphFile = (name: string) => WIDE[name]
         : /^[lr]\d$/.test(name) ? `sd_${name}`
             : name.length === 1 ? `shared_button_${name}` : `shared_dpad_${name}`);
 
-export function ButtonGlyph({ name }: any) {
+// Inline, it sits in a line of text as tall as the line: 16 px in a note, its bottom
+// a little under the text's.
+export function ButtonGlyph({ name, height = 20, inline = false }: any) {
     const [missing, setMissing] = useState(false);
     if (missing) return h("span", null, buttonLabel(name));
     const url = `https://steamloopback.host/steaminputglyphs/${glyphFile(name)}.svg`;
-    const size = name === "steam" ? "50px" : WIDE[name] ? "44px" : "20px";
+    const size = `${(name === "steam" ? 50 : WIDE[name] ? 44 : 20) * height / 20}px`;
+    const place = inline ? { display: "inline-block", verticalAlign: "-4px", margin: "0 1px" } : { display: "block" };
     return h("span", {
         role: "img",
         "aria-label": buttonLabel(name),
-        style: { display: "block", width: size, height: "20px", flexShrink: 0, background: "currentColor", WebkitMask: `url(${url}) center / ${size} ${size} no-repeat` },
+        style: { ...place, width: size, height: `${height}px`, flexShrink: 0, background: "currentColor", WebkitMask: `url(${url}) center / ${size} ${size} no-repeat` },
     }, h("img", { src: url, alt: "", style: { display: "none" }, onError: () => setMissing(true) }));
+}
+
+// A note's text with {steam} and {qam} in it drawn with those buttons' pictures.
+export function glyphText(text: string) {
+    return h("span", null, ...text.split(/\{(steam|qam)\}/).map((part, at) => (at % 2 ? h(ButtonGlyph, { name: part, height: 16, inline: true }) : part)));
 }

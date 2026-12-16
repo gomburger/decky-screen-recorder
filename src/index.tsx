@@ -7,7 +7,7 @@ import { listenState } from "./backend";
 import { App } from "./panel";
 import { h } from "./shared";
 import { addHeaderIcon, freeSystemButtons, holdMenuBlur, loadRecordingSounds, unwatchDisplaySettings, watchDisplaySettings } from "./steam-internals";
-import { HeaderIcon, PluginListIcon, checkRecording, notifyListIcon, stateTold, stopWatching, watchRecording } from "./watch";
+import { HeaderIcon, PluginListIcon, checkRecording, notifyCapturing, stateTold, stopWatching, watchRecording } from "./watch";
 
 var index = definePlugin(() => {
     // Heard by the plugin, not the panel: toasts come with the menu closed too.
@@ -27,7 +27,7 @@ var index = definePlugin(() => {
             stopListening();
             stopWatching();
             removeHeaderIcon();
-            notifyListIcon(null);  // gone from the header before that is drawn again
+            notifyCapturing(null);  // gone from the header before that is drawn again
             holdMenuBlur(false);
             freeSystemButtons();
             unwatchDisplaySettings();

@@ -27,7 +27,7 @@ one fd per buffer plane (SCM_RIGHTS), or ok 0 and none. With --planes send
 PLANES_REQUEST, get PLANES_COUNT and that many PLANE_REPLYs, with all their fds.
 COMPOSITED and APART tell the plugin what gamescope does, without an answer.
 SCREEN_CHANGED and the new mode (SCREEN_MODE), once the screen is another one (a
-monitor plugged in or out), gets the shaders for it: JSON [[kind, in_mode], ...], each with an fd, as --hook's.
+monitor plugged in or out, or HDR turned on or off for it), gets the shaders for it: JSON [[kind, in_mode], ...], each with an fd, as --hook's.
 
 stderr speaks like the plugin's ffmpeg captures (ProcessLog): "[info] ... start:
 <real time>" for the first frame, "frame=N" as frames are encoded, "[error] ..."
@@ -68,7 +68,8 @@ PLANES_REQUEST = b"p"
 # picture from here on, or shows its planes apart again.
 COMPOSITED, APART = b"c", b"a"
 SCREEN_CHANGED = b"d"
-SCREEN_MODE = struct.Struct("=2I")  # width, height, as the display itself counts them
+# width, height, as the display itself counts them; whether it takes HDR10 (Display.output_hdr)
+SCREEN_MODE = struct.Struct("=2IB")
 PLANES_COUNT = struct.Struct("<I")
 # Display plane, CRTC, fb id, width, height, DRM fourcc, modifier, buffer planes, offsets[4], pitches[4].
 PLANE_REPLY = struct.Struct("<IIIIIIQI4I4I")
@@ -80,6 +81,9 @@ NO_FRAME_LIMIT_SEC = 1.0
 # four changes: a plane was lit all along, refreshes could not be waited for during
 # 0.23-0.39 s (2026-12-14).
 SCREEN_CHANGE_LIMIT_SEC = 5.0
+# How often the screen's output is looked at for HDR turned on or off, which keeps
+# the mode. gamescope tells it on its own X property 37-52 ms before (2026-12-17).
+OUTPUT_CHECK_SEC = 0.05
 PROGRESS_EVERY_SEC = 0.5
 SURFACES = 8
 # Screen keeps textures for this many framebuffers, the least recently drawn
@@ -692,7 +696,12 @@ class DrmProperty(C.Structure):
 
 
 class DrmRes(C.Structure):
-    _fields_ = [("count_fbs", C.c_int), ("fbs", vp), ("count_crtcs", C.c_int), ("crtcs", C.POINTER(u32))]
+    _fields_ = [("count_fbs", C.c_int), ("fbs", vp), ("count_crtcs", C.c_int), ("crtcs", C.POINTER(u32)),
+                ("count_connectors", C.c_int), ("connectors", C.POINTER(u32))]
+
+
+class DrmBlob(C.Structure):
+    _fields_ = [("id", u32), ("length", u32), ("data", vp)]
 
 
 class DrmCrtc(C.Structure):
@@ -700,6 +709,8 @@ class DrmCrtc(C.Structure):
 
 
 ROTATE_90, ROTATE_180, ROTATE_270 = 2, 4, 8  # DRM_MODE_ROTATE_*, counter-clockwise
+OBJECT_PLANE, OBJECT_CONNECTOR = 0xEEEEEEEE, 0xC0C0C0C0  # DRM_MODE_OBJECT_*
+EOTF_PQ = 2  # HDMI_EOTF_SMPTE_ST2084, in the HDR_OUTPUT_METADATA a connector sends
 
 
 def turned_place(place, mode, rotation):
@@ -745,10 +756,13 @@ class Display:
             ("drmModeGetProperty", C.POINTER(DrmProperty), [C.c_int, u32]), ("drmModeFreeProperty", None, [vp]),
             ("drmModeGetResources", C.POINTER(DrmRes), [C.c_int]), ("drmModeFreeResources", None, [vp]),
             ("drmModeGetCrtc", C.POINTER(DrmCrtc), [C.c_int, u32]), ("drmModeFreeCrtc", None, [vp]),
+            ("drmModeGetPropertyBlob", C.POINTER(DrmBlob), [C.c_int, u32]), ("drmModeFreePropertyBlob", None, [vp]),
         ]:
             function = getattr(drm, name)
             function.restype, function.argtypes = res, args
         self.names = {}  # property id -> (name, {value: name of it})
+        self.connector, self.output_hdr = None, False
+        self.metadata = 0, False  # the last HDR_OUTPUT_METADATA blob id, and whether it says PQ
         self.fd = os.open(card, os.O_RDWR | os.O_CLOEXEC)
         try:
             for cap in (2, 3):  # universal planes; atomic, which lists every property
@@ -762,8 +776,12 @@ class Display:
             self.primaries = {p for p in self.planes if self.properties(p).get("type") == "Primary"}
             if not self.find():
                 raise RuntimeError("nothing on the screen")
-            game = self.properties(self.game(self.lit()))
-            if not all(name in game for name in COLOR_PROPS):
+            game = self.game(self.lit())
+            if game is None:
+                raise RuntimeError("nothing on the screen")
+            # A failed look is not a driver without them: the plugin remembers that one.
+            props = self.properties(game, strict=True)
+            if not all(name in props for name in COLOR_PROPS):
                 raise RuntimeError("the display driver does not tell what its planes hold")
         except BaseException:
             os.close(self.fd)
@@ -780,8 +798,12 @@ class Display:
         self.size = turned_place((0, 0, *self.mode), self.mode, self.rotation)[2:]
         res = self.drm.drmModeGetResources(self.fd)
         crtcs = [res.contents.crtcs[i] for i in range(res.contents.count_crtcs)]
+        connectors = [res.contents.connectors[i] for i in range(res.contents.count_connectors)]
         self.drm.drmModeFreeResources(res)
         self.pipe = crtcs.index(self.crtc)
+        self.connector = next((connector for connector in connectors
+                               if self.properties(connector, kind=OBJECT_CONNECTOR).get("CRTC_ID") == self.crtc), None)
+        self.output_hdr = self.read_output_hdr()
         return all(self.mode)
 
     def close(self):
@@ -800,6 +822,36 @@ class Display:
         """Not while it has no mode either, as just after a sleep: find() waits for one."""
         mode = self.read_mode()
         return all(mode) and mode == self.mode
+
+    def read_output_hdr(self):
+        """Whether the screen's output takes HDR10: its connector sends PQ metadata.
+        False where it sends none, as Deck's panel, which gamescope still calls HDR.
+        As it was while the connector cannot be read, or no longer shows this screen:
+        one unplugged has its metadata cleared, and the new mode says that change."""
+        if self.connector is None:
+            return False
+        props = self.properties(self.connector, kind=OBJECT_CONNECTOR)
+        if props.get("CRTC_ID") != self.crtc:
+            return self.metadata[1]
+        blob_id = props.get("HDR_OUTPUT_METADATA", 0)
+        if blob_id != self.metadata[0]:
+            pq = False
+            if blob_id:
+                blob = self.drm.drmModeGetPropertyBlob(self.fd, blob_id)
+                if not blob:
+                    return self.metadata[1]  # read again at the next look
+                # struct hdr_output_metadata: u32 metadata type, then the infoframe's EOTF.
+                data = C.string_at(blob.contents.data, blob.contents.length)
+                self.drm.drmModeFreePropertyBlob(blob)
+                pq = len(data) > 4 and data[4] == EOTF_PQ
+            self.metadata = blob_id, pq
+        return self.metadata[1]
+
+    def output_changed(self):
+        """Whether HDR was turned on or off for the screen since the last look."""
+        hdr = self.read_output_hdr()
+        changed, self.output_hdr = hdr != self.output_hdr, hdr
+        return changed
 
     def shown(self, plane):
         """(fb id, CRTC) of a plane, zeros when it is off."""
@@ -829,9 +881,13 @@ class Display:
         self.drm.drmModeFreeFB2(info)
         return result
 
-    def properties(self, plane):
-        props = self.drm.drmModeObjectGetProperties(self.fd, plane, 0xEEEEEEEE)  # DRM_MODE_OBJECT_PLANE
+    def properties(self, plane, strict=False, kind=OBJECT_PLANE):
+        """{name: value} of a plane's (or another kind of object's) properties; {} or
+        fewer where the driver does not answer, or with strict a RuntimeError."""
+        props = self.drm.drmModeObjectGetProperties(self.fd, plane, kind)
         if not props:
+            if strict:
+                raise RuntimeError(f"the planes' properties could not be read: {os.strerror(C.get_errno())}")
             return {}
         result = {}
         for i in range(props.contents.count):
@@ -839,6 +895,9 @@ class Display:
             if key not in self.names:
                 info = self.drm.drmModeGetProperty(self.fd, key)
                 if not info:
+                    if strict:
+                        self.drm.drmModeFreeObjectProperties(props)
+                        raise RuntimeError(f"the planes' properties could not be read: {os.strerror(C.get_errno())}")
                     continue
                 prop = info.contents
                 # DRM_MODE_PROP_ENUM: told by the value's name.
@@ -1019,12 +1078,13 @@ class Planes:
         self.places = {}    # plane -> Place
         self.showed = {}    # plane -> fb id, at the last look
         self.asked = float("-inf")
-        self.forced = False
+        self.output_checked = float("-inf")
+        self.forced = ""    # why composition was asked for, once it was
         self.composited = False  # as last said to the plugin
 
     def composite(self, reason):
         if not self.forced:
-            self.forced = True
+            self.forced = reason
             self.force(reason)
 
     def kind(self, place, format_):
@@ -1053,7 +1113,9 @@ class Planes:
 
     def ask(self, now):
         """The planes that are on and their buffers, from the plugin: {plane: fb id}."""
-        if not self.display.same_size():
+        # Until a screen is found again, even one back in the same mode: find() keeps
+        # the last mode when it finds none.
+        if self.between or not self.display.same_size():
             if not self.between:
                 self.changed = now
             self.places, self.known = {}, {}
@@ -1094,10 +1156,10 @@ class Planes:
             for fd in fds:
                 os.close(fd)
 
-    def new_screen(self):
+    def new_screen(self, why="with another screen, {}x{}"):
         """The plugin's shaders for the screen there is now."""
-        log("info", "zerocopy: recording goes on with another screen, {}x{}".format(*self.display.size))
-        self.sock.send(SCREEN_CHANGED + SCREEN_MODE.pack(*self.display.mode))
+        log("info", "zerocopy: recording goes on " + why.format(*self.display.size))
+        self.sock.send(SCREEN_CHANGED + SCREEN_MODE.pack(*self.display.mode, self.display.output_hdr))
         message, fds, _, _ = socket.recv_fds(self.sock, 65536, 16)
         if not message:
             raise RuntimeError("the plugin closed the screen socket")
@@ -1146,6 +1208,10 @@ class Planes:
 
     def picture(self, now):
         """(layers for Compositor, the game's fb id) on the screen now, or None."""
+        if now - self.output_checked > OUTPUT_CHECK_SEC and not self.between:
+            self.output_checked = now
+            if self.display.output_changed():  # the same mode: gamescope composites with other shaders
+                self.new_screen("as HDR is turned " + ("on" if self.display.output_hdr else "off"))
         lit = self.display.lit()
         fresh = self.outdated(lit, now)
         if fresh:
@@ -1205,6 +1271,9 @@ def record_planes(display, planes, compositor, encoder, fps, stop):
 
     first = read()
     if first is None:
+        # The plugin starts again on the composited screen either way; the log says why.
+        if planes.forced:
+            raise RuntimeError(f"the screen's first picture cannot be read: {planes.forced}")
         raise RuntimeError("nothing on the screen")
     held, shown = first
     try:

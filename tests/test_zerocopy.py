@@ -325,11 +325,90 @@ class Basics(unittest.TestCase):
             self.skipTest(str(error))
         real = zerocopy.Display.properties
         for missing in zerocopy.COLOR_PROPS:
-            def properties(display, plane, missing=missing):
-                return {name: value for name, value in real(display, plane).items() if name != missing}
+            def properties(display, plane, strict=False, kind=zerocopy.OBJECT_PLANE, missing=missing):
+                return {name: value for name, value in real(display, plane, strict, kind).items() if name != missing}
             with (self.subTest(missing), unittest.mock.patch.object(zerocopy.Display, "properties", properties),
                   self.assertRaisesRegex(RuntimeError, "does not tell what its planes hold")):
                 zerocopy.Display(card)
+
+    def test_hdr_output_is_told_by_the_connectors_metadata(self):
+        """PQ in HDR_OUTPUT_METADATA, as an external display with HDR on has; none on Deck's panel.
+        Kept as it was while the connector cannot be read or no longer shows the screen."""
+        card = main.display_devices()[0]
+        if not os.path.exists(card):
+            self.skipTest("no KMS device")
+        try:
+            display = zerocopy.Display(card)
+        except RuntimeError as error:
+            self.skipTest(str(error))
+        try:
+            self.assertIsNotNone(display.connector)
+            self.assertFalse(display.output_changed())
+            real, blobs = display.properties, {}
+            connector = {}  # what the connector says, or None for a look that fails
+
+            def properties(obj, strict=False, kind=zerocopy.OBJECT_PLANE):
+                if kind != zerocopy.OBJECT_CONNECTOR:
+                    return real(obj, strict, kind)
+                return {} if connector["blob"] is None else {"CRTC_ID": connector["crtc"],
+                                                             "HDR_OUTPUT_METADATA": connector["blob"]}
+
+            def blob(fd, blob_id):
+                if blob_id not in blobs:
+                    return None  # the driver did not give it
+                data = C.create_string_buffer(bytes([0, 0, 0, 0, blobs[blob_id], 0]) + bytes(24))
+                kept.append(data)
+                return C.pointer(zerocopy.DrmBlob(blob_id, len(data), C.cast(data, C.c_void_p)))
+            kept, freed = [], []
+            display.properties, display.drm.drmModeGetPropertyBlob = properties, blob
+            display.drm.drmModeFreePropertyBlob = freed.append
+            blobs.update({162: zerocopy.EOTF_PQ, 168: 0})  # as gamescope sent them (2026-12-17)
+            crtc = display.crtc
+            for blob_id, on, hdr, changed in (
+                    (168, crtc, False, False), (162, crtc, True, True), (162, crtc, True, False),
+                    (None, crtc, True, False),  # a look that failed
+                    (0, 0, True, False),        # unplugged: cleared, and on no CRTC
+                    (170, crtc, True, False),   # a blob that could not be read...
+                    (168, crtc, False, True), (0, crtc, False, False)):
+                connector.update(blob=blob_id, crtc=on)
+                self.assertEqual(display.output_changed(), changed, connector)
+                self.assertEqual(display.output_hdr, hdr, connector)
+            blobs[170] = zerocopy.EOTF_PQ  # ...is read again at the next look
+            connector.update(blob=170, crtc=crtc)
+            self.assertTrue(display.output_changed())
+            self.assertEqual(len(freed), 4)  # each blob read once it is another
+        finally:
+            display.close()
+
+    def test_properties_that_cannot_be_read_are_not_a_drivers_lack(self):
+        """A look at the planes that fails says so, and is not kept as a driver without the colors."""
+        card = main.display_devices()[0]
+        if not os.path.exists(card):
+            self.skipTest("no KMS device")
+        try:
+            zerocopy.Display(card).close()
+        except RuntimeError as error:
+            self.skipTest(str(error))
+        real = zerocopy.Display.properties
+
+        def properties(display, plane, strict=False, kind=zerocopy.OBJECT_PLANE):
+            if strict:
+                raise RuntimeError("the planes' properties could not be read: Device or resource busy")
+            return real(display, plane, kind=kind)
+        with (unittest.mock.patch.object(zerocopy.Display, "properties", properties),
+              self.assertRaisesRegex(RuntimeError, "could not be read") as raised):
+            zerocopy.Display(card)
+        self.assertFalse(any(words in str(raised.exception) for words in main.PLANES_DRIVER_ERRORS))
+        display = zerocopy.Display(card)
+        try:
+            game = display.game(display.lit())
+            self.assertEqual(display.properties(game, strict=True), real(display, game))
+            display.drm.drmModeObjectGetProperties = lambda *_: None
+            self.assertEqual(display.properties(game), {})
+            with self.assertRaisesRegex(RuntimeError, "could not be read"):
+                display.properties(game, strict=True)
+        finally:
+            display.close()
 
     def test_turned_places(self):
         # Deck's 800x1280 panel: what is at the top left of the picture is at its top right.
@@ -864,6 +943,7 @@ class FakeScreen:
     def __init__(self, planes, buffers):
         self.planes, self.buffers, self.asked, self.waits = dict(planes), dict(buffers), 0, 0
         self.becomes = None  # the size of another screen, until find() sees it
+        self.output_hdr, self.hdr_becomes = False, None  # HDR turned on or off, until output_changed() sees it
         self.each = lambda screen: None  # called at every refresh
 
     @property
@@ -889,6 +969,12 @@ class FakeScreen:
 
     def same_size(self):
         return self.becomes is None
+
+    def output_changed(self):
+        if self.hdr_becomes is None:
+            return False
+        self.output_hdr, self.hdr_becomes = self.hdr_becomes, None
+        return True
 
     def find(self):
         if not self.planes:
@@ -1091,6 +1177,17 @@ class ScreenPlanes(unittest.TestCase):
         self.assertAlmostEqual(frames, 36, delta=4)  # the rate held meanwhile
         self.assertColor(decoded_rgb(h264, 28), (640, 400), (90, 90, 90))
 
+    def test_a_first_picture_that_cannot_be_read_says_so(self):
+        """Its words tell the log view it was the picture's format, not an empty screen."""
+        video = PlaneBuffer(self.gles, [])
+        video.claims = zerocopy.fourcc("NV12")
+        forced = []
+        with self.assertRaisesRegex(RuntimeError, r"^the screen's first picture cannot be read: .*NV12"):
+            self.capture(FakeScreen({GAME: (2, full_place(primary=True))}, {2: video}), forced=forced)
+        self.assertEqual(len(forced), 1, forced)
+        with self.assertRaisesRegex(RuntimeError, "^nothing on the screen$"):
+            self.capture(FakeScreen({}, {}))
+
     def test_a_game_turning_hdr_is_read_on(self):
         """Begun with an SDR game: its HDR picture gets the shader, and nothing is composited."""
         hooks = self.hdr_hooks()
@@ -1282,7 +1379,7 @@ class ScreenPlanes(unittest.TestCase):
             asked.append(mode)
             return [("game-hdr", *hooks[zerocopy.GAME_HDR]), ("screen-sdr", *hdr10)]
         frames, h264 = self.capture(screen, seconds=0.8, hooks=hooks, changed=changed)
-        self.assertEqual(asked, [(1920, 1080)])
+        self.assertEqual(asked, [(1920, 1080, 0)])
         self.assertAlmostEqual(frames, 48, delta=4)  # the rate held
         self.assertColor(decoded_rgb(h264, 4), (640, 400), (130,) * 3)
         rgb = decoded_rgb(h264, 22)  # still WIDTH x HEIGHT: 1280x720, black above and below
@@ -1293,6 +1390,71 @@ class ScreenPlanes(unittest.TestCase):
         self.assertColor(rgb, (1184, 712), (255, 255, 255))  # (1776, 1008) there
         self.assertColor(rgb, (1140, 712), (60, 120, 200))
         self.assertColor(decoded_rgb(h264, 42), (640, 400), self.converted(grey, hdr10)[:3])
+
+    def test_hdr_turned_on_and_off_in_the_same_mode(self):
+        """An external display's: what gamescope composites of an SDR game goes through the shader for HDR10 meanwhile."""
+        hooks = self.hdr_hooks()
+        grey = PlaneBuffer(self.gles, [(0, 0, WIDTH, HEIGHT, (130, 130, 130, 255))])
+        screen = FakeScreen({GAME: (1, full_place(primary=True, composited=True))}, {1: grey})
+
+        def change(screen):
+            if screen.waits in (15, 40):
+                screen.hdr_becomes = screen.waits == 15
+        screen.each = change
+        asked, hdr10 = [], (main.pq_shader(203), zerocopy.IN_PQ)
+
+        def changed(screen):
+            asked.append(screen)
+            return [("game-hdr", *hooks[zerocopy.GAME_HDR])] + ([("screen-sdr", *hdr10)] if screen[2] else [])
+        frames, h264 = self.capture(screen, seconds=0.8, hooks=hooks, changed=changed)
+        self.assertEqual(asked, [(WIDTH, HEIGHT, 1), (WIDTH, HEIGHT, 0)])
+        self.assertAlmostEqual(frames, 48, delta=4)
+        self.assertColor(decoded_rgb(h264, 4), (640, 400), (130,) * 3)
+        self.assertColor(decoded_rgb(h264, 20), (640, 400), self.converted(grey, hdr10)[:3])
+        self.assertColor(decoded_rgb(h264, 40), (640, 400), (130,) * 3)
+
+    def test_a_screen_back_in_the_same_mode_is_found_again(self):
+        """Off, then on again in its mode: found again, so HDR turned on later is seen, and the
+        next screen change waits for its picture. Display.find() keeps the last mode when the
+        screen is off, which FakeScreen's own same_size() does not show."""
+        grey = PlaneBuffer(self.gles, [(0, 0, WIDTH, HEIGHT, (130, 130, 130, 255))])
+        big = PlaneBuffer(self.gles, [(0, 0, 1920, 1080, (60, 120, 200, 255))], size=(1920, 1080))
+        screen = FakeScreen({GAME: (1, full_place(primary=True))}, {1: grey, 2: big})
+        screen.showing = screen.size  # the mode the display shows now, as read_mode()
+        screen.same_size = lambda: all(screen.showing) and tuple(screen.showing) == tuple(screen.size)
+
+        def find():
+            if not screen.planes:
+                return False  # the mode left as it was
+            screen.size = screen.showing
+            return True
+        screen.find = find
+        place = full_place(primary=True, src=(0, 0, 1920, 1080), dst=(0, 0, 1920, 1080))
+
+        def change(screen):
+            if screen.waits == 15:
+                screen.showing, screen.planes = (0, 0), {}  # off
+            elif screen.waits == 30:
+                screen.showing, screen.planes = (WIDTH, HEIGHT), {GAME: (1, full_place(primary=True))}
+            elif screen.waits == 45:
+                screen.hdr_becomes = True
+            elif screen.waits == 90:  # another screen, its picture after more than a second
+                screen.showing, screen.planes = (1920, 1080), {}
+            elif screen.waits == 207:
+                screen.planes = {GAME: (2, place)}
+        screen.each = change
+        asked = []
+
+        def changed(mode):
+            asked.append(mode)
+            return []
+        # The time a screen change has (5 s), shorter than from the first change to the end of the last.
+        with unittest.mock.patch.object(zerocopy, "SCREEN_CHANGE_LIMIT_SEC", 1.5):
+            frames, h264 = self.capture(screen, seconds=2.7, changed=changed)
+        self.assertEqual(asked, [(WIDTH, HEIGHT, 0), (WIDTH, HEIGHT, 1), (1920, 1080, 1)])
+        self.assertFalse(self.planes.between)
+        self.assertAlmostEqual(frames, 162, delta=8)  # the rate held
+        self.assertColor(decoded_rgb(h264, 150), (640, 400), (60, 120, 200))
 
     def test_a_smaller_video_of_the_whole_screen(self):
         """--size: game and overlay scaled together, to the edges; another screen goes into the same size."""
@@ -1647,6 +1809,19 @@ class Recording(unittest.TestCase):
         self.assertFalse(any("from the planes\n" in line or line.endswith("from the planes") for line in logs.output), logs.output)
         self.assertEqual(self.logged(logs), {"way": "composited", "reason": {"code": "no_screen", "detail": ""}})
 
+    def test_a_first_picture_of_another_kind_is_told_as_its_format(self):
+        """The log view's reason for the composited screen: the picture's format, not an empty screen."""
+        said = ("import sys; sys.path.insert(0, %r); import zerocopy; "
+                "zerocopy.log('warning', 'zerocopy: a buffer of another kind (NV12): "
+                "recording gamescope\\'s composited picture from here'); "
+                "zerocopy.log('error', 'zerocopy: the screen\\'s first picture cannot be read: "
+                "a buffer of another kind (NV12)'); sys.exit(1)") % str(ROOT)
+        with self.assertLogs(main.log, "INFO") as logs:
+            used, _, _ = self.hdr_recording(planes_cmd=lambda *_: [sys.executable, "-c", said], seconds=1)
+        self.assertTrue(used)
+        self.assertEqual(self.logged(logs), {"way": "composited", "reason": {"code": "format", "detail": ""}})
+        self.assertEqual(main._planes_unreadable, {})  # tried again next time
+
     def test_failed_start_falls_back_to_ffmpeg(self):
         async def failing(*args):
             raise RuntimeError("zerocopy: EGL did not take the buffer")
@@ -1917,6 +2092,49 @@ class Recording(unittest.TestCase):
         self.assertFalse(used)
         self.assertEqual(self.composite, [True, False])
         self.assertTrue(any("falling back to ffmpeg" in line for line in logs.output), logs.output)
+
+    def test_a_driver_that_cannot_give_the_planes_is_not_asked_again(self):
+        """Its failure is kept: the next recording goes at once the way the first fell back to,
+        with the panel saying so and the log view telling why."""
+        def unused(*_):
+            raise AssertionError("the planes were read")
+
+        for error in main.PLANES_DRIVER_ERRORS:
+            with self.subTest(error):
+                main._planes_unreadable.clear()
+                failing = [sys.executable, "-c", f"import sys; sys.exit('[error] zerocopy: the driver {error}')"]
+                self.assertTrue(main.planes_usable())
+                used, _ = self.sdr_recording(command=lambda *_: failing, seconds=1)
+                self.assertFalse(used)
+                self.assertFalse(main.planes_usable())
+                with self.assertLogs(main.log, "INFO") as logs:
+                    used, _ = self.sdr_recording(command=unused, seconds=1)
+                self.assertFalse(used)  # ffmpeg, as after the failure
+                self.assertTrue(any("planes skipped" in line for line in logs.output), logs.output)
+                self.assertEqual(self.logged(logs), {"way": "ffmpeg", "reason": {"code": "driver", "detail": ""}})
+        failing = [sys.executable, "-c", "import sys; sys.exit('[error] zerocopy: the driver does not list its planes')"]
+        main._planes_unreadable.clear()
+        used, calls, _ = self.hdr_recording(planes_cmd=lambda *_: failing, seconds=1)
+        self.assertTrue(used)
+        with self.assertLogs(main.log, "INFO") as logs:
+            used, calls, _ = self.hdr_recording(planes_cmd=unused, seconds=1)
+        self.assertTrue(used)  # the composited screen, still without copies
+        self.assertEqual(calls, [])
+        self.assertEqual(self.logged(logs), {"way": "composited", "reason": {"code": "driver", "detail": ""}})
+        # Another GPU's display is still read.
+        self.assertFalse(main.planes_usable())
+        with unittest.mock.patch.object(main, "display_devices", lambda: ("/dev/dri/card9", "/dev/dri/renderD137")):
+            self.assertTrue(main.planes_usable())
+
+    def test_a_passing_failure_to_read_the_planes_is_tried_again(self):
+        failing = [sys.executable, "-c", "import sys; sys.exit('[error] zerocopy: nothing on the screen')"]
+        used, _ = self.sdr_recording(command=lambda *_: failing, seconds=1)
+        self.assertFalse(used)
+        self.assertEqual(main._planes_unreadable, {})
+        self.assertTrue(main.planes_usable())
+        used, _ = self.sdr_recording(seconds=1)
+        self.assertTrue(used)
+        self.assertTrue(self.commands)
 
     def test_sdr_with_the_off_file_is_composited(self):
         def unused(*_):

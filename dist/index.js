@@ -47,6 +47,7 @@ const setMicMode = callable("set_mic_mode");
 const setMicMono = callable("set_mic_mono");
 const setCloseOnStart = callable("set_close_on_start");
 const setSounds = callable("set_sounds");
+const setSavedToast = callable("set_saved_toast");
 const setShortcut = callable("set_shortcut");
 const setShortcutButtons = callable("set_shortcut_buttons");
 const captureShortcut = callable("capture_shortcut");
@@ -154,6 +155,24 @@ function transferLine(view) {
 const PAGE_SIZE = 100;
 // Whole rows of so many columns, up to PAGE_SIZE: 100 in three columns left one
 // card alone on the last row (99 instead; 96 in six, 98 in seven).
+// How far the pinned tabs' names are folded away, 0 to 1: as far as the panel is
+// scrolled past where the tabs were pinned, over the names' height.
+function tabsFold(scrollTop, pinnedAt, height) {
+    return Math.min(Math.max((scrollTop - pinnedAt) / height, 0), 1);
+}
+// The record card pinned at the top folds from its full height to one line as the
+// panel scrolls, pixel for pixel: how far (0 to 1), and how tall it is then.
+function cardFold(scrollTop, full, folded) {
+    const room = Math.max(full - folded, 0);
+    const fold = room > 0 ? Math.min(Math.max(scrollTop / room, 0), 1) : 0;
+    return { fold, height: full - room * fold };
+}
+// Room to add under a page too short to scroll as far as `needed` (the tabs pinned
+// and their names folded): what is missing, from what the scroller would reach
+// without the room it has now (`room`), so the room does not feed on itself.
+function pageRoom(needed, scrollHeight, clientHeight, room) {
+    return Math.max(Math.ceil(needed - (scrollHeight - room - clientHeight)), 0);
+}
 function pageSize(columns) {
     return Math.max(columns, Math.floor(PAGE_SIZE / columns) * columns);
 }
@@ -366,7 +385,7 @@ function skipPast(at, duration, last) {
 //   handed back after a menu, and the record button's guard counts from mount only.
 // - The Quick Access scroller, found by its overflow style, and .gpfocus
 //   (findScroller, resetPanelScroll in focus.ts; panel.ts): the panel may open
-//   scrolled, and the status card is not pinned while recording.
+//   scrolled, and the record card and the tabs are not pinned or folded.
 //
 // @decky/ui props its types do not list
 // - Focusable's scrollIntoViewWhenChildFocused and fnScrollIntoViewHandler (TopGroup
@@ -816,20 +835,22 @@ const STRINGS = {
         "status.loading": "Loading…",
         "status.idle": "Ready",
         "status.starting": "Starting…",
-        "status.recording.short": "Recording",
         "status.saving": "Saving…",
         "action.start": "Start Recording",
         "close_on_start": "Close Menu on Start",
         "sounds": "Recording Sounds",
         "sounds.note": "Plays a sound when recording starts and stops. The start sound may be heard in the video",
+        "saved_toast": "Saved Notification",
+        "saved_toast.note": "Shows a notification when a recording is saved. Errors are always shown",
         "shortcut": "Recording Shortcut",
-        "shortcut.note": "Starts and stops recording with two buttons. The game gets these presses too, so choose buttons it does not use",
+        "shortcut.note": "Starts and stops recording with two buttons. Hold {steam} or {qam} first to keep the game from getting them",
         "shortcut.title": "Recording Shortcut",
         "shortcut.first": "Button 1",
         "shortcut.second": "Button 2",
         "shortcut.press": "Press to Set",
         "shortcut.waiting": "Waiting…",
         "shortcut.two": "Press two buttons together, then let go",
+        "shortcut.game": "Without {steam} or {qam} held first, the game gets these presses too: pick buttons it does not use",
         "shortcut.save": "Save",
         "shortcut.cancel": "Cancel",
         "shortcut.steam": "Overlaps with Steam: {use}",
@@ -889,14 +910,14 @@ const STRINGS = {
         "preset_ultra": "Ultra",
         "bitrate": "{rate} Mbps at 800p · {rate1080} Mbps at 1080p",
         "preset_custom": "Custom",
-        "bitrate.custom": "Bit Rate",
+        "bitrate.custom": "Bitrate",
         "bitrate.custom.note": "{rate} Mbps at every resolution",
         "audio.codec": "Audio Codec",
         "audio.codec.aac": "AAC",
         "audio.codec.opus": "Opus",
-        "audio.kbps": "Bit Rate",
+        "audio.kbps": "Bitrate",
         "audio.note.aac": "Opens in every player and video editor",
-        "audio.note.opus": "Sounds better at the same bit rate, but some video editors can't open it",
+        "audio.note.opus": "Sounds better at the same bitrate, but some video editors can't open it",
         "mic": "Record Microphone",
         "mic.mono": "Record in Mono",
         "mic.mono.note": "Combines the microphone channels into one, heard equally on both sides",
@@ -909,7 +930,7 @@ const STRINGS = {
         "height.pixels": "{height} pixels",
         "height.note": "Width is set automatically to preserve the screen's aspect ratio. The video is never larger than the screen",
         "fps": "Frame Rate",
-        "fps.note": "30 FPS lowers the load while recording. The bit rate stays the same",
+        "fps.note": "30 FPS lowers the load while recording. The bitrate stays the same",
         "hdr.peak": "HDR Peak Brightness",
         "hdr.note": "For HDR games recorded with KMS. Set it to the game's own HDR peak brightness. Anything brighter than white is eased off instead of clipped",
         "hdr.white": "Keep HDR Highlights",
@@ -933,7 +954,10 @@ const STRINGS = {
         "recovering.failed": "Could not recover",
         "recovering.delete.title": "Delete this recording?",
         "recovering.delete.body": "It could not be recovered. What was recorded is deleted.",
-        "player.hint": "A Play/Pause · ◀ ▶ 5 Seconds · L1/R1 Previous/Next · Y Full Screen · B Back",
+        "player.play": "Play/Pause",
+        "player.seek": "Seek 5s",
+        "player.step": "Previous/Next",
+        "player.back": "Back",
         "player.fullscreen": "Full Screen",
         "player.error": "Could not play this recording",
         "player.skipped": "Skipped a damaged part of this recording",
@@ -947,9 +971,9 @@ const STRINGS = {
         "select": "Select",
         "select.count": "{count} selected",
         "select.all": "Select All",
+        "select.none": "Deselect All",
         "page.prev": "Previous Page",
         "page.next": "Next Page",
-        "page.hint": "L1/R1 Previous/Next Page · {page} / {pages}",
         "page.count": "{page} / {pages}",
         "play": "Play",
         "options": "Options",
@@ -1038,7 +1062,7 @@ const STRINGS = {
         "log.reason.driver": "This device's graphics driver does not give the information needed",
         "log.reason.gstreamer": "This system has no GStreamer for Python",
         "log.reason.buffers": "The screen could not be read directly on the GPU",
-        "log.reason.format": "The screen changed to a format that cannot be read directly",
+        "log.reason.format": "The screen showed a format that cannot be read directly",
         "log.reason.screen": "The screen's format or size changed",
         "log.reason.space": "There was no free space left",
         "log.reason.unknown": "Not in the log",
@@ -1068,20 +1092,22 @@ const STRINGS = {
         "status.loading": "불러오는 중…",
         "status.idle": "대기 중",
         "status.starting": "시작하는 중…",
-        "status.recording.short": "녹화 중",
         "status.saving": "저장하는 중…",
         "action.start": "녹화 시작",
         "close_on_start": "녹화 시작 시 메뉴 닫기",
         "sounds": "녹화 효과음",
         "sounds.note": "녹화를 시작하고 끝낼 때 소리를 냅니다. 시작 소리는 영상에 담길 수 있습니다",
+        "saved_toast": "저장 완료 알림",
+        "saved_toast.note": "녹화가 저장되면 알림을 띄웁니다. 오류 알림은 항상 표시됩니다",
         "shortcut": "녹화 단축키",
-        "shortcut.note": "버튼 두 개로 녹화를 시작하고 중지합니다. 누른 버튼은 게임에도 전달되니 게임에서 쓰지 않는 조합을 고르세요",
+        "shortcut.note": "버튼 두 개로 녹화를 시작하고 중지합니다. {steam}이나 {qam}를 먼저 누르면 게임에 전달되지 않습니다",
         "shortcut.title": "녹화 단축키",
         "shortcut.first": "버튼 1",
         "shortcut.second": "버튼 2",
         "shortcut.press": "눌러서 지정",
         "shortcut.waiting": "입력 대기 중…",
         "shortcut.two": "버튼 두 개를 함께 눌렀다 떼세요",
+        "shortcut.game": "{steam}이나 {qam} 없이 고른 조합은 게임에도 눌리니, 게임에서 쓰지 않는 버튼을 고르세요",
         "shortcut.save": "저장",
         "shortcut.cancel": "취소",
         "shortcut.steam": "Steam 단축키와 중복됩니다: {use}",
@@ -1185,7 +1211,10 @@ const STRINGS = {
         "recovering.failed": "복구 실패",
         "recovering.delete.title": "이 녹화를 삭제할까요?",
         "recovering.delete.body": "복구하지 못한 녹화입니다. 녹화된 내용이 삭제됩니다.",
-        "player.hint": "A 재생/일시정지 · ◀ ▶ 5초 이동 · L1/R1 이전/다음 · Y 전체 화면 · B 뒤로",
+        "player.play": "재생/일시정지",
+        "player.seek": "5초 이동",
+        "player.step": "이전/다음",
+        "player.back": "뒤로",
         "player.fullscreen": "전체 화면",
         "player.error": "이 녹화를 재생하지 못했습니다",
         "player.skipped": "이 녹화의 손상된 부분을 건너뛰었습니다",
@@ -1199,9 +1228,9 @@ const STRINGS = {
         "select": "선택",
         "select.count": "{count}개 선택",
         "select.all": "모두 선택",
+        "select.none": "선택 해제",
         "page.prev": "이전 페이지",
         "page.next": "다음 페이지",
-        "page.hint": "L1/R1 이전/다음 페이지 · {page} / {pages}",
         "page.count": "{page} / {pages}",
         "play": "재생",
         "options": "옵션",
@@ -1290,7 +1319,7 @@ const STRINGS = {
         "log.reason.driver": "이 기기의 그래픽 드라이버가 필요한 정보를 제공하지 않습니다",
         "log.reason.gstreamer": "이 시스템에 Python용 GStreamer가 없습니다",
         "log.reason.buffers": "화면을 GPU에서 바로 읽지 못했습니다",
-        "log.reason.format": "화면이 바로 읽을 수 없는 형식으로 바뀌었습니다",
+        "log.reason.format": "화면에 바로 읽을 수 없는 형식이 있었습니다",
         "log.reason.screen": "화면의 형식이나 크기가 바뀌었습니다",
         "log.reason.space": "저장 공간이 부족합니다",
         "log.reason.unknown": "로그에 남아 있지 않습니다",
@@ -1355,6 +1384,10 @@ const shutter = (dot = "currentColor") => [["circle", { cx: 12, cy: 12, r: 9.5 }
 function LineIcon({ shapes, size = 20 }) {
     return h("svg", { viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none" } }, shapes.map(([shape, props], key) => h(shape, { key, ...props })));
 }
+// The mark on a button that opens a list.
+function Chevron() {
+    return h("svg", { viewBox: "0 0 24 24", width: 18, height: 18, fill: "none", stroke: "currentColor", strokeWidth: 2.5, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", opacity: 0.7 } }, h("path", { d: "M6 9l6 6 6-6" }));
+}
 const NAMED = ["up", "down", "left", "right", "menu", "view", "qam"];
 const buttonLabel = (name) => (NAMED.includes(name) ? t(`button.${name}`) : name.toUpperCase());
 // Steam's own pictures of the Deck's buttons: white shapes with the sign cut out. Used
@@ -1365,17 +1398,24 @@ const glyphFile = (name) => WIDE[name]
     ?? (/^[lr]3$/.test(name) ? `shared_${name[0]}stick_click`
         : /^[lr]\d$/.test(name) ? `sd_${name}`
             : name.length === 1 ? `shared_button_${name}` : `shared_dpad_${name}`);
-function ButtonGlyph({ name }) {
+// Inline, it sits in a line of text as tall as the line: 16 px in a note, its bottom
+// a little under the text's.
+function ButtonGlyph({ name, height = 20, inline = false }) {
     const [missing, setMissing] = SP_REACT.useState(false);
     if (missing)
         return h("span", null, buttonLabel(name));
     const url = `https://steamloopback.host/steaminputglyphs/${glyphFile(name)}.svg`;
-    const size = name === "steam" ? "50px" : WIDE[name] ? "44px" : "20px";
+    const size = `${(name === "steam" ? 50 : WIDE[name] ? 44 : 20) * height / 20}px`;
+    const place = inline ? { display: "inline-block", verticalAlign: "-4px", margin: "0 1px" } : { display: "block" };
     return h("span", {
         role: "img",
         "aria-label": buttonLabel(name),
-        style: { display: "block", width: size, height: "20px", flexShrink: 0, background: "currentColor", WebkitMask: `url(${url}) center / ${size} ${size} no-repeat` },
+        style: { ...place, width: size, height: `${height}px`, flexShrink: 0, background: "currentColor", WebkitMask: `url(${url}) center / ${size} ${size} no-repeat` },
     }, h("img", { src: url, alt: "", style: { display: "none" }, onError: () => setMissing(true) }));
+}
+// A note's text with {steam} and {qam} in it drawn with those buttons' pictures.
+function glyphText(text) {
+    return h("span", null, ...text.split(/\{(steam|qam)\}/).map((part, at) => (at % 2 ? h(ButtonGlyph, { name: part, height: 16, inline: true }) : part)));
 }
 
 // Layer 5: where focus and scrolling go in the panel as it is rebuilt, and the
@@ -1391,11 +1431,12 @@ function ButtonGlyph({ name }) {
 // needs one without "force"): here it restarted the smooth scroll near the end
 // and dragged out the last 30 px for another 200 ms.
 const SCROLL_EDGE_ATTR = "data-screen-recorder-scroll";
-// Pinned top while recording, over the Quick Access panel's own background.
-// Decky's title bar is transparent and lies over the first ~50 px of the
-// scroller, so the pinned block reaches up to the scroller's top edge (padding
-// as tall as its resting offset, the same amount of negative margin) and covers
-// what scrolls behind the title too.
+// The record card, pinned at the top of the panel, over the Quick Access panel's own
+// background. Decky's title bar is transparent and lies over the first ~50 px of the
+// scroller, so the pinned block reaches up to the scroller's top edge (padding as
+// tall as its resting offset, the same amount of negative margin) and covers what
+// scrolls behind the title too. No shadow of its own: at the top it showed under the
+// card as a line. The tabs pinned under it bring one.
 const PANEL_BACKGROUND = "rgb(14, 20, 27)";
 const PINNED_SHADOW = "0 6px 8px -6px rgba(0, 0, 0, 0.6)";
 function pinnedTopStyle(offset) {
@@ -1406,7 +1447,6 @@ function pinnedTopStyle(offset) {
         paddingTop: `${offset}px`,
         marginTop: `${-offset}px`,
         background: PANEL_BACKGROUND,
-        boxShadow: PINNED_SHADOW,
     };
 }
 // The element that scrolls the Quick Access panel; also while all of it fits (any).
@@ -1617,6 +1657,8 @@ function focusOnceShown(element) {
         clearTimeout(timer);
     };
 }
+// What a dropdown's slot is called, for the panel's styles.
+const MENU_SLOT = "sr-menu";
 // Wraps a control so it can get focus back. For a dropdown, a press is taken as
 // opening its menu, and the echoed press after the menu closes is dropped.
 function Slot({ id, menu, children }) {
@@ -1629,7 +1671,7 @@ function Slot({ id, menu, children }) {
         markMenuOpen(id);
         guardOpenEcho();
     } : undefined;
-    return h("div", { ref: (element) => { slotElements[id] = element; }, onClickCapture }, children);
+    return h("div", { ref: (element) => { slotElements[id] = element; }, className: menu ? MENU_SLOT : undefined, onClickCapture }, children);
 }
 
 // Layer 6: the log, as the backend tells it (read_log in main.py): how recent recordings
@@ -1730,13 +1772,22 @@ const gb = (bytes) => (bytes / 1024 ** 3).toFixed(1);
 // mode mounts only ext4 ones; the others (exFAT and the like) are mounted here
 // when picked.
 const DRIVES_WIDTH = 500;
-// A drive as a button: what it is at the left, cut short where long, side at the right.
+// The internal drive as a disk, a microSD card as a card with a cut corner, a USB
+// drive as a stick.
+const DRIVE_ICONS = {
+    internal: [["rect", { x: 3, y: 5, width: 18, height: 14, rx: 2.5 }], ["path", { d: "M3 13.5h18" }],
+        ["circle", { cx: 17, cy: 16.3, r: 1.2, fill: "currentColor", stroke: "none" }]],
+    sd: [["path", { d: "M9 2.5h8.5a2 2 0 0 1 2 2v15a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2V7z" }], ["path", { d: "M10 6.5v3M13 6.5v3M16 6.5v3" }]],
+    usb: [["rect", { x: 6.5, y: 9, width: 11, height: 12.5, rx: 2 }], ["path", { d: "M8.5 9V3h7v6M10.5 5.5v1M13.5 5.5v1" }]],
+};
+// A drive as a button: its icon and what it is at the left, cut short where long,
+// side at the right.
 function DriveButton({ drive, side, disabled, onClick }) {
     return h(DFL.DialogButton, {
-        style: { display: "flex", justifyContent: "space-between", gap: "12px", marginBottom: "8px" },
+        style: { display: "flex", alignItems: "center", gap: "10px", marginBottom: "8px" },
         disabled,
         onClick,
-    }, h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, drive.kind ? `${t(`drive.${drive.kind}`)} · ${drive.name}` : t("drive.internal")), side ? h("span", { style: { color: "#8b929a", flexShrink: 0, whiteSpace: "nowrap" } }, side) : null);
+    }, h(LineIcon, { shapes: DRIVE_ICONS[drive.kind || "internal"] ?? DRIVE_ICONS.internal }), h("span", { style: { flex: "1 1 auto", minWidth: 0, textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, drive.kind ? `${t(`drive.${drive.kind}`)} · ${drive.name}` : t("drive.internal")), side ? h("span", { style: { color: "#8b929a", flexShrink: 0, whiteSpace: "nowrap" } }, side) : null);
 }
 const freeSpace = (bytes) => (bytes !== null && bytes !== undefined ? t("free", { gb: gb(bytes) }) : "");
 function DriveModal({ drives, onPick, closeModal }) {
@@ -1871,8 +1922,16 @@ function TransferModal({ closeModal }) {
             : t("transfer.count", { done: job.done, total: job.total });
     return h(DFL.ModalRoot, { closeModal }, h("div", { className: DFL.staticClasses.Title, style: MODAL_TITLE }, title), h("div", { style: { ...NOTE, fontVariantNumeric: "tabular-nums", color: job.failed && !job.running ? ERROR_COLOR : NOTE.color } }, detail), h("div", { style: { height: "8px", borderRadius: "4px", background: "#3d4450", overflow: "hidden", margin: "10px 0" } }, h("div", { style: { height: "100%", width: `${percent}%`, background: "#1a9fff" } })), h("div", { style: { ...NOTE, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, t("transfer.folder", { folder: job.folder })), h(DFL.Focusable, { "flow-children": "row", style: { display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "16px" } }, job.running ? h(DFL.DialogButton, { style: PLAYER_BUTTON, onClick: () => { cancelTransfer().catch(() => { }); } }, t("transfer.cancel")) : null, h(DFL.DialogButton, { style: PLAYER_BUTTON, onClick: () => closeModal?.() }, job.running ? t("transfer.hide") : t("ok"))));
 }
-// Copy, move or delete the recording the player shows.
-const OPTIONS_WIDTH = 360;
+// Copy, move or delete the recording the player shows: copy as two sheets, move as
+// an arrow into a folder, delete as a bin; the button that opens it, the menu sign in a box.
+const OPTIONS_WIDTH = 280;
+const OPTION_ICONS = {
+    copy: [["rect", { x: 8.5, y: 8.5, width: 12.5, height: 12.5, rx: 2 }], ["path", { d: "M15.5 8.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8.5a2 2 0 0 0 2 2h3.5" }]],
+    move: [["path", { d: "M3 6.5a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" }], ["path", { d: "M8.5 13.5h7M12.5 10.5l3 3-3 3" }]],
+    delete: [["path", { d: "M4 7h16M9.5 7V4.5h5V7M6 7l1 12.2A2 2 0 0 0 9 21h6a2 2 0 0 0 2-1.8L18 7M10 11v6M14 11v6" }]],
+    options: [["rect", { x: 3, y: 3, width: 18, height: 18, rx: 3.5 }], ["path", { d: "M7.5 8.5h9M7.5 12h9M7.5 15.5h9" }]],
+};
+const ICON_LABEL = { display: "flex", alignItems: "center", justifyContent: "center", gap: "9px" };
 function OptionsModal({ onChoose, canDelete, busy, closeModal }) {
     SP_REACT.useEffect(markModalShown, []);
     const title = SP_REACT.useRef(null);
@@ -1883,7 +1942,7 @@ function OptionsModal({ onChoose, canDelete, busy, closeModal }) {
     };
     const button = (action, disabled = false) => h(DFL.DialogButton, {
         style: { marginBottom: "8px" }, disabled, onClick: () => choose(action),
-    }, t(action));
+    }, h("div", { style: ICON_LABEL }, h(LineIcon, { shapes: OPTION_ICONS[action] }), h("span", null, t(action))));
     return h(DFL.ModalRoot, { closeModal }, h("div", { ref: title, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("options")), h(DFL.Focusable, { "flow-children": "column" }, button("copy", busy), button("move", busy), canDelete ? button("delete") : null), busy ? h("div", { style: NOTE }, t("err.transfer_busy")) : null);
 }
 // With state events the job's progress comes twice a second; without them, or
@@ -1922,6 +1981,14 @@ function useTransferState() {
 // has measured what it really has: at 1500x844 it was 235.
 const PLAYER_CHROME = 222;
 const PLAYER_BUTTON = { width: "auto", minWidth: "80px", flex: "0 0 auto" };
+// The player's buttons, drawn as Steam draws them, each with what it does.
+const PLAYER_KEYS = [
+    [["a"], "player.play"], [["left", "right"], "player.seek"], [["l1", "r1"], "player.step"],
+    [["y"], "player.fullscreen"], [["b"], "player.back"],
+];
+function PlayerKeys() {
+    return h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: "14px", rowGap: "2px" } }, ...PLAYER_KEYS.map(([names, key]) => h("span", { key, style: { display: "inline-flex", alignItems: "center", gap: "4px", whiteSpace: "nowrap" } }, ...names.map((name) => h(ButtonGlyph, { key: name, name, height: 18 })), h("span", null, t(key)))));
+}
 // Plays items[index]; L1 and R1 step to the previous and next recording in the
 // album's order (newest first), stopping at either end.
 function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, onDelete, closeModal }) {
@@ -2188,14 +2255,17 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
     page ? SP_REACTDOM.createPortal(h("div", {
         ref: fullSlot,
         style: { position: "fixed", inset: 0, zIndex: 10000, background: "#000", display: full ? "block" : "none" },
-    }), page.body) : null, h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginTop: "8px" } }, h("div", { style: notice ? { ...NOTE, color: ERROR_COLOR } : NOTE }, notice || t(failed ? "player.error" : skipped ? "player.skipped" : "player.hint")), 
+    }), page.body) : null, h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginTop: "8px" } }, h("div", { style: notice ? { ...NOTE, color: ERROR_COLOR } : NOTE }, notice || (failed || skipped ? t(failed ? "player.error" : "player.skipped") : h(PlayerKeys))), 
     // Hidden but kept while full: removing it shortened the modal, which
     // moved the video up and down while Steam's focus ring stayed where it
     // was. Up and down are blocked while full, so focus cannot reach it.
     h(DFL.DialogButton, {
-        style: { ...PLAYER_BUTTON, minWidth: "100px", visibility: full ? "hidden" : "visible" },
+        // An icon alone, the menu sign in a box: with "Options" beside it, the
+        // hint wrapped onto a second line in English.
+        style: { ...PLAYER_BUTTON, minWidth: "64px", paddingLeft: "14px", paddingRight: "14px", visibility: full ? "hidden" : "visible" },
+        "aria-label": t("options"),
         onClick: options,
-    }, t("options"))));
+    }, h("div", { style: ICON_LABEL }, h(LineIcon, { shapes: OPTION_ICONS.options })))));
 }
 
 // Layer 6: the recordings list, and the ways into the player.
@@ -2256,6 +2326,8 @@ const ALBUM_CSS = `
 // The title line keeps one height whether it holds the selection's buttons, a
 // running copy or move, or the hint: the cards below never move, and Steam's
 // focus box stays on the card it was on.
+const PAGE_COUNT = { ...MODAL_TITLE, marginBottom: 0, display: "flex", alignItems: "center", gap: "10px", flex: "0 0 auto",
+    fontSize: "20px", color: "#8b929a", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" };
 const ACTION_BUTTON = { width: "auto", minWidth: "72px", flex: "0 0 auto", height: "36px", minHeight: 0, padding: "0 14px" };
 function AlbumCard({ item, baseUrl, columns, infos, selecting, selected, onOpen, onDelete, onSelect, onCancel, onButtonDown }) {
     const [info, setInfo] = SP_REACT.useState(infos[item.name] ?? null);
@@ -2430,7 +2502,9 @@ function RecordingsModal({ data, closeModal }) {
         count();
         return fit?.restore;
     }, []);
-    // Rows of cards, so up/down and left/right move like a grid.
+    // Rows of cards, so up/down and left/right move like a grid. Up or down, into the
+    // card nearest across: Steam otherwise went to the row's first or last focused one.
+    const across = { navEntryPreferPosition: DFL.NavEntryPositionPreferences.MAINTAIN_X };
     const rows = [];
     const cards = current === 0 ? [...recovering.map((item) => ({ ...item, recovering: true })), ...shown] : shown;
     for (let i = 0; i < cards.length; i += columns)
@@ -2438,14 +2512,16 @@ function RecordingsModal({ data, closeModal }) {
     const button = (label, onClick, disabled = false) => h(DFL.DialogButton, { style: ACTION_BUTTON, onClick, disabled, onCancelButton: onCancel }, label);
     return h(DFL.ModalRoot, { closeModal }, h("style", null, ALBUM_CSS), h("div", { ref: title, className: "sr-head" }, h("div", { className: DFL.staticClasses.Title, style: { ...MODAL_TITLE, marginBottom: 0, flex: "0 0 auto" } }, t("recordings")), selecting ? h(DFL.Focusable, { className: "sr-actions", "flow-children": "row", onCancelButton: onCancel }, h("div", { className: "sr-fit", style: NOTE }, t("select.count", { count: names.length })), button(t("copy"), () => start("copy"), !names.length || !!line), button(t("move"), () => start("move"), !names.length || !!line), button(t("delete"), removeSelected, !names.length || !!line), 
     // This page: all of it, or, when it all is, none of it.
-    button(t("select.all"), () => setSelected((last) => togglePage(last, shown.map((item) => item.name)))))
+    button(t(shown.length && shown.every((item) => selected.has(item.name)) ? "select.none" : "select.all"), () => setSelected((last) => togglePage(last, shown.map((item) => item.name)))))
         : items.length ? h("div", { className: "sr-actions" }, line ? h("div", { style: { flex: "0 1 260px", minWidth: 0 } }, h("div", { className: "sr-fit", style: { ...NOTE, fontVariantNumeric: "tabular-nums" } }, t(line.key, line.values)), h("div", { className: "sr-bar" }, h("div", { style: { width: `${line.values.percent}%` } })))
-            : pages > 1 ? h("div", { className: "sr-fit", style: { ...NOTE, fontVariantNumeric: "tabular-nums" } }, t("page.hint", { page: current + 1, pages })) : null) : null), 
+            // L1 and R1 on either side of the page, which reads like the player's count.
+            : pages > 1 ? h("div", { className: DFL.staticClasses.Title, style: PAGE_COUNT }, h(ButtonGlyph, { name: "l1" }), `${current + 1} / ${pages}`, h(ButtonGlyph, { name: "r1" })) : null) : null), 
     // Steam's footer already shows A, X, the menu button and B; only an empty
     // folder needs a line.
     items.length || recovering.length ? null : h("div", { style: { ...NOTE, marginBottom: "10px" } }, t("recordings.empty")), notice ? h("div", { style: { ...NOTE, color: ERROR_COLOR, marginBottom: "10px" } }, notice) : null, ...rows.map((row) => h(DFL.Focusable, {
         key: row[0].name,
         "flow-children": "row",
+        ...across,
         style: { display: "flex", gap: `${ALBUM_GAP}px`, marginBottom: `${ALBUM_GAP}px` },
     }, ...row.map((item) => item.recovering ? h(RecoveringCard, { key: item.name, item, columns, onCancel, onButtonDown, onDelete: () => removeLeftover(item) }) : h(AlbumCard, {
         key: item.name, item, baseUrl, columns, infos, selecting,
@@ -2457,6 +2533,7 @@ function RecordingsModal({ data, closeModal }) {
         onButtonDown,
     })))), pages > 1 ? h(DFL.Focusable, {
         "flow-children": "row",
+        ...across,
         style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "12px" },
         onCancelButton: onCancel,
         onButtonDown,
@@ -2545,7 +2622,9 @@ function ShortcutModal({ buttons, chosen, onSaved, closeModal }) {
     }));
     const use = steamUse(pair);
     const button = (label, onClick, style = { flex: 1, minWidth: 0 }) => h(DFL.DialogButton, { style, onClick }, label);
-    return h(DFL.ModalRoot, { closeModal }, h("div", { ref: element, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("shortcut.title")), h(DFL.Focusable, { "flow-children": "row", style: { ...ROW, alignItems: "center" } }, list(0, "shortcut.first"), "+", list(1, "shortcut.second"), button(t(pressing ? "shortcut.waiting" : "shortcut.press"), press, PRESS_BUTTON)), h("div", { style: { ...NOTE, minHeight: "32px", margin: "12px 0", color: !pressing && (notice || use) ? WARN_COLOR : NOTE.color } }, pressing ? t("shortcut.two") : notice || (use ? t("shortcut.steam", { use: t(`shortcut.steam.${use}`) }) : "")), h(DFL.Focusable, { "flow-children": "row", style: ROW }, button(t("shortcut.save"), confirm), button(t("shortcut.cancel"), () => closeModal?.())));
+    return h(DFL.ModalRoot, { closeModal }, h("div", { ref: element, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("shortcut.title")), h(DFL.Focusable, { "flow-children": "row", style: { ...ROW, alignItems: "center" } }, list(0, "shortcut.first"), "+", list(1, "shortcut.second"), button(t(pressing ? "shortcut.waiting" : "shortcut.press"), press, PRESS_BUTTON)), 
+    // Without anything else to say, that the game may get the buttons too.
+    h("div", { style: { ...NOTE, minHeight: "32px", margin: "12px 0", color: !pressing && (notice || use) ? WARN_COLOR : NOTE.color } }, pressing ? t("shortcut.two") : notice || (use ? t("shortcut.steam", { use: t(`shortcut.steam.${use}`) }) : glyphText(t("shortcut.game")))), h(DFL.Focusable, { "flow-children": "row", style: ROW }, button(t("shortcut.save"), confirm), button(t("shortcut.cancel"), () => closeModal?.())));
 }
 function openShortcut(s, onSaved) {
     guardOpenEcho();
@@ -2571,11 +2650,13 @@ const ICONS = {
 // No rounded corners: at Deck's 1.5 scale some of their half-clear pixels stayed on
 // screen where the focus had been.
 const STYLE = `
-.sr-tabs { display: flex; gap: 2px; margin: -12px 16px 4px; border-bottom: 1px solid rgba(255, 255, 255, 0.12); }
-.sr-tab { flex: 1 1 0; min-width: 0; box-sizing: border-box; padding: 7px 0 5px; display: flex; flex-direction: column; align-items: center; gap: 4px;
+.sr-tabs { display: flex; gap: 2px; margin: -12px 16px 0; border-bottom: 1px solid rgba(255, 255, 255, 0.12); }
+.sr-tab { flex: 1 1 0; min-width: 0; box-sizing: border-box; padding: 7px 0 5px; display: flex; flex-direction: column; align-items: center;
+    gap: calc(4px * (1 - var(--sr-fold, 0)));
     color: #8b929a; border-bottom: 2px solid transparent; cursor: pointer; }
 .sr-tab-side { flex: 0 0 20px; align-self: center; color: #8b929a; }
-.sr-tab-label { max-width: 100%; font-size: 12px; font-weight: bold; line-height: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sr-tab-label { max-width: 100%; font-size: 12px; font-weight: bold; line-height: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    flex: none; height: calc(14px * (1 - var(--sr-fold, 0))); opacity: calc(1 - var(--sr-fold, 0)); }
 .sr-tab.sr-tab-on { color: #fff; border-bottom-color: #1a9fff; }
 .sr-tab.gpfocus { color: #0e141b; background: #fff; }
 .sr-tab-page { overflow-x: clip; }
@@ -2650,7 +2731,9 @@ function useTab(tabs) {
 }
 // The shown tab's contents, under the tabs. Only a change of tab moves them, not the
 // panel coming up or back from a menu.
-function TabPage({ tab, children }) {
+// onTap: a finger lifted on them, not after dragging (a drag cancels the pointer).
+// A touch puts focus on a row without the tabs on the way, as the gamepad has.
+function TabPage({ tab, onTap, children }) {
     const page = SP_REACT.useRef(null);
     const last = SP_REACT.useRef(tab);
     SP_REACT.useLayoutEffect(() => {
@@ -2663,14 +2746,28 @@ function TabPage({ tab, children }) {
             { transform: "none", opacity: 1 },
         ], SLIDE);
     }, [tab]);
-    return h("div", { className: "sr-tab-page" }, h("div", { key: tab, ref: page }, children));
+    return h("div", { className: "sr-tab-page", onPointerUp: onTap }, h("div", { key: tab, ref: page }, children));
 }
-// stickAt: where the row stays as the panel scrolls, under Decky's title; null
-// while recording, when the status card and the stop button stay there instead.
-// stuck: it is there now, over what scrolls up. It then covers the title's
-// place too, which is see-through; where it rests that was the record button's.
+// The names and the gap above them, folded away as the panel scrolls on past where
+// the tabs were pinned (--sr-fold, 0 to 1, set by the panel as it scrolls). The row
+// keeps its place in the panel with a margin as tall as what is folded, so nothing
+// under it moves but with the scrolling. The 4 px under the tabs is in that margin
+// too: as their own, it collapsed into it, and the page jumped by it as they folded.
+const TAB_FOLD_PX = 18;
+// As the names fold, the row also goes up to the record card over it, from where it
+// stuck to this much closer, the room between them shrinking with it: the panel
+// folds them over both, so what is under the row still moves with the scrolling.
+const TAB_GAP_FOLD_PX = 8;
+function foldTabs(row, fold) {
+    row?.style?.setProperty?.("--sr-fold", String(fold));
+}
+// stickAt: where the row stays as the panel scrolls, under the record card pinned
+// over it; null until the panel has measured where that is.
+// stuck: it is there now, over what scrolls up. It then covers as much above it
+// (cover, the room between it and the card, less what has folded), where what
+// scrolls up would show.
 // pin: scrolls them up to where they stay, for focus on them while pinned.
-function TabRow({ tabs, tab, onTab, stickAt = null, stuck = false, rowRef, pin }) {
+function TabRow({ tabs, tab, onTab, stickAt = null, stuck = false, cover = 0, rowRef, pin }) {
     const [drawnAt] = SP_REACT.useState(Date.now);
     const onFocus = (id) => {
         if (id !== tab && Date.now() - Math.max(drawnAt, panelShownAt) >= FOCUS_GUARD_MS)
@@ -2679,10 +2776,11 @@ function TabRow({ tabs, tab, onTab, stickAt = null, stuck = false, rowRef, pin }
     // L1 and R1 at the ends, where the tools leave them room: with five tabs the names need it.
     const side = (name) => (tabs.length < TABS.length ? h("div", { key: name, className: "sr-tab-side", "aria-hidden": true }, h(ButtonGlyph, { name })) : null);
     // In a group as the record button's: the panel's top shows with the tabs.
-    const style = stickAt === null ? undefined : {
-        position: "sticky", top: `${stickAt}px`, zIndex: 3, background: PANEL_BACKGROUND, ...(stuck ? { boxShadow: PINNED_SHADOW } : {}),
+    const style = stickAt === null ? { marginBottom: "4px" } : {
+        position: "sticky", top: `calc(${stickAt}px - ${TAB_GAP_FOLD_PX}px * var(--sr-fold, 0))`, zIndex: 3, background: PANEL_BACKGROUND, ...(stuck ? { boxShadow: PINNED_SHADOW } : {}),
+        marginBottom: `calc(4px + ${TAB_FOLD_PX}px * var(--sr-fold, 0))`,
     };
-    return h("div", { ref: rowRef, style }, h("style", null, STYLE), stuck ? h("div", { className: "sr-tabs-cover", style: { height: `${stickAt}px`, background: PANEL_BACKGROUND } }) : null, (stickAt !== null && pin ? (row) => PinnedGroup(pin, row) : TopGroup)(h(DFL.Focusable, {
+    return h("div", { ref: rowRef, style }, h("style", null, STYLE), stuck && cover > 0 ? h("div", { className: "sr-tabs-cover", style: { height: `max(0px, calc(${cover}px - ${TAB_GAP_FOLD_PX}px * var(--sr-fold, 0)))`, background: PANEL_BACKGROUND } }) : null, (stickAt !== null && pin ? (row) => PinnedGroup(pin, row) : TopGroup)(h(DFL.Focusable, {
         className: "sr-tabs",
         role: "tablist",
         "flow-children": "row",
@@ -2767,7 +2865,7 @@ function showTestPattern() {
     DFL.Navigation?.CloseSideMenus?.();
 }
 
-// Layer 6: toasts, the watch that raises them, and the icon in Decky's list.
+// Layer 6: toasts, the watch that raises them, and the icons in Decky's list and Steam's header.
 const WATCH_MS = 2000;
 // With state events, which a lost connection drops, asking only makes up for those.
 const EVENT_WATCH_MS = 5000;
@@ -2778,41 +2876,44 @@ let cachedState = null;
 function rememberState(state) {
     cachedState = state;
 }
-// The icon in Decky's plugin list turns red while recording, and Steam's header
-// shows one (HeaderIcon). Each time the list appears it asks for the state, and the
-// panel and the recording watcher tell it right away when the state changes.
-const listIconListeners = new Set();
+// Steam's header shows an icon while recording (HeaderIcon). Each time the header
+// appears it asks for the state, and the panel and the recording watcher tell it
+// right away when the state changes.
+const capturingListeners = new Set();
 // The newest state the icon has shown, and the newest the watch has read: an
 // answer that comes after a newer event must not undo it.
 let iconSeq = 0;
 let iconCapturing = null;
 let watchSeq = 0;
-function notifyListIcon(state) {
+function notifyCapturing(state) {
     if (state?.seq < iconSeq)
         return;
     iconSeq = state?.seq ?? iconSeq;
     const capturing = !!(state && state.capturing);
     iconCapturing = capturing;
-    listIconListeners.forEach((listener) => listener(capturing));
+    capturingListeners.forEach((listener) => listener(capturing));
 }
 function useCapturing() {
     const [capturing, setCapturing] = SP_REACT.useState(!!cachedState?.capturing);
     SP_REACT.useEffect(() => {
-        listIconListeners.add(setCapturing);
+        capturingListeners.add(setCapturing);
         // Newer than the panel's last state, where an event came since.
         if (iconCapturing !== null)
             setCapturing(iconCapturing);
-        getState().then(notifyListIcon).catch(() => { });
-        return () => { listIconListeners.delete(setCapturing); };
+        getState().then(notifyCapturing).catch(() => { });
+        return () => { capturingListeners.delete(setCapturing); };
     }, []);
     return capturing;
 }
 // In Steam's header while recording (addHeaderIcon): as Steam's own it can be focused,
-// turns white then, and stops the recording when pressed.
+// turns white then, and stops the recording when pressed. Its dot blinks as Steam's
+// does each time the header comes up: out and back three times, then it stays.
 const HEADER_ICON_STYLE = `
 .sr-header-icon { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .sr-header-icon:hover { background: #ffffff4d; }
-.sr-header-icon.gpfocus { background: #fff; }`;
+.sr-header-icon.gpfocus { background: #fff; }
+.sr-header-dot { animation: sr-header-blink 1.5s cubic-bezier(0.5, 0, 1, 1) 6 alternate; }
+@keyframes sr-header-blink { from { opacity: 1; } to { opacity: 0; } }`;
 function HeaderStopButton() {
     const element = SP_REACT.useRef(null);
     SP_REACT.useLayoutEffect(() => () => {
@@ -2830,14 +2931,14 @@ function HeaderStopButton() {
         "aria-label": t("action.stop"),
         onOKActionDescription: t("action.stop"),
         onActivate: () => { stopRecording().catch(() => { }); },
-    }, h("style", null, HEADER_ICON_STYLE), h("div", { style: { ...DOT, background: "#d94126", border: "0.5px solid #000", boxShadow: "0 0 4px 4px #ff000040" } }));
+    }, h("style", null, HEADER_ICON_STYLE), h("div", { className: "sr-header-dot", style: { ...DOT, background: "#d94126", border: "0.5px solid #000", boxShadow: "0 0 4px 4px #ff000040" } }));
 }
 function HeaderIcon() {
     return useCapturing() ? h(HeaderStopButton, null) : null;
 }
+// The same while recording: Steam's header, above the list, tells that.
 function PluginListIcon() {
-    const capturing = useCapturing();
-    return h("span", { style: { display: "flex", color: capturing ? RECORDING_COLOR : undefined } }, h(LineIcon, { shapes: shutter(), size: "1em" }));
+    return h("span", { style: { display: "flex" } }, h(LineIcon, { shapes: shutter(), size: "1em" }));
 }
 function toast(title, body, silent = false) {
     toaster?.toast?.({ title, body, ...(silent ? { playSound: false } : {}) });
@@ -2907,12 +3008,14 @@ function observe(s, quiet) {
         // The stop sound has just said it.
         // A sleep's recording is saved as any other, with why it ended instead of its name.
         const slept = failed && s.error === "slept";
-        if (saved)
+        // Only one saved as asked can go untold.
+        const told = (s.saved_toast ?? s.prefs?.saved_toast) !== false;
+        if (saved && (slept || told))
             toast(t("toast.saved"), slept ? t("err.slept") : basename(s.last_file), sounds);
         if (failed && !(slept && saved))
             toast(t("toast.failed"), t(`err.${s.error}`));
     }
-    notifyListIcon(s);
+    notifyCapturing(s);
     seenFinished = s.finished;
     seenErrorCount = s.error_count;
     if (busy(s)) {
@@ -3018,12 +3121,109 @@ const BUTTON_ICONS = {
 function IconLabel({ icon, children }) {
     return h("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "9px" } }, icon ? h(LineIcon, { shapes: BUTTON_ICONS[icon] }) : null, h("span", null, children));
 }
+// The status card is the record button too: the shutter while ready, the stop sign
+// while recording. While starting, a press does nothing and the sign is faint: the
+// shutter, then the stop sign once the video is written; saving, the stop sign.
+// Between a comparison's recordings and loading, there is none. Focus lights its edge in the
+// card's own tone, slowly fading and coming back, and leaves the colors inside, which
+// a light button would turn dark.
+// No lower than when ready, so it does not shrink as recording starts or stops:
+// 2 + 10 + the title's 24 + the note's 16 + 10 + 2. The title's line is set, as
+// on its own it was 24.7 px in Korean and 23.3 in English.
+// Pinned at the top, it folds to one line as the panel scrolls: the sign and the
+// title or the timer, 42 px (2 + 6 + the timer's 26 + 6 + 2), the notes going. The
+// panel sets how far (--sr-card-fold, 0 to 1) and how tall it is then
+// (--sr-card-height), as its notes are measured, and the room under it grows by as
+// much (--sr-card-cut), so what is under it moves with the scrolling.
+const RECORD_CARD_HEIGHT = 64;
+const RECORD_CARD_FOLDED = 42;
+// Under the card: a PanelSection's margin (24 px), less the tabs' own 12.
+const CARD_ROOM = 24;
+const TABS_GAP = 12;
+const RECORD_CARD_STYLE = `.sr-record-card { border: 2px solid transparent; }
+.sr-record-card.gpfocus { border-color: var(--sr-edge); animation: sr-record-card-breathe 1.8s ease-in-out infinite; }
+@keyframes sr-record-card-breathe { 50% { border-color: var(--sr-edge-faint); } }
+.sr-record-icon svg { width: calc(30px - 10px * var(--sr-card-fold, 0)); height: calc(30px - 10px * var(--sr-card-fold, 0)); }
+.sr-record-notes { overflow: hidden; height: var(--sr-notes-height, auto); opacity: calc(1 - var(--sr-card-fold, 0)); }`;
+// Steam's blue, faint, while a press would start and while starting; red while
+// recording and saving, so starting or stopping changes the color once; grey while
+// loading. Focus edges in the same tones, at full strength and at 30% between breaths.
+const RECORD_CARD_TONES = {
+    start: { background: "rgba(26, 159, 255, 0.14)", edge: "#66c0f4", faint: "rgba(102, 192, 244, 0.3)" },
+    capturing: { background: "rgba(255, 107, 107, 0.15)", edge: "#ff8a8a", faint: "rgba(255, 138, 138, 0.3)" },
+    other: { background: "rgba(255, 255, 255, 0.06)", edge: "#c7d5e0", faint: "rgba(199, 213, 224, 0.3)" },
+};
+function RecordCard({ action = "", icon = action, title, notes = [], timer = null, capturing = false, toneOf = "", onPress }) {
+    const tone = RECORD_CARD_TONES[(toneOf || (capturing ? "capturing" : action === "start" ? "start" : "other"))];
+    return h(DFL.Focusable, {
+        className: "sr-record-card",
+        role: "button",
+        "data-action": action,
+        "aria-disabled": !action,
+        noFocusRing: true,
+        // Focusable even while a press does nothing: without anything to do on a
+        // press Steam takes it for a mere box, and focus left on it as recording
+        // started or stopped lost its light.
+        focusable: true,
+        onOKActionDescription: action ? t(`action.${action}`) : undefined,
+        onActivate: () => { if (action)
+            onPress(); },
+        onClick: () => { if (action)
+            onPress(); },
+        style: {
+            ...CARD, justifyContent: "flex-start", gap: "12px",
+            padding: "calc(10px - 4px * var(--sr-card-fold, 0)) 14px",
+            minHeight: `calc(${RECORD_CARD_HEIGHT}px - ${RECORD_CARD_HEIGHT - RECORD_CARD_FOLDED}px * var(--sr-card-fold, 0))`,
+            height: "var(--sr-card-height, auto)",
+            background: tone.background, "--sr-edge": tone.edge, "--sr-edge-faint": tone.faint,
+        },
+    }, h("style", null, RECORD_CARD_STYLE), icon ? h("div", { className: "sr-record-icon", style: { display: "flex", color: "#ffffff", opacity: action ? 1 : 0.4 } }, h(LineIcon, { shapes: BUTTON_ICONS[icon], size: 30 })) : null, 
+    // While recording the timer stands for the title, the card's color and sign
+    // telling what it is: beside the notes it left them too narrow for 1920x1080.
+    h("div", { style: { flex: 1, minWidth: 0 } }, timer === null
+        ? h("div", { className: "sr-record-title", style: { fontWeight: "bold", lineHeight: "24px", ...(action === "start" ? { fontSize: "16px" } : {}), color: action || capturing ? "#ffffff" : "#d6dade" } }, title)
+        : h("div", { className: "sr-record-title", style: { fontSize: "22px", lineHeight: "26px", fontWeight: "bold", fontVariantNumeric: "tabular-nums", color: RECORDING_COLOR } }, timer), 
+    // Measured inside: the box's own height would stay on as its notes changed.
+    h("div", { className: "sr-record-notes" }, h("div", null, ...notes))));
+}
+// Folds the pinned record card (in block) for the panel scrolled to scrollTop; the
+// values go on the panel, for the card and the room under it.
+function foldRecordCard(block, scrollTop) {
+    const card = block?.querySelector(".sr-record-card");
+    if (!card || !block.parentElement)
+        return;
+    const title = card.querySelector(".sr-record-title")?.offsetHeight ?? 0;
+    // Not the box's: folding it away, or notes that were there before, set that. Its
+    // scrollHeight is no lower than it either.
+    const notes = card.querySelector(".sr-record-notes")?.firstElementChild?.offsetHeight ?? 0;
+    // CARD's padding and the border, around the sign or the lines, whichever is taller.
+    const full = Math.max(RECORD_CARD_HEIGHT, 2 * (2 + 10) + Math.max(30, title + notes));
+    const { fold, height } = cardFold(scrollTop, full, RECORD_CARD_FOLDED);
+    const style = block.parentElement.style;
+    style.setProperty("--sr-card-fold", String(fold));
+    style.setProperty("--sr-card-height", `${height}px`);
+    style.setProperty("--sr-card-cut", `${full - height}px`);
+    style.setProperty("--sr-notes-height", `${notes * (1 - fold)}px`);
+}
 // A button that also tells what it is about, under its name. Fainter by opacity: a
 // focused button is light, its text dark. Into the button's wide sides, for long paths;
 // without an icon it stands by itself, not on a button.
 const DETAIL = { fontSize: "12px", lineHeight: "16px", opacity: 0.7 };
 function DetailLabel({ icon, name, side, children }) {
     return h("div", { style: { display: "flex", alignItems: "center", gap: "10px", margin: icon ? "0 -10px" : 0, textAlign: "left" } }, icon ? h(LineIcon, { shapes: BUTTON_ICONS[icon] }) : null, h("div", { style: { flex: 1, minWidth: 0 } }, h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "14px", lineHeight: "20px" } }, h("span", null, name), side ? h("span", { style: DETAIL }, side) : null), h("div", { style: { ...DETAIL, overflowWrap: "anywhere" } }, children)));
+}
+// A dropdown lower than Steam's (a 40 px button in a 60 px row), with the mark the
+// lists of buttons have in place of Steam's triangle, which the style hides. Steam's
+// own class names change, so the row and the button are found by where they are.
+const MENU_BUTTON_HEIGHT = 32;
+const MENU_ROW_HEIGHT = 48;
+const MENU_ROW_PADDING = (MENU_ROW_HEIGHT - MENU_BUTTON_HEIGHT) / 2;
+const MENU_STYLE = `.${MENU_SLOT} > div { padding-top: ${MENU_ROW_PADDING}px !important; padding-bottom: ${MENU_ROW_PADDING}px !important; }
+.${MENU_SLOT} [role="combobox"] { padding: ${(MENU_BUTTON_HEIGHT - 20) / 2}px 12px !important; }
+.${MENU_SLOT} [role="combobox"] > div > svg { display: none; }`;
+const menuValue = (value) => h("span", { style: { display: "flex", alignItems: "center", gap: "6px" } }, value, h(Chevron));
+function MenuItem(props) {
+    return h(DFL.DropdownItem, { ...props, renderButtonValue: menuValue });
 }
 function Row(child) {
     return h(DFL.PanelSectionRow, null, child);
@@ -3047,7 +3247,7 @@ function App() {
         // When the backend measured elapsed, so the timer can run on between polls.
         next.received_at = Date.now();
         rememberState(next);
-        notifyListIcon(next);
+        notifyCapturing(next);
         setState(next);
     }, []);
     const [now, setNow] = SP_REACT.useState(Date.now());
@@ -3056,11 +3256,25 @@ function App() {
     // Where the top block rests below the scroller's top edge (under Decky's
     // title), measured once, before anything is pinned.
     const [pinOffset, setPinOffset] = SP_REACT.useState(null);
-    // The tabs are pinned under the title while not recording (TabRow stickAt),
-    // and stuck while they are there and not where they rest.
+    // The tabs are pinned under the record card folded (TabRow stickAt), and stuck
+    // while they are there and not where they rest.
     const [tabsStuck, setTabsStuck] = SP_REACT.useState(false);
-    // How far below the top block the tabs rest (its margin), seen while not stuck.
+    // The room under the pinned card, which grows as it folds: it ends at the same
+    // place in the page whatever the fold.
+    const cardRoom = SP_REACT.useRef(null);
+    // How far below that room the tabs rest (the error under the card, and the
+    // margins), seen while not stuck.
     const tabsGap = SP_REACT.useRef(0);
+    // Room under a page too short to fold the card, pin the tabs and fold their names
+    // (--sr-page-room on the panel); and where the panel was last scrolled, which a
+    // shorter page put in may have cut back before its room is there.
+    const pageRoomNow = SP_REACT.useRef(0);
+    const scrolledTo = SP_REACT.useRef(0);
+    // The scroller's scroll-padding-top before the panel first set it, given back as
+    // it goes: Decky's plugin list and other plugins' pages scroll in the same box.
+    // Kept as the padding is first set (check), not as the scrolling is watched: that
+    // runs after the panel has drawn, and so after the padding was set.
+    const paddingBefore = SP_REACT.useRef(null);
     const shown = shownTabs(!!s?.prefs.tools);
     const [tab, setTab] = useTab(shown);
     // Mount Again is running; the button stays off until it answers.
@@ -3086,38 +3300,74 @@ function App() {
         const top = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
         setPinOffset(Math.max(Math.round(top), 0));
     });
-    const tabsPinned = !capturing && pinOffset !== null;
+    const tabsPinned = pinOffset !== null;
+    // Where the tabs stay: under the card folded, as far below it as they rest.
+    const tabsAt = (pinOffset ?? 0) + RECORD_CARD_FOLDED + TABS_GAP;
+    // Rows Steam scrolls into view must not end up under what is pinned: the
+    // scroller's scroll-padding-top keeps them below it.
+    const check = SP_REACT.useRef(null);
+    check.current = () => {
+        const scroller = findScroller(pinnedTop.current, true);
+        if (!tabsPinned || !scroller || !tabRow.current || !cardRoom.current)
+            return;
+        foldRecordCard(pinnedTop.current, scroller.scrollTop);
+        // Stuck once they are up where they stay; where they rest they are lower.
+        const top = tabRow.current.getBoundingClientRect().top;
+        const stuck = top - scroller.getBoundingClientRect().top <= tabsAt + 1;
+        if (!stuck)
+            tabsGap.current = top - cardRoom.current.getBoundingClientRect().bottom;
+        setTabsStuck(stuck);
+        // Their names go as the panel scrolls on, and come back as it scrolls back,
+        // the row going up to the card as they do; rows Steam scrolls to stay under
+        // what is left of them.
+        const fold = stuck ? tabsFold(scroller.scrollTop, tabsPinnedAt(scroller), TAB_FOLD_PX + TAB_GAP_FOLD_PX) : 0;
+        foldTabs(tabRow.current, fold);
+        if (paddingBefore.current === null)
+            paddingBefore.current = scroller.style.scrollPaddingTop;
+        scroller.style.scrollPaddingTop = `${tabsAt - TAB_GAP_FOLD_PX * fold + tabRow.current.offsetHeight}px`;
+        const room = pageRoom(tabsPinnedAt(scroller) + TAB_FOLD_PX + TAB_GAP_FOLD_PX, scroller.scrollHeight, scroller.clientHeight, pageRoomNow.current);
+        if (room !== pageRoomNow.current) {
+            pageRoomNow.current = room;
+            pinnedTop.current.parentElement?.style.setProperty("--sr-page-room", `${room}px`);
+        }
+    };
     SP_REACT.useEffect(() => {
         const scroller = findScroller(pinnedTop.current, true);
         if (!tabsPinned || !scroller) {
             setTabsStuck(false);
+            foldTabs(tabRow.current, 0);
             return undefined;
         }
-        // Stuck once they are up where they stay; where they rest they are lower.
-        const check = () => {
-            if (!tabRow.current || !pinnedTop.current)
-                return;
-            const top = tabRow.current.getBoundingClientRect().top;
-            const stuck = top - scroller.getBoundingClientRect().top <= pinOffset + 1;
-            if (!stuck)
-                tabsGap.current = top - pinnedTop.current.getBoundingClientRect().bottom;
-            setTabsStuck(stuck);
+        scrolledTo.current = scroller.scrollTop;
+        const onScroll = () => {
+            scrolledTo.current = scroller.scrollTop;
+            check.current();
         };
-        check();
-        scroller.addEventListener("scroll", check, { passive: true });
-        return () => scroller.removeEventListener("scroll", check);
-    }, [tabsPinned, pinOffset]);
-    // Where the panel is scrolled with the tabs just pinned: the start of their page under them.
-    const tabsPinnedAt = (scroller) => Math.round(pinnedTop.current.getBoundingClientRect().bottom
-        - scroller.getBoundingClientRect().top + scroller.scrollTop + tabsGap.current - pinOffset);
+        scroller.addEventListener("scroll", onScroll, { passive: true });
+        return () => {
+            scroller.removeEventListener("scroll", onScroll);
+            if (paddingBefore.current !== null)
+                scroller.style.scrollPaddingTop = paddingBefore.current;
+            paddingBefore.current = null;
+        };
+    }, [tabsPinned]);
+    // Drawn again: the card's notes and what is under it may have changed.
+    SP_REACT.useLayoutEffect(() => check.current());
+    // Where the panel is scrolled with the tabs just pinned: the start of their page
+    // under them. The room under the card ends at the same place in the page.
+    const tabsPinnedAt = (scroller) => Math.round(cardRoom.current.getBoundingClientRect().bottom
+        - scroller.getBoundingClientRect().top + scroller.scrollTop + tabsGap.current - tabsAt);
     const pinTabs = () => {
         const scroller = findScroller(pinnedTop.current, true);
-        if (!scroller || !pinnedTop.current)
+        if (!scroller || !cardRoom.current)
             return;
-        // Already there or further down: they show as they are.
-        if (scroller.scrollTop >= tabsPinnedAt(scroller) - 1)
+        // Already there or further down, or as far as a short page goes: they show as
+        // they are. Steam's smooth scroll there would go on after a touch has put
+        // another tab's longer page in, back down to where the short one ends.
+        const top = Math.min(tabsPinnedAt(scroller), scroller.scrollHeight - scroller.clientHeight);
+        if (scroller.scrollTop >= top - 1)
             return;
-        scroller.scrollTo({ top: Math.min(tabsPinnedAt(scroller), scroller.scrollHeight - scroller.clientHeight), behavior: "smooth" });
+        scroller.scrollTo({ top, behavior: "smooth" });
     };
     // Another tab: its page from the start, under the tabs pinned. From further
     // down at once; from above, as focus on them scrolls, now that its page is
@@ -3128,26 +3378,18 @@ function App() {
             return;
         shownTab.current = tab;
         const scroller = findScroller(pinnedTop.current, true);
-        if (!tabsPinned || !scroller || !pinnedTop.current)
+        if (!tabsPinned || !scroller || !cardRoom.current)
             return;
+        // From where it was before the new page came in: a shorter one has cut the
+        // scrolling back by now, and has its room only now (check, above).
         const at = tabsPinnedAt(scroller);
-        if (scroller.scrollTop > at)
+        if (scrolledTo.current >= at - 1) {
             scroller.scrollTop = at;
+            check.current();
+        }
         else
             pinTabs();
     }, [tab]);
-    // Rows Steam scrolls into view must not end up under what is pinned: the
-    // scroller's scroll-padding-top keeps them below it.
-    SP_REACT.useEffect(() => {
-        const element = pinnedTop.current;
-        const scroller = findScroller(element, true);
-        if (pinOffset === null || !scroller)
-            return undefined;
-        const saved = scroller.style.scrollPaddingTop;
-        const pinned = capturing ? element.offsetHeight : pinOffset + (tabRow.current?.offsetHeight ?? 0);
-        scroller.style.scrollPaddingTop = `${pinned}px`;
-        return () => { scroller.style.scrollPaddingTop = saved; };
-    }, [pinOffset, capturing, s?.error, tab]);
     const refresh = SP_REACT.useCallback(() => getState().then((next) => {
         if (next.status !== "idle")
             watchRecording();
@@ -3198,9 +3440,7 @@ function App() {
     }, [drivesMounted]);
     const choose = (call, value) => call(value).then(setS).catch(() => { });
     if (!s) {
-        return ScrollPanel(h(DFL.PanelSection, null, TopGroup(Row(h("div", { style: { ...CARD, background: "rgba(255, 255, 255, 0.06)" } }, h("div", { style: { display: "flex", alignItems: "center", gap: "10px" } }, h("div", { style: { ...DOT, background: IDLE_COLOR } }), h("div", { style: { fontWeight: "bold", color: "#d6dade" } }, t("status.loading"))))), 
-        // As the record button it stands for: no line under it.
-        Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", disabled: true }, t("action.start"))))));
+        return ScrollPanel(h(DFL.PanelSection, null, TopGroup(Row(h(RecordCard, { title: t("status.loading") })))));
     }
     const recording = s.status === "recording";
     const idle = s.status === "idle";
@@ -3248,7 +3488,6 @@ function App() {
             DFL.Navigation?.CloseSideMenus?.();
         return (recording ? stopRecording() : startRecording()).then(setS).catch(() => { });
     };
-    const accent = capturing ? RECORDING_COLOR : IDLE_COLOR;
     const transfer = transferLine(s.transfer);
     // The save folder's card or USB drive is out, or not mounted: what it holds is not known.
     const away = s.free_gb === null && s.output_removable;
@@ -3258,7 +3497,7 @@ function App() {
     const folderFree = idle && !s.compare_step;
     const tabs = {
         display: () => [
-            Row(h(Slot, { id: "method", menu: true }, h(DFL.DropdownItem, {
+            Row(h(Slot, { id: "method", menu: true }, h(MenuItem, {
                 label: t("method"),
                 bottomSeparator: "none",
                 disabled: !idle,
@@ -3268,7 +3507,7 @@ function App() {
             }))),
             Row(h(OptionNote, { divider: true, disabled: !idle }, t(`method.${method}.note`))),
             // Hidden where the backend has nothing to change (unknown vibrancy range).
-            method === "kms" && s.original_color ? Row(h(Slot, { id: "original", menu: true }, h(DFL.DropdownItem, {
+            method === "kms" && s.original_color ? Row(h(Slot, { id: "original", menu: true }, h(MenuItem, {
                 label: t("original.label"),
                 bottomSeparator: "none",
                 disabled: !idle,
@@ -3285,7 +3524,7 @@ function App() {
                 disabled: !idle,
                 onClick: openHdrSettings,
             }, t("original.warn.open")))) : null,
-            Row(h(Slot, { id: "quality", menu: true }, h(DFL.DropdownItem, {
+            Row(h(Slot, { id: "quality", menu: true }, h(MenuItem, {
                 label: t("quality"),
                 bottomSeparator: "none",
                 disabled: !idle,
@@ -3309,7 +3548,7 @@ function App() {
                 ? t("bitrate.custom.note", { rate: s.prefs.custom_mbps })
                 : t("bitrate", { rate: mbps(s.preview_kbps["800"]), rate1080: mbps(s.preview_kbps["1080"]) }))),
             // As in Steam's own recording settings: the choices and what they are called.
-            Row(h(Slot, { id: "maxHeight", menu: true }, h(DFL.DropdownItem, {
+            Row(h(Slot, { id: "maxHeight", menu: true }, h(MenuItem, {
                 label: t("height"),
                 bottomSeparator: "none",
                 disabled: !idle,
@@ -3318,7 +3557,7 @@ function App() {
                 onChange: (option) => choose(setMaxHeight, option.data),
             }))),
             Row(h(OptionNote, { divider: true, disabled: !idle }, t("height.note"))),
-            Row(h(Slot, { id: "fps", menu: true }, h(DFL.DropdownItem, {
+            Row(h(Slot, { id: "fps", menu: true }, h(MenuItem, {
                 label: t("fps"),
                 bottomSeparator: "none",
                 disabled: !idle,
@@ -3352,7 +3591,7 @@ function App() {
         ],
         audio: () => [
             // Game sound and microphone alike.
-            Row(h(Slot, { id: "audioCodec", menu: true }, h(DFL.DropdownItem, {
+            Row(h(Slot, { id: "audioCodec", menu: true }, h(MenuItem, {
                 label: t("audio.codec"),
                 bottomSeparator: "none",
                 disabled: !idle,
@@ -3361,7 +3600,7 @@ function App() {
                 onChange: (option) => choose(setAudioCodec, option.data),
             }))),
             Row(h(OptionNote, { divider: true, disabled: !idle }, t(`audio.note.${s.prefs.audio_codec}`))),
-            Row(h(Slot, { id: "audioKbps", menu: true }, h(DFL.DropdownItem, {
+            Row(h(Slot, { id: "audioKbps", menu: true }, h(MenuItem, {
                 label: t("audio.kbps"),
                 bottomSeparator: "standard",
                 disabled: !idle,
@@ -3410,10 +3649,18 @@ function App() {
                 checked: !!s.prefs.sounds,
                 onChange: (enabled) => setSounds(enabled).then(setS),
             }))),
+            Row(h(Slot, { id: "savedToast" }, h(DFL.ToggleField, {
+                label: t("saved_toast"),
+                description: t("saved_toast.note"),
+                bottomSeparator: "standard",
+                disabled: !idle,
+                checked: s.prefs.saved_toast !== false,
+                onChange: (enabled) => setSavedToast(enabled).then(setS),
+            }))),
             // Hidden where the buttons cannot be read: not a Steam Deck.
             !s.buttons?.length ? null : Row(h(Slot, { id: "shortcut" }, h(DFL.ToggleField, {
                 label: t("shortcut"),
-                description: t("shortcut.note"),
+                description: glyphText(t("shortcut.note")),
                 bottomSeparator: "none",
                 disabled: !idle,
                 checked: !!s.prefs.shortcut,
@@ -3508,25 +3755,50 @@ function App() {
         ],
     };
     return ScrollPanel(
-    // While recording, the status card and the stop button stay pinned at the
-    // top of the panel; the rest scrolls under them.
-    h("div", { ref: pinnedTop, style: capturing && pinOffset !== null ? pinnedTopStyle(pinOffset) : undefined }, h(DFL.PanelSection, null, TopGroup(Row(h("div", { style: { ...CARD, background: capturing ? "rgba(255, 107, 107, 0.15)" : "rgba(255, 255, 255, 0.06)" } }, h("div", { style: { display: "flex", alignItems: "center", gap: "10px" } }, h("div", { style: { ...DOT, background: accent } }), h("div", null, h("div", { style: { fontWeight: "bold", color: capturing ? "#ffffff" : "#d6dade" } }, t(capturing ? "status.recording.short" : `status.${s.status}`)), capturing ? h(Note, null, t("active", { width: s.size[0], height: s.size[1], rate: mbps(s.kbps) })) : null, capturing ? h(Note, null, `${s.fps} FPS ${s.hdr && s.hdr !== "external_sdr" ? "HDR → SDR" : "SDR"}`) : null, 
-    // On its own line: appended above it wrapped next to the timer.
-    capturing && ["external", "external_sdr"].includes(s.hdr) ? h(Note, null, t(`hdr.${s.hdr}`)) : null, s.compare_step ? h(Note, null, t("compare.step", {
-        index: s.compare_index, steps: s.compare_steps, method: t(`method.${s.compare_step}`),
-    })) : null, 
-    // A copy or move runs beside a recording or on its own.
-    transfer ? h(Note, null, t(transfer.key, transfer.values)) : null)), capturing ? h("div", { style: { fontSize: "22px", fontWeight: "bold", fontVariantNumeric: "tabular-nums", color: RECORDING_COLOR } }, formatTime(Math.floor(elapsed))) : null)), Row(h(Slot, { id: "toggle" }, h(DFL.ButtonItem, { layout: "below", bottomSeparator: capturing ? "standard" : "none", disabled: (!idle && !recording) || (idle && !!s.compare_step), onClick: toggle }, 
-    // None while it cannot be pressed.
-    h(IconLabel, { icon: recording ? "stop" : idle && !s.compare_step ? "start" : "" }, t(capturing ? "action.stop" : "action.start"))))), s.error ? Row(h(Note, { color: s.error === "slept" ? WARN_COLOR : ERROR_COLOR }, t(`err.${s.error}`) + (s.error_detail ? ` (${s.error_detail})` : ""))) : null, DRIVE_ERRORS.includes(s.error) && idle && s.output_removable ? Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", disabled: remounting, onClick: remount }, t("remount"))) : null, s.error ? Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: () => clearError().then(setS) }, t("dismiss"))) : null, 
+    // The record card stays pinned at the top of the panel, folding as the rest
+    // scrolls under it. A PanelSection's padding, not one: its margin would leave
+    // the pinned block, under what the panel sets for the card's fold.
+    h("div", { ref: pinnedTop, style: pinOffset !== null ? pinnedTopStyle(pinOffset) : undefined }, h("div", { style: { padding: "0 16px" } }, TopGroup(Row(h(Slot, { id: "toggle" }, h(RecordCard, {
+        action: recording ? "stop" : idle && !s.compare_step ? "start" : "",
+        icon: recording || (capturing && s.status === "starting") || s.status === "saving" ? "stop" : (idle && !s.compare_step) || s.status === "starting" ? "start" : "",
+        // Ready, it says what a press does, and how it would record.
+        title: idle && !s.compare_step ? t("action.start") : capturing ? null : t(`status.${s.status}`),
+        notes: [
+            idle && !s.compare_step ? h(Note, { key: "ready" }, `${t("status.idle")} · ${t(`method.${method}`)} · ${s.prefs.fps} FPS`) : null,
+            capturing ? h(Note, { key: "size" }, t("active", { width: s.size[0], height: s.size[1], rate: mbps(s.kbps) })) : null,
+            capturing ? h(Note, { key: "fps" }, `${s.fps} FPS ${s.hdr && s.hdr !== "external_sdr" ? "HDR → SDR" : "SDR"}`) : null,
+            // On its own line: appended above it wrapped.
+            capturing && ["external", "external_sdr"].includes(s.hdr) ? h(Note, { key: "hdr" }, t(`hdr.${s.hdr}`)) : null,
+            s.compare_step ? h(Note, { key: "compare" }, t("compare.step", {
+                index: s.compare_index, steps: s.compare_steps, method: t(`method.${s.compare_step}`),
+            })) : null,
+            // A copy or move runs beside a recording or on its own.
+            transfer ? h(Note, { key: "transfer" }, t(transfer.key, transfer.values)) : null,
+        ],
+        timer: capturing ? formatTime(Math.floor(elapsed)) : null,
+        capturing,
+        toneOf: capturing || s.status === "saving" ? "capturing" : idle || s.status === "starting" ? "start" : "",
+        onPress: toggle,
+    })))))), 
+    // A PanelSection's margin under the card, and as much again as it has folded.
+    h("div", { ref: cardRoom, className: "sr-card-room", style: { height: `calc(${CARD_ROOM}px + var(--sr-card-cut, 0px))` } }), 
+    // Not pinned: an error with its buttons took much of the panel. Up into the room
+    // above, as close to the card as they were in its section.
+    s.error || showRgb10Retry ? h("div", { style: { marginTop: `${-CARD_ROOM}px` } }, h(DFL.PanelSection, null, ScrollGroup(
+    // Apart from the card above it as the card is from the title.
+    s.error ? Row(h("div", { className: "sr-error", style: { paddingTop: "8px" } }, h(Note, { color: s.error === "slept" ? WARN_COLOR : ERROR_COLOR }, t(`err.${s.error}`) + (s.error_detail ? ` (${s.error_detail})` : "")))) : null, DRIVE_ERRORS.includes(s.error) && idle && s.output_removable ? Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", disabled: remounting, onClick: remount }, t("remount"))) : null, s.error ? Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: () => clearError().then(setS) }, t("dismiss"))) : null, 
     // 10-bit HDR input failed: recordings use NV12 until this retry. Under the
-    // start button, where it is seen before recording; hidden while capturing.
+    // record card, where it is seen before recording; hidden while capturing.
     showRgb10Retry ? Row(h(Note, { color: ERROR_COLOR }, t("hdr.rgb10.failed"))) : null, showRgb10Retry ? Row(h(Slot, { id: "rgb10Retry" }, h(DFL.ButtonItem, {
         layout: "below",
         bottomSeparator: "none",
         description: t("hdr.rgb10.retry.note"),
         onClick: () => retryRgb10().then(setS).catch(() => { }),
-    }, t("hdr.rgb10.retry")))) : null))), h(TabRow, { tabs: shown, tab, onTab: setTab, stickAt: tabsPinned ? pinOffset : null, stuck: tabsStuck, rowRef: tabRow, pin: pinTabs }), h(TabPage, { tab }, h(DFL.PanelSection, null, ScrollGroup(...tabs[tab]()))));
+    }, t("hdr.rgb10.retry")))) : null))) : null, h(TabRow, { tabs: shown, tab, onTab: setTab, stickAt: tabsPinned ? tabsAt : null, stuck: tabsStuck, cover: TABS_GAP, rowRef: tabRow, pin: pinTabs }), 
+    // A row touched shows the tabs pinned over its page, as a row reached from them does.
+    h(TabPage, { tab, onTap: tabsPinned ? pinTabs : undefined }, h("style", null, MENU_STYLE), h(DFL.PanelSection, null, ScrollGroup(...tabs[tab]()))), 
+    // Empty but on short pages: the Saved tab's.
+    h("div", { className: "sr-page-room", style: { height: "var(--sr-page-room, 0px)" } }));
 }
 
 // Layer 8: what starts and stops with the plugin. A module imports only from lower
@@ -3550,7 +3822,7 @@ var index = definePlugin(() => {
             stopListening();
             stopWatching();
             removeHeaderIcon();
-            notifyListIcon(null); // gone from the header before that is drawn again
+            notifyCapturing(null); // gone from the header before that is drawn again
             holdMenuBlur(false);
             freeSystemButtons();
             unwatchDisplaySettings();

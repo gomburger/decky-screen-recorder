@@ -22,6 +22,7 @@ export const setMicMode = callable<any[], any>("set_mic_mode");
 export const setMicMono = callable<any[], any>("set_mic_mono");
 export const setCloseOnStart = callable<any[], any>("set_close_on_start");
 export const setSounds = callable<any[], any>("set_sounds");
+export const setSavedToast = callable<any[], any>("set_saved_toast");
 export const setShortcut = callable<any[], any>("set_shortcut");
 export const setShortcutButtons = callable<any[], any>("set_shortcut_buttons");
 export const captureShortcut = callable<any[], any>("capture_shortcut");
