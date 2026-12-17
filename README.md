@@ -1,3 +1,8 @@
+> [!NOTE]
+> **1.0.0 is in beta.** It puts less load on games (about 3–6% lower FPS when the GPU is full, and half the CPU of Steam's built-in recording), and adds a tabbed panel, a recording shortcut and more. See the [`release/1.0.0`](https://github.com/gomburger/decky-screen-recorder/tree/release/1.0.0) branch, and get the latest beta from [Releases](https://github.com/gomburger/decky-screen-recorder/releases).
+>
+> **1.0.0 베타를 공개했습니다.** 게임에 주는 부담을 줄이고(GPU가 꽉 찬 게임에서 FPS 약 3\~6% 감소, CPU는 Steam 내장 녹화의 절반), 탭으로 나뉜 패널과 녹화 단축키 등을 더했습니다. [`release/1.0.0`](https://github.com/gomburger/decky-screen-recorder/tree/release/1.0.0) 브랜치를 참고하고, 최신 베타는 [릴리스](https://github.com/gomburger/decky-screen-recorder/releases)에서 받을 수 있습니다.
+
 ![Screen Recorder recording from the Steam Deck Quick Access menu](docs/screenshot.png)
 
 # Screen Recorder
@@ -164,9 +169,9 @@ SteamOS 게임 모드 화면을 빠른 메뉴(Quick Access, `…` 버튼)에서 
 
 Steam Deck OLED에서 60 FPS로 녹화하며 측정했습니다.
 
-- **GPU를 많이 쓰는 게임**: FPS가 약 6~12% 떨어집니다. Cyberpunk 2077에서는 두 방식 모두 6~7%였습니다.
+- **GPU를 많이 쓰는 게임**: FPS가 약 6\~12% 떨어집니다. Cyberpunk 2077에서는 두 방식 모두 6\~7%였습니다.
 - **가벼운 게임**: 90 FPS 게임은 90 FPS를 그대로 유지했습니다.
-- **녹화에 쓰는 CPU**: 코어 하나를 100%로 볼 때 KMS는 7~15%, PipeWire는 22~27%입니다.
+- **녹화에 쓰는 CPU**: 코어 하나를 100%로 볼 때 KMS는 7\~15%, PipeWire는 22\~27%입니다.
 
 자세한 결과와 그래프는 [성능 보고서](docs/performance.ko.md)에 있습니다.
 
