@@ -4,15 +4,18 @@
 const use = (name) => (...args) => globalThis.DFL[name](...args);
 
 export const findSP = use("findSP");
+export const getReactRoot = use("getReactRoot");
 export const showModal = use("showModal");
 export const Navigation = new Proxy({}, { get: (_, key) => globalThis.DFL.Navigation?.[key] });
-export const GamepadButton = {};
+export const GamepadButton = { BUMPER_LEFT: 5, BUMPER_RIGHT: 6 };
+export const NavEntryPositionPreferences = { MAINTAIN_X: 2, PREFERRED_CHILD: 4 };
 export const staticClasses = {};
 
 // Components are only handed to createElement, which the tests' SP_REACT gives back.
 export const ButtonItem = "ButtonItem";
 export const ConfirmModal = "ConfirmModal";
 export const DialogButton = "DialogButton";
+export const Dropdown = "Dropdown";
 export const DropdownItem = "DropdownItem";
 export const Field = "Field";
 export const Focusable = "Focusable";

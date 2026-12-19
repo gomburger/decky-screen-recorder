@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 -16 836 432" width="836" height="432" role="img" font-family="-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title>0.13.0 against 1.0.0. 1.0.0 loses less performance with both methods. PipeWire uses about half the CPU, and KMS a little more in two of three tests.</title>
+<text x="0" y="18" font-size="16" fill="#1f2328" font-weight="600">CPU used by recording</text>
+<text x="0" y="38" font-size="12" fill="#59636e">One core = 100%. Lower is better.</text>
+<text x="0" y="68" font-size="13" fill="#59636e">Light game (90 FPS)</text>
+<text x="0" y="91" font-size="13" fill="#1f2328">KMS 0.13.0</text>
+<path d="M122 79h56q4 0 4 4v8q0 4 -4 4h-56z" fill="#878787"/>
+<text x="189.0" y="91" font-size="13" fill="#1f2328">10%</text>
+<text x="0" y="113" font-size="13" fill="#1f2328" font-weight="600">KMS 1.0.0</text>
+<path d="M122 101h80q4 0 4 4v8q0 4 -4 4h-80z" fill="#257de0"/>
+<text x="213.0" y="113" font-size="13" fill="#1f2328" font-weight="600">14%</text>
+<text x="0" y="135" font-size="13" fill="#1f2328">PipeWire 0.13.0</text>
+<path d="M122 123h152q4 0 4 4v8q0 4 -4 4h-152z" fill="#878787"/>
+<text x="285.0" y="135" font-size="13" fill="#1f2328">26%</text>
+<text x="0" y="157" font-size="13" fill="#1f2328" font-weight="600">PipeWire 1.0.0</text>
+<path d="M122 145h80q4 0 4 4v8q0 4 -4 4h-80z" fill="#257de0"/>
+<text x="213.0" y="157" font-size="13" fill="#1f2328" font-weight="600">14%</text>
+<text x="0" y="190" font-size="13" fill="#59636e">Cyberpunk 2077 SDR</text>
+<text x="0" y="213" font-size="13" fill="#1f2328">KMS 0.13.0</text>
+<path d="M122 201h62q4 0 4 4v8q0 4 -4 4h-62z" fill="#878787"/>
+<text x="195.0" y="213" font-size="13" fill="#1f2328">11%</text>
+<text x="0" y="235" font-size="13" fill="#1f2328" font-weight="600">KMS 1.0.0</text>
+<path d="M122 223h86q4 0 4 4v8q0 4 -4 4h-86z" fill="#257de0"/>
+<text x="219.0" y="235" font-size="13" fill="#1f2328" font-weight="600">15%</text>
+<text x="0" y="257" font-size="13" fill="#1f2328">PipeWire 0.13.0</text>
+<path d="M122 245h146q4 0 4 4v8q0 4 -4 4h-146z" fill="#878787"/>
+<text x="279.0" y="257" font-size="13" fill="#1f2328">25%</text>
+<text x="0" y="279" font-size="13" fill="#1f2328" font-weight="600">PipeWire 1.0.0</text>
+<path d="M122 267h74q4 0 4 4v8q0 4 -4 4h-74z" fill="#257de0"/>
+<text x="207.0" y="279" font-size="13" fill="#1f2328" font-weight="600">13%</text>
+<text x="0" y="312" font-size="13" fill="#59636e">HDR video</text>
+<text x="0" y="335" font-size="13" fill="#1f2328">KMS 0.13.0</text>
+<path d="M122 323h86q4 0 4 4v8q0 4 -4 4h-86z" fill="#878787"/>
+<text x="219.0" y="335" font-size="13" fill="#1f2328">15%</text>
+<text x="0" y="357" font-size="13" fill="#1f2328" font-weight="600">KMS 1.0.0</text>
+<path d="M122 345h74q4 0 4 4v8q0 4 -4 4h-74z" fill="#257de0"/>
+<text x="207.0" y="357" font-size="13" fill="#1f2328" font-weight="600">13%</text>
+<text x="0" y="379" font-size="13" fill="#1f2328">PipeWire 0.13.0</text>
+<path d="M122 367h158q4 0 4 4v8q0 4 -4 4h-158z" fill="#878787"/>
+<text x="291.0" y="379" font-size="13" fill="#1f2328">27%</text>
+<text x="0" y="401" font-size="13" fill="#1f2328" font-weight="600">PipeWire 1.0.0</text>
+<path d="M122 389h62q4 0 4 4v8q0 4 -4 4h-62z" fill="#257de0"/>
+<text x="195.0" y="401" font-size="13" fill="#1f2328" font-weight="600">11%</text>
+<text x="430" y="18" font-size="16" fill="#1f2328" font-weight="600">Performance lost to recording</text>
+<text x="430" y="38" font-size="12" fill="#59636e">Compared with not recording. Lower is better.</text>
+<text x="430" y="68" font-size="13" fill="#59636e">Cyberpunk 2077 SDR (FPS)</text>
+<text x="430" y="91" font-size="13" fill="#1f2328">KMS 0.13.0</text>
+<path d="M552 79h96.5q4 0 4 4v8q0 4 -4 4h-96.5z" fill="#878787"/>
+<text x="659.5" y="91" font-size="13" fill="#1f2328">6.7%</text>
+<text x="430" y="113" font-size="13" fill="#1f2328" font-weight="600">KMS 1.0.0</text>
+<path d="M552 101h47q4 0 4 4v8q0 4 -4 4h-47z" fill="#257de0"/>
+<text x="610.0" y="113" font-size="13" fill="#1f2328" font-weight="600">3.4%</text>
+<text x="430" y="135" font-size="13" fill="#1f2328">PipeWire 0.13.0</text>
+<path d="M552 123h101q4 0 4 4v8q0 4 -4 4h-101z" fill="#878787"/>
+<text x="664.0" y="135" font-size="13" fill="#1f2328">7.0%</text>
+<text x="430" y="157" font-size="13" fill="#1f2328" font-weight="600">PipeWire 1.0.0</text>
+<path d="M552 145h60.5q4 0 4 4v8q0 4 -4 4h-60.5z" fill="#257de0"/>
+<text x="623.5" y="157" font-size="13" fill="#1f2328" font-weight="600">4.3%</text>
+<text x="430" y="190" font-size="13" fill="#59636e">GPU full (FPS)</text>
+<text x="430" y="213" font-size="13" fill="#1f2328">KMS 0.13.0</text>
+<path d="M552 201h110q4 0 4 4v8q0 4 -4 4h-110z" fill="#878787"/>
+<text x="673.0" y="213" font-size="13" fill="#1f2328">7.6%</text>
+<text x="430" y="235" font-size="13" fill="#1f2328" font-weight="600">KMS 1.0.0</text>
+<path d="M552 223h60.5q4 0 4 4v8q0 4 -4 4h-60.5z" fill="#257de0"/>
+<text x="623.5" y="235" font-size="13" fill="#1f2328" font-weight="600">4.3%</text>
+<text x="430" y="257" font-size="13" fill="#1f2328">PipeWire 0.13.0</text>
+<path d="M552 245h155q4 0 4 4v8q0 4 -4 4h-155z" fill="#878787"/>
+<text x="718.0" y="257" font-size="13" fill="#1f2328">10.6%</text>
+<text x="430" y="279" font-size="13" fill="#1f2328" font-weight="600">PipeWire 1.0.0</text>
+<path d="M552 267h78.5q4 0 4 4v8q0 4 -4 4h-78.5z" fill="#257de0"/>
+<text x="641.5" y="279" font-size="13" fill="#1f2328" font-weight="600">5.5%</text>
+<text x="430" y="312" font-size="13" fill="#59636e">HDR video (background GPU job)</text>
+<text x="430" y="335" font-size="13" fill="#1f2328">KMS 0.13.0</text>
+<path d="M552 323h56q4 0 4 4v8q0 4 -4 4h-56z" fill="#878787"/>
+<text x="619.0" y="335" font-size="13" fill="#1f2328">4.0%</text>
+<text x="430" y="357" font-size="13" fill="#1f2328" font-weight="600">KMS 1.0.0</text>
+<path d="M552 345h35q4 0 4 4v8q0 4 -4 4h-35z" fill="#257de0"/>
+<text x="598.0" y="357" font-size="13" fill="#1f2328" font-weight="600">2.6%</text>
+<text x="430" y="379" font-size="13" fill="#1f2328">PipeWire 0.13.0</text>
+<path d="M552 367h80q4 0 4 4v8q0 4 -4 4h-80z" fill="#878787"/>
+<text x="643.0" y="379" font-size="13" fill="#1f2328">5.6%</text>
+<text x="430" y="401" font-size="13" fill="#1f2328" font-weight="600">PipeWire 1.0.0</text>
+<path d="M552 389h42.5q4 0 4 4v8q0 4 -4 4h-42.5z" fill="#257de0"/>
+<text x="605.5" y="401" font-size="13" fill="#1f2328" font-weight="600">3.1%</text>
+</svg>

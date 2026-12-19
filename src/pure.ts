@@ -75,16 +75,43 @@ export function transferLine(view: any): { key: string, values: Record<string, n
     };
 }
 
-// The list shows this many recordings at a time; the player steps through all.
-export const PAGE_SIZE = 100;
+// The list shows at most this many recordings at a time; the player steps through all.
+const PAGE_SIZE = 100;
 
-export function pageCount(total: number): number {
-    return Math.max(1, Math.ceil(total / PAGE_SIZE));
+// Whole rows of so many columns, up to PAGE_SIZE: 100 in three columns left one
+// card alone on the last row (99 instead; 96 in six, 98 in seven).
+// How far the pinned tabs' names are folded away, 0 to 1: as far as the panel is
+// scrolled past where the tabs were pinned, over the names' height.
+export function tabsFold(scrollTop: number, pinnedAt: number, height: number): number {
+    return Math.min(Math.max((scrollTop - pinnedAt) / height, 0), 1);
+}
+
+// The record card pinned at the top folds from its full height to one line as the
+// panel scrolls, pixel for pixel: how far (0 to 1), and how tall it is then.
+export function cardFold(scrollTop: number, full: number, folded: number): { fold: number, height: number } {
+    const room = Math.max(full - folded, 0);
+    const fold = room > 0 ? Math.min(Math.max(scrollTop / room, 0), 1) : 0;
+    return { fold, height: full - room * fold };
+}
+
+// Room to add under a page too short to scroll as far as `needed` (the tabs pinned
+// and their names folded): what is missing, from what the scroller would reach
+// without the room it has now (`room`), so the room does not feed on itself.
+export function pageRoom(needed: number, scrollHeight: number, clientHeight: number, room: number): number {
+    return Math.max(Math.ceil(needed - (scrollHeight - room - clientHeight)), 0);
+}
+
+export function pageSize(columns: number): number {
+    return Math.max(columns, Math.floor(PAGE_SIZE / columns) * columns);
+}
+
+export function pageCount(total: number, size = PAGE_SIZE): number {
+    return Math.max(1, Math.ceil(total / size));
 }
 
 // A page that is there: after deletes or a move the last one can be gone.
-export function clampPage(page: number, total: number): number {
-    return Math.min(Math.max(page, 0), pageCount(total) - 1);
+export function clampPage(page: number, total: number, size = PAGE_SIZE): number {
+    return Math.min(Math.max(page, 0), pageCount(total, size) - 1);
 }
 
 // The selection with all of page added, or, when all of it was in, taken out;
@@ -120,6 +147,17 @@ export function durationLabel(seconds: number): string {
     const hours = Math.floor(total / 3600);
     const minutes = Math.floor(total / 60) % 60;
     return hours ? `${hours}:${pad(minutes)}:${pad(total % 60)}` : `${minutes}:${pad(total % 60)}`;
+}
+
+// A log time, "2026-12-15 14:20:05": its day as "today", "yesterday" or itself, and the
+// time to the minute. now: the same clock, this device's.
+export function logTime(time: string, now: Date): { day: string, clock: string } {
+    const date = (days: number) => {
+        const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - days);
+        return [day.getFullYear(), day.getMonth() + 1, day.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
+    };
+    const [day, clock] = time.split(" ");
+    return { day: day === date(0) ? "today" : day === date(1) ? "yesterday" : day, clock: clock.slice(0, 5) };
 }
 
 // At least this many columns; more on wide screens, while cards stay as wide as

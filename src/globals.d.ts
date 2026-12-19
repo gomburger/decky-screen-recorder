@@ -3,8 +3,10 @@
 declare const SteamClient: any;
 
 interface Window {
+    DFL?: any;  // @decky/ui, for what its types here do not list yet
     FocusNavController?: any;
     LocalizationManager?: any;
+    SteamUIStore?: any;
     settingsStore?: any;
 }
 

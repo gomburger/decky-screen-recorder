@@ -33,6 +33,25 @@ test("a saved recording and a failure each raise one toast", async () => {
     assert.deepEqual(toasts, [{ title: text["toast.failed"], body: text["err.start_failed"] }]);
 });
 
+test("a recording a sleep ended raises one toast, saved and why", async () => {
+    await poll({ finished: state.finished + 1, last_file: "/v/a.mp4", error: "slept", error_count: state.error_count + 1 });
+    await poll({});
+    assert.deepEqual(toasts, [{ title: text["toast.saved"], body: text["err.slept"] }]);
+});
+
+test("a recording saved as asked goes untold with its toast off, but not a sleep's or a failure", async () => {
+    await poll({ saved_toast: false, finished: state.finished + 1, last_file: "/v/a.mp4" });
+    await poll({});
+    assert.deepEqual(toasts, []);
+    await poll({ finished: state.finished + 1, last_file: "/v/b.mp4", error: "slept", error_count: state.error_count + 1 });
+    await poll({});
+    assert.deepEqual(toasts, [{ title: text["toast.saved"], body: text["err.slept"] }]);
+    toasts.length = 0;
+    await poll({ error: "start_failed", error_count: state.error_count + 1 });
+    await poll({ saved_toast: true });
+    assert.deepEqual(toasts, [{ title: text["toast.failed"], body: text["err.start_failed"] }]);
+});
+
 test("a comparison's recordings become one toast at its end", async () => {
     await poll({ status: "recording", compare_step: "kms", error: "" });
     await poll({ finished: state.finished + 1, compare_step: "pw" });

@@ -7,7 +7,7 @@ then writes decky-screen-recorder-<version>.zip, version from package.json, to t
 folder above the project, and checks that every file in the zip matches its
 source. `build.py DIR` writes to DIR instead.
 
-The Python tests run in full (about 3.5 min). `--quick` runs only those under a
+The Python tests run in full (about 7 min). `--quick` runs only those well under a
 second (SLOW_TESTS left out), unless what the slow ones test (FULL_TEST_INPUTS)
 changed since the last full run passed: then in full anyway, unless `--force`
 is given too, which runs the quick ones regardless (and records no full run). A
@@ -16,7 +16,6 @@ release build, to the folder above the project, always runs them in full.
 
 import hashlib
 import json
-import os
 import pathlib
 import re
 import shutil
@@ -54,11 +53,12 @@ CEF_EVAL = ROOT / "tools" / "cef_eval.py"
 CEF_EVAL_VERSION = 2
 
 
-# Tests that take a second or more (measured 2026-12-07: 37 of 86, 206 of 208 s),
-# mostly ones that record with ffmpeg. --quick leaves them out. A new slow test
+# Tests that take more than about half a second (measured 2026-12-14: 98 of 208, 422
+# of 429 s), mostly ones that record or draw. --quick leaves them out. A new slow test
 # belongs here, or the quick run says it took too long.
 SLOW_TESTS = {
-    "test_capture_on_a_drive_is_written_through", "test_capture_writes_nothing_as_root",
+    "test_shortcut_starts_and_stops_from_the_controllers_reports",
+    "test_a_recording_is_in_the_log_view", "test_capture_on_a_drive_is_written_through", "test_capture_writes_nothing_as_root",
     "test_cached_hdr_start_does_not_stall", "test_comparison_records_pipewire_then_kms", "test_comparison_stops_early", "test_custom_save_folder",
     "test_deck_hdr_rolls_off_highlights", "test_deck_hdr_uses_brightness_settings",
     "test_drive_pulled_out_while_recording", "test_external_hdr_game_rolls_off_highlights",
@@ -68,7 +68,7 @@ SLOW_TESTS = {
     "test_kms_retries_early_exit", "test_kms_start_drops_stalled_frames", "test_leftover_capture_is_recovered",
     "test_leftovers_found_in_default_folder_too", "test_lost_audio_is_reported", "test_microphone_mixed",
     "test_microphone_separate", "test_missing_microphone_is_reported", "test_monitor_saves_when_capture_dies",
-    "test_mux_lines_up_start_times", "test_narrow_gamut_sdr_on_hdr_restores_colors", "test_sdr_lut_top_is_undone",
+    "test_mux_lines_up_start_times", "test_audio_codec_and_bitrate", "test_narrow_gamut_sdr_on_hdr_restores_colors", "test_sdr_lut_top_is_undone",
     "test_original_colors_are_restored", "test_pulled_drive_is_told_not_the_sound", "test_record_and_mux",
     "test_records_at_30_fps", "test_recovered_audio_drops_broken_packets",
     "test_restore_file_cleared_after_recording", "test_rgb10_falls_back_to_nv12", "test_rgb10_order",
@@ -77,7 +77,39 @@ SLOW_TESTS = {
     "test_static_screen_passes_start_check", "test_timer_counts_from_video_start",
     "test_unretryable_error_fails_at_once",
     "test_hdr_colors_match_the_plugins_path", "test_no_framebuffer_ends_the_capture",
-    "test_hdr_recording_without_copies", "test_failed_start_falls_back_to_ffmpeg", "test_off_file_records_through_ffmpeg",
+    "test_hdr_recording_without_copies", "test_hdr_recording_reads_the_planes",
+    "test_hdr_planes_fall_back_to_the_composited_screen", "test_a_first_picture_of_another_kind_is_told_as_its_format",
+    "test_a_first_picture_that_cannot_be_read_says_so", "test_failed_start_falls_back_to_ffmpeg", "test_off_file_records_through_ffmpeg",
+    "test_pipewire_recording_without_copies", "test_pipewire_falls_back_to_gstreamer",
+    "test_off_file_records_pipewire_through_gstreamer", "test_no_screenshot_waits_for_the_stream",
+    "test_a_still_screen_starts_with_a_screenshot",
+    "test_sdr_recording_reads_the_planes", "test_sdr_falls_back_to_a_composited_screen",
+    "test_a_driver_that_cannot_give_the_planes_is_not_asked_again", "test_a_passing_failure_to_read_the_planes_is_tried_again",
+    "test_sdr_with_the_off_file_is_composited", "test_colors_left_alone_when_off",
+    "test_sdr_on_an_hdr_display_reads_the_planes", "test_a_cursor_moves_without_asking_the_plugin",
+    "test_the_screen_gone_ends_the_capture", "test_an_unknown_buffer_has_gamescope_composite", "test_a_game_turning_hdr_is_read_on",
+    "test_gamescope_compositing_by_itself_goes_on",
+    "test_original_colors_only_while_composited", "test_composited_fallback_has_original_colors_throughout",
+    "test_recording_goes_on_with_another_screen", "test_no_shaders_for_another_screen_keeps_the_old",
+    "test_another_screen_with_colors_to_set", "test_another_screen_is_fitted_into_the_video",
+    "test_back_to_the_first_screen", "test_each_picture_gets_the_shader_for_what_it_holds",
+    "test_a_game_turning_to_scrgb_is_read_on", "test_begun_with_a_menu_over_the_game",
+    "test_a_buffer_back_under_an_old_id_is_read_anew", "test_buffers_no_longer_shown_are_let_go",
+    "test_the_end_is_told_once_nothing_is_captured",
+    "test_recordings_no_taller_than_set", "test_a_smaller_video_of_the_whole_screen",
+    "test_a_smaller_video_of_the_composited_screen", "test_shrinking_past_half_leaves_no_pixel_out",
+    "test_thumbnails_and_delete", "test_mono_microphone_mixes_with_stereo_game",
+    "test_another_screen_is_waited_for_until_it_is_lit",
+    "test_hdr_turned_on_or_off_is_waited_for_until_gamescope_tells_it", "test_hdr_turned_on_and_off_in_the_same_mode",
+    "test_a_screen_back_in_the_same_mode_is_found_again",
+    "test_a_coming_sleep_saves_the_recording",
+    "test_a_capture_ends_with_the_plugin",
+    "test_a_recording_goes_on_without_hearing_of_sleep",
+    "test_records_at_a_steady_rate_and_says_when", "test_stopped_before_any_picture",
+    "test_colors_are_the_streams", "test_another_size_is_fitted", "test_frames_told_in_another_size_are_left_out",
+    "test_an_hdr_games_picture_is_made_sdr_under_the_overlays", "test_an_scrgb_games_colors_are_hdr10s",
+    "test_sleep_ends_the_recording", "test_sound_after_a_sleep_is_left_out",
+    "test_planes_are_blended_as_the_display_does", "test_a_smaller_game_is_scaled_to_its_place",
 }
 QUICK_LIMIT_SEC = 10
 # What the slow tests exercise: when any of it changed since the last full run

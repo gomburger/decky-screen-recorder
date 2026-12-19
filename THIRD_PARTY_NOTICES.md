@@ -1,6 +1,6 @@
 # 서드파티 고지
 
-`dist/index.js`에는 [@decky/api](https://github.com/SteamDeckHomebrew/loader-api) 1.1.3(SteamDeckHomebrew Team, LGPL-2.1)이 함께 묶여 있고, 그 원본 코드는 `dist/index.js.map`에 있습니다. 아래는 이 패키지의 `LICENSE` 전문입니다.
+`dist/index.js`에는 [@decky/api](https://github.com/SteamDeckHomebrew/loader-api) 1.2.0(SteamDeckHomebrew Team, LGPL-2.1)이 함께 묶여 있고, 그 원본 코드는 `dist/index.js.map`에 있습니다. 아래는 이 패키지의 `LICENSE` 전문입니다.
 
 ```
                    GNU LESSER GENERAL PUBLIC LICENSE
