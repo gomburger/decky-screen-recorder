@@ -12,6 +12,7 @@ import logging
 import os
 import pathlib
 import random
+import re
 import shutil
 import signal
 import socket
@@ -120,9 +121,52 @@ def synthetic_video(output, kbps, fps=60, size=None):
 
 
 @functools.lru_cache(maxsize=None)
+def libplacebo_takes_the_device():
+    """Whether libplacebo takes the HDR path's Vulkan device here (main.hdr_filters_work)."""
+    result = subprocess.run(main.hdr_filters_check_cmd(), capture_output=True)
+    return result.returncode == 0 or main.HDR_FILTERS_REFUSED not in result.stderr
+
+
+def on_libplacebos_device(command):
+    """An ffmpeg command of the HDR filters as it is or, where libplacebo refuses
+    the HDR path's Vulkan device (FFmpeg 9 with libplacebo 7.360), the same filters
+    and shaders with libplacebo on a device of its own, given and giving frames in
+    memory: no Vulkan filter device (a VAAPI one where the command has one), no
+    upload before the input filter, no download after libplacebo."""
+    if libplacebo_takes_the_device():
+        return command
+    command = list(command)
+    at = command.index("vulkan=vk@dr")
+    del command[at - 1:at + 1]
+    at = command.index("-filter_hw_device")
+    if any(arg.startswith("vaapi=va@") for arg in command):
+        command[at + 1] = "va"
+    else:
+        del command[at:at + 2]
+    at = command.index("-vf") + 1
+    chain = re.sub(r"(^|,)hwupload,(?=setparams=)", r"\1", command[at])
+    command[at] = re.sub(r"(libplacebo=[^,]*),hwdownload,", r"\1,", chain)
+    return command
+
+
+def check_refused(test, command, env=None):
+    """Where libplacebo refuses the HDR path's Vulkan device, the plugin's HDR command
+    cannot start, and the plugin finds so (main.hdr_filters_work) and records SDR."""
+    result = subprocess.run(command, capture_output=True, env=env)
+    test.assertNotEqual(result.returncode, 0)
+    test.assertIn(main.HDR_FILTERS_REFUSED, result.stderr)
+    kept, main._hdr_filters_ok = main._hdr_filters_ok, None
+    try:
+        test.assertFalse(asyncio.run(main.hdr_filters_work()))
+    finally:
+        main._hdr_filters_ok = kept
+
+
+@functools.lru_cache(maxsize=None)
 def rgb10_swapped():
-    """Whether this system's Vulkan upload swaps red and blue of x2rgb10, as main.rgb10_order finds."""
-    output = subprocess.run(main.rgb10_check_cmd(), capture_output=True).stdout
+    """Whether this system's Vulkan upload swaps red and blue of x2rgb10, as main.rgb10_order finds
+    (on libplacebo's own device where it refuses the HDR path's: on_libplacebos_device)."""
+    output = subprocess.run(on_libplacebos_device(main.rgb10_check_cmd()), capture_output=True).stdout
     order = main.rgb10_order_from(output[:4])
     assert order, "10-bit RGB does not reach libplacebo here"
     return order == "swapped"
@@ -1343,12 +1387,12 @@ class Builders(unittest.TestCase):
             else:
                 upload = f"scale=out_color_matrix=bt709:out_range=pc,format=nv12,hwupload,{main.HDR_INPUT_FILTER}"
             source = "color=c=0x{:02x}{:02x}{:02x}:s=64x64:d=1,format=rgb24".format(*rgb)
-            result = subprocess.run(main.ffmpeg_base() + [
+            result = subprocess.run(on_libplacebos_device(main.ffmpeg_base() + [
                 *main.vulkan_device_args(), "-f", "lavfi", "-i", source,
                 "-frames:v", "1", "-vf",
                 f"{upload},{main.deck_tonemap_filter(shader)},hwdownload,format=nv12,"
                 "scale=in_range=tv:in_color_matrix=bt709:out_range=pc,format=rgb24",
-                "-f", "rawvideo", "-"], capture_output=True)
+                "-f", "rawvideo", "-"]), capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr[-300:])
             at = (32 * 64 + 32) * 3
             return tuple(result.stdout[at:at + 3])
@@ -1424,7 +1468,7 @@ class Builders(unittest.TestCase):
                 "scale=in_range=tv:in_color_matrix=bt709:out_range=pc,format=gray",
                 "-f", "rawvideo", "-",
             ]
-            result = subprocess.run(command, capture_output=True)
+            result = subprocess.run(on_libplacebos_device(command), capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr[-300:])
             # within the 8-bit PQ input steps and the limited-range round trip
             self.assertLessEqual(abs(result.stdout[32 * 64 + 32] - expected), 4, nits)
@@ -1534,7 +1578,7 @@ class Builders(unittest.TestCase):
                 "scale=in_range=tv:in_color_matrix=bt709:out_range=pc,format=rgb24",
                 "-f", "rawvideo", "-",
             ]
-            result = subprocess.run(command, input=frame, capture_output=True)
+            result = subprocess.run(on_libplacebos_device(command), input=frame, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr[-300:])
             width = size * len(colors)
             return [tuple(result.stdout[((size // 2) * width + index * size + size // 2) * 3:][:3])
@@ -1591,7 +1635,7 @@ class Builders(unittest.TestCase):
                 "scale=in_range=tv:in_color_matrix=bt709:out_range=pc,format=rgb24",
                 "-f", "rawvideo", "-",
             ]
-            result = subprocess.run(command, input=frame, capture_output=True)
+            result = subprocess.run(on_libplacebos_device(command), input=frame, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr[-300:])
             width = size * len(colors)
             return [tuple(result.stdout[((size // 2) * width + index * size + size // 2) * 3:][:3])
@@ -1628,7 +1672,7 @@ class Builders(unittest.TestCase):
                 "scale=in_range=tv:in_color_matrix=bt709:out_range=pc,format=rgb24",
                 "-f", "rawvideo", "-",
             ]
-            result = subprocess.run(command, capture_output=True)
+            result = subprocess.run(on_libplacebos_device(command), capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr[-300:])
             at = (32 * 64 + 32) * 3
             return tuple(result.stdout[at:at + 3])
@@ -1662,7 +1706,7 @@ class Builders(unittest.TestCase):
                 "scale=in_range=tv:in_color_matrix=bt709:out_range=pc,format=rgb24",
                 "-f", "rawvideo", "-",
             ]
-            result = subprocess.run(command, capture_output=True)
+            result = subprocess.run(on_libplacebos_device(command), capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr[-300:])
             at = (32 * 64 + 32) * 3
             return tuple(result.stdout[at:at + 3])
@@ -1962,6 +2006,9 @@ gamescope.config.known_displays.g22_panel = {
                     *main.vulkan_device_args(), "-f", "lavfi", "-i", source,
                     "-vf", f"hwupload,{input_filter},{tonemap_filter}",
                 ] + main.vulkan_encode_args(12000) + [out]
+                if not libplacebo_takes_the_device():
+                    check_refused(self, command, {**os.environ, **main.VULKAN_ENCODE_ENV})
+                    continue
                 result = subprocess.run(command, capture_output=True, text=True,
                                         env={**os.environ, **main.VULKAN_ENCODE_ENV})
                 self.assertEqual(result.returncode, 0, f"{mode}: {result.stderr[-300:]}")
@@ -1988,6 +2035,9 @@ gamescope.config.known_displays.g22_panel = {
                 "-t", "2", "-vf", (f"hwupload,{main.rgb_input(main.HDR_INPUT_FILTER)},"
                                    f"{main.deck_tonemap_filter(main.DECK_SHADER)},{main.kms_start_filters(60)}"),
             ] + main.vulkan_encode_args(12000) + ["-fps_mode", "passthrough", "-f", "matroska", video]
+            if not libplacebo_takes_the_device():
+                check_refused(self, command, {**os.environ, **main.VULKAN_ENCODE_ENV})
+                return
             result = subprocess.run(command, capture_output=True, text=True,
                                     env={**os.environ, **main.VULKAN_ENCODE_ENV})
             self.assertEqual(result.returncode, 0, result.stderr[-300:])
@@ -2102,6 +2152,9 @@ gamescope.config.known_displays.g22_panel = {
                     "-t", "2", "-vf", (f"hwupload,{main.rgb_input(main.HDR_INPUT_FILTER)},{filters},"
                                        f"{main.kms_start_filters(60)}"),
                 ] + main.vulkan_encode_args(12000) + ["-fps_mode", "passthrough", "-f", "matroska", video]
+                if not libplacebo_takes_the_device():
+                    check_refused(self, command, {**os.environ, **main.VULKAN_ENCODE_ENV})
+                    return
                 result = subprocess.run(command, capture_output=True, text=True,
                                         env={**os.environ, **main.VULKAN_ENCODE_ENV})
                 self.assertEqual(result.returncode, 0, result.stderr[-300:])
@@ -2435,6 +2488,9 @@ class Lifecycle(unittest.TestCase):
         main.set_composite_force = record_composite
         # Mura correction is off by default, so keep tests away from the real display.
         main.read_root_prop, main.write_root_prop = no_read, no_write
+        # The HDR commands here are fakes, whatever this system's libplacebo takes
+        # (test_hdr_filters_check_keeps_only_a_refusal and the tests without them).
+        main._hdr_filters_ok = True
 
     def tearDown(self):
         main.State = self.state_class
@@ -2442,8 +2498,40 @@ class Lifecycle(unittest.TestCase):
         main.read_root_prop, main.write_root_prop = self.root_prop_originals
         main.RESTORE_FILE = self.restore_file
         main._rgb10_order = None
+        main._hdr_filters_ok = None
         main._planes_unreadable.clear()
         self.temp.cleanup()
+
+    def test_hdr_filters_check_keeps_only_a_refusal(self):
+        """libplacebo refusing the Vulkan device is kept; a check failing otherwise
+        is tried again next time, and the ffmpeg HDR path tried as before."""
+        original = main.hdr_filters_check_cmd
+        said = []
+
+        def told(code, words):
+            return lambda: ["sh", "-c", f"echo '{words}' >&2; exit {code}"]
+
+        try:
+            for command, works, kept in ((told(1, "[AVFilterGraph @ 0x1] Error initializing filters"), False, False),
+                                         (told(1, "Conversion failed!"), True, None),
+                                         (told(0, ""), True, True)):
+                main._hdr_filters_ok = None
+                main.hdr_filters_check_cmd = command
+                with self.subTest(works=works, kept=kept), self.assertLogs(main.log, "INFO") as logs:
+                    main.log.info("checked")
+                    self.assertEqual(asyncio.run(main.hdr_filters_work()), works)
+                    self.assertEqual(main._hdr_filters_ok, kept)
+                said.append(any("HDR conversion through ffmpeg is unavailable" in line for line in logs.output))
+        finally:
+            main.hdr_filters_check_cmd = original
+        self.assertEqual(said, [True, False, False])
+
+    def test_hdr_filters_check_command(self):
+        """The check runs libplacebo on the HDR path's own Vulkan device."""
+        command = main.hdr_filters_check_cmd()
+        devices = main.vulkan_device_args()
+        self.assertEqual(command[len(main.ffmpeg_base()):][:len(devices)], devices)
+        self.assertIn("hwupload,libplacebo=", command[command.index("-vf") + 1])
 
     def test_root_ffmpeg_keeps_no_mesa_cache(self):
         """HOME is the user's for every child, so Mesa's shader cache is off for
@@ -3787,8 +3875,11 @@ gamescope.config.known_displays.panel = {
                                   capture_output=True, text=True).stderr.count("Error submitting packet")
 
         def packet_sizes(path):
-            return subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "packet=size",
-                                   "-of", "csv=p=0", path], capture_output=True, text=True, check=True).stdout.split()
+            # The first field: FFmpeg 9 adds an empty one for a packet with side data
+            # (AAC's last, its skip samples).
+            output = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "packet=size",
+                                     "-of", "csv=p=0", path], capture_output=True, text=True, check=True).stdout
+            return [line.split(",")[0] for line in output.split()]
 
         broken = leftover("20261118-130000", True)
         clean = leftover("20261118-130500", False)

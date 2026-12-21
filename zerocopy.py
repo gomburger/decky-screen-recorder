@@ -17,10 +17,9 @@ The plugin's ffmpeg path for KMS HDR, kept for when this cannot start, copies ev
 frame through the CPU (vaapi download, Vulkan upload for libplacebo); this one never
 maps a frame. There is no compiler on SteamOS, so it is Python and ctypes:
 libEGL, libGLESv2, libgbm, libva and FFmpeg's libavcodec/libavutil. FFmpeg's
-structures are reached by offset, from FFmpeg 8.1 headers (libavcodec 62,
-libavutil 60; FFmpeg keeps public layouts within a major version), and checked
-against fields its options set (check()). Another major: exit EXIT_UNSUPPORTED,
-and the plugin records the old way.
+structures are reached by offset, from FFmpeg 8.1 and 9.0 headers (MAJORS; FFmpeg
+keeps public layouts within a major version), and checked against fields its options
+set (check()). Another major: exit EXIT_UNSUPPORTED, and the plugin records the old way.
 
 Protocol on --socket-fd (SOCK_SEQPACKET): send FRAME_REQUEST, get FRAME_REPLY with
 one fd per buffer plane (SCM_RIGHTS), or ok 0 and none. With --planes send
@@ -73,7 +72,10 @@ SCREEN_MODE = struct.Struct("=2IB")
 PLANES_COUNT = struct.Struct("<I")
 # Display plane, CRTC, fb id, width, height, DRM fourcc, modifier, buffer planes, offsets[4], pitches[4].
 PLANE_REPLY = struct.Struct("<IIIIIIQI4I4I")
-AVCODEC_MAJOR, AVUTIL_MAJOR = 62, 60
+# libavcodec and libavutil majors known here, the newest first: FFmpeg 9.0 and 8.1.
+# The fields used here sit at the same offsets in both (their headers, 2026-12-21:
+# 9.0 drops only AVCodecContext.properties, after them).
+MAJORS = ((63, 61), (62, 60))
 EXIT_UNSUPPORTED = 3
 # Without a framebuffer for this long, capture has failed (kmsgrab ends at once).
 NO_FRAME_LIMIT_SEC = 1.0
@@ -404,7 +406,7 @@ class Converter:
 
 # ---- libavcodec: h264_vaapi on a pool of NV12 surfaces ----
 
-# Offsets in FFmpeg 8.1's structures (64-bit), checked by check().
+# Offsets in FFmpeg 8.1's and 9.0's structures (64-bit), checked by check().
 CTX_BIT_RATE, CTX_TIME_BASE, CTX_FRAMERATE, CTX_WIDTH, CTX_HEIGHT = 56, 84, 100, 112, 116
 CTX_SAMPLE_ASPECT, CTX_PIX_FMT, CTX_MAX_B_FRAMES, CTX_GOP, CTX_HW_FRAMES, CTX_EXTRA_HW_FRAMES = \
     128, 136, 200, 332, 552, 572
@@ -428,8 +430,7 @@ class AV:
     """libavutil and libavcodec, with the functions used here typed."""
 
     def __init__(self):
-        self.util = C.CDLL(f"libavutil.so.{AVUTIL_MAJOR}")
-        self.codec = C.CDLL(f"libavcodec.so.{AVCODEC_MAJOR}")
+        self.util, self.codec = open_ffmpeg()
         u, c = self.util, self.codec
         for lib, name, res, args in [
             (u, "avutil_version", C.c_uint, []), (c, "avcodec_version", C.c_uint, []),
@@ -464,13 +465,25 @@ class AV:
         return result
 
 
+def open_ffmpeg():
+    """libavutil and libavcodec of the first of MAJORS installed, else OSError."""
+    errors = []
+    for codec, util in MAJORS:
+        try:
+            return C.CDLL(f"libavutil.so.{util}"), C.CDLL(f"libavcodec.so.{codec}")
+        except OSError as error:
+            errors.append(str(error))
+    raise OSError("; ".join(errors))
+
+
 def check():
     """"" when this FFmpeg is one whose layout is known here, else why not."""
     try:
         av = AV()
     except OSError as error:
-        return f"no FFmpeg {AVCODEC_MAJOR} libraries ({error})"
-    if av.majors() != (AVCODEC_MAJOR, AVUTIL_MAJOR):
+        known = ", ".join(str(codec) for codec, _ in MAJORS)
+        return f"no FFmpeg libraries of libavcodec {known} ({error})"
+    if av.majors() not in MAJORS:
         return "FFmpeg is libavcodec %d, libavutil %d" % av.majors()
     codec = av.codec.avcodec_find_encoder_by_name(b"h264_vaapi")
     if not codec:
@@ -618,7 +631,7 @@ class Encoder:
 
     def finish(self):
         if not self.frames_sent:
-            return  # FFmpeg 8.1's h264_vaapi crashes when flushed without a frame
+            return  # h264_vaapi crashes when flushed without a frame (FFmpeg 8.1 and 9.0)
         self.av.codec.avcodec_send_frame(self.context, None)
         self.drain()
 

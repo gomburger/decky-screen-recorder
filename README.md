@@ -153,7 +153,8 @@ KMS converts and encodes HDR on the GPU (VAAPI H.264) without copying frames thr
 ## Known Limitations
 
 - KMS and PipeWire use SteamOS's FFmpeg libraries directly. When they are a version the plugin does not know, or the recording cannot start, the plugin falls back to the older methods. For HDR, the older method uses RADV's experimental Vulkan H.264 encoder. SteamOS updates may change how either behaves.
-- Tested on Steam Deck OLED (SteamOS 3.9) and a few external monitors. Other devices and displays may behave differently.
+- With FFmpeg 9 (SteamOS 3.10 Preview), the older HDR method cannot start. If KMS cannot read the screen directly, HDR games are recorded without HDR conversion, so colors come out darker and paler.
+- Tested on Steam Deck OLED (SteamOS 3.9 and 3.10 Preview) and a few external monitors. Other devices and displays may behave differently.
 - The recording shortcut works only with Steam Deck's built-in controls, not with other controllers.
 - FAT32 drives cannot hold recordings over 4 GB.
 - Pulling out the save folder's drive while recording can lose or damage part of the recording. Use **Safely Remove Drive** before pulling out a microSD card or USB drive.
@@ -323,7 +324,8 @@ KMS는 HDR 화면을 CPU로 복사하지 않고 GPU에서 바로 변환하고 �
 ## 알려진 제한
 
 - KMS와 PipeWire는 SteamOS의 FFmpeg 라이브러리를 직접 사용합니다. 플러그인이 모르는 버전이거나 녹화를 시작하지 못하면 이전 방식으로 녹화합니다. HDR의 이전 방식은 RADV의 실험 기능인 Vulkan H.264 인코더를 사용합니다. SteamOS 업데이트로 동작이 달라질 수 있습니다.
-- Steam Deck OLED(SteamOS 3.9)와 외부 모니터 몇 대에서 확인했습니다. 다른 기기와 화면에서는 동작이 다를 수 있습니다.
+- FFmpeg 9(SteamOS 3.10 미리보기)에서는 HDR의 이전 방식을 시작할 수 없습니다. KMS가 화면을 직접 읽지 못하면 HDR 게임을 HDR 변환 없이 녹화하므로 색이 어둡고 옅게 담깁니다.
+- Steam Deck OLED(SteamOS 3.9와 3.10 미리보기)와 외부 모니터 몇 대에서 확인했습니다. 다른 기기와 화면에서는 동작이 다를 수 있습니다.
 - 녹화 단축키는 Steam Deck의 내장 컨트롤러에서만 동작하고, 다른 컨트롤러에서는 동작하지 않습니다.
 - FAT32 드라이브에는 4GB가 넘는 녹화를 담을 수 없습니다.
 - 녹화 중 저장 위치 드라이브를 뽑으면 녹화 일부가 사라지거나 손상될 수 있습니다. microSD 카드나 USB 드라이브를 뽑기 전에는 **드라이브 안전하게 제거**를 누르세요.

@@ -3,7 +3,7 @@ python3 -m unittest tests.test_zerocopy
 
 A test buffer stands in for the screen: a GBM buffer laid out as gamescope's
 framebuffer on Deck OLED (XR30, compressed), handed over the way the plugin will.
-They need this system's GPU, VAAPI and FFmpeg 8.1.
+They need this system's GPU, VAAPI and FFmpeg 8.1 or 9.0.
 """
 
 import asyncio
@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT))
 import main  # noqa: E402
 import zerocopy  # noqa: E402
 import tests.test_recorder as recorder  # noqa: E402
-from tests.test_recorder import rgb10_swapped  # noqa: E402
+from tests.test_recorder import on_libplacebos_device, rgb10_swapped  # noqa: E402
 
 XR30 = zerocopy.fourcc("XR30")
 AR30 = zerocopy.fourcc("AR30")
@@ -198,11 +198,11 @@ def plugin_path_rgb(hdr, shader_text, wide=False):
         chain = chain.replace("hwmap=derive_device=vaapi,", "format=x2rgb10le,hwupload=derive_device=vaapi,")
         chain = chain.split(",select=")[0] + ",hwdownload,format=nv12,scale=in_range=tv:in_color_matrix=bt709:" \
                                              "out_range=pc,format=rgb24"
-        return subprocess.run(
+        return subprocess.run(on_libplacebos_device(
             ["ffmpeg", "-v", "error", "-init_hw_device", f"drm=dr:{main.VAAPI_DEVICE}", "-init_hw_device", "vaapi=va@dr",
              "-init_hw_device", "vulkan=vk@dr", "-filter_hw_device", "vk", "-f", "rawvideo",
              "-pixel_format", "x2rgb10le", "-video_size", f"{WIDTH}x{HEIGHT}", "-i", raw, "-frames:v", "1",
-             "-vf", chain, "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+             "-vf", chain, "-f", "rawvideo", "-"]), capture_output=True, check=True).stdout
 
 
 def bar_colors(rgb, row=HEIGHT // 4):
@@ -220,6 +220,29 @@ class Basics(unittest.TestCase):
 
     def test_this_ffmpeg_is_known(self):
         self.assertEqual(zerocopy.check(), "")
+
+    def test_the_installed_ffmpeg_of_those_known_is_opened(self):
+        def libraries(installed):
+            def cdll(name):
+                if name not in installed:
+                    raise OSError(f"{name}: cannot open shared object file")
+                return name
+            return unittest.mock.patch.object(zerocopy.C, "CDLL", cdll)
+
+        for installed, opened in ((("libavutil.so.61", "libavcodec.so.63"), ("libavutil.so.61", "libavcodec.so.63")),
+                                  (("libavutil.so.60", "libavcodec.so.62"), ("libavutil.so.60", "libavcodec.so.62")),
+                                  # Only a whole pair: not 9.0's libavutil with 8.1's libavcodec
+                                  (("libavutil.so.61", "libavcodec.so.62", "libavutil.so.60"),
+                                   ("libavutil.so.60", "libavcodec.so.62"))):
+            with self.subTest(installed), libraries(installed):
+                self.assertEqual(zerocopy.open_ffmpeg(), opened)
+        with libraries(("libavutil.so.62", "libavcodec.so.64")):
+            self.assertRaises(OSError, zerocopy.open_ffmpeg)
+            self.assertTrue(zerocopy.check().startswith("no FFmpeg libraries of libavcodec 63, 62 ("))
+
+    def test_an_ffmpeg_of_another_major_is_not_used(self):
+        with unittest.mock.patch.object(zerocopy.AV, "majors", lambda self: (64, 62)):
+            self.assertEqual(zerocopy.check(), "FFmpeg is libavcodec 64, libavutil 62")
 
     def test_reply_layout(self):
         self.assertEqual(zerocopy.FRAME_REPLY.size, 4 * 5 + 8 + 4 + 16 + 16 + 4)
@@ -1833,6 +1856,26 @@ class Recording(unittest.TestCase):
         self.assertEqual([mode for mode, _ in calls], ["deck"])
         self.assertTrue(any("falling back to ffmpeg" in line for line in logs.output), logs.output)
         self.assertEqual(self.logged(logs), {"way": "ffmpeg_hdr", "reason": {"code": "buffers", "detail": ""}})
+
+    def test_without_ffmpegs_hdr_filters_the_sdr_path_records(self):
+        """Where libplacebo does not take FFmpeg's Vulkan device (FFmpeg 9 with
+        libplacebo 7.360), the ffmpeg HDR path is not tried: neither after zerocopy.py
+        fails nor with the off file, and no 10-bit retry is offered."""
+        async def failing(*args):
+            raise RuntimeError("zerocopy: EGL did not take the buffer")
+
+        async def unused(*args):
+            raise AssertionError("zerocopy started with the off file")
+
+        for off, start, reason in ((False, failing, "buffers"), (True, unused, "off")):
+            main._hdr_filters_ok = False
+            with self.subTest(off=off), self.assertLogs(main.log, "INFO") as logs:
+                used, calls, _ = self.hdr_recording(start_zerocopy=start, seconds=1, off=off)
+            self.assertFalse(used)
+            self.assertEqual(calls, [])
+            self.assertIsNone(main._rgb10_order)
+            self.assertFalse(main.snapshot()["hdr_rgb10_failed"])
+            self.assertEqual(self.logged(logs), {"way": "ffmpeg", "reason": {"code": reason, "detail": ""}})
 
     def logged(self, logs):
         """What the log view says of how a recording was made instead."""

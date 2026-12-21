@@ -3635,6 +3635,48 @@ def rgb10_order_from(pixel):
 _rgb10_order = None
 
 
+def hdr_filters_check_cmd():
+    """An NV12 frame through libplacebo on the HDR path's Vulkan device and back."""
+    return ffmpeg_base() + [
+        *vulkan_device_args(),
+        "-f", "lavfi", "-i", "color=c=gray:s=16x16:d=0.04", "-frames:v", "1", "-vf",
+        "format=nv12,hwupload,libplacebo=format=nv12,hwdownload,format=nv12", "-f", "rawvideo", "-",
+    ]
+
+
+# FFmpeg 9 turns on VK_KHR_internally_synchronized_queues where the driver has it
+# (RADV 26.2), and its libplacebo filter then refuses the device, without a word,
+# when built against a libplacebo older than API 365 (SteamOS 3.10.3 preview,
+# libplacebo 7.360, 2026-12-21): every filter chain of the ffmpeg HDR path fails.
+HDR_FILTERS_REFUSED = b"Error initializing filters"
+_hdr_filters_ok = None
+
+
+async def hdr_filters_work():
+    """Whether libplacebo takes the HDR path's Vulkan device here. Only a definite
+    refusal is kept (until the plugin is loaded again): a newer libplacebo takes it."""
+    global _hdr_filters_ok
+    if _hdr_filters_ok is not None:
+        return _hdr_filters_ok
+    process = await asyncio.create_subprocess_exec(
+        *hdr_filters_check_cmd(), env={**clean_env(), **ROOT_GPU_ENV}, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, errors = await asyncio.wait_for(process.communicate(), 15)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        return True
+    if process.returncode == 0:
+        _hdr_filters_ok = True
+    elif HDR_FILTERS_REFUSED in errors:
+        _hdr_filters_ok = False
+        log.warning("HDR conversion through ffmpeg is unavailable here "
+                    "(libplacebo does not take FFmpeg's Vulkan device)")
+    return _hdr_filters_ok is not False
+
+
 async def rgb10_order():
     """How 10-bit RGB frames reach libplacebo: "ok", "swapped", or "" when they do
     not (then the HDR path stays on NV12). Checked once, again after retry_rgb10."""
@@ -4251,6 +4293,9 @@ async def start_recording(method=None):
                 log.warning("KMS capture from the planes skipped, as it failed before: %s", _planes_unreadable[card])
                 state.planes = False
                 state.zerocopy = bool(hdr)
+            if method == "kms" and hdr and not state.zerocopy and not await hdr_filters_work():
+                log.warning("HDR capture through ffmpeg cannot start here, recording the SDR path")
+                hdr = ""
             # ffmpeg's KMS HDR filters record the screen's own size.
             size, kbps = limit_size(screen, method != "kms" or state.zerocopy or not hdr)
             if method == "kms":
@@ -4324,6 +4369,8 @@ async def start_recording(method=None):
                             method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
                     except RuntimeError:
                         pass
+                if video is None and state.zerocopy and not await hdr_filters_work():
+                    state.zerocopy = False  # on to the SDR path below
                 if video is None and state.zerocopy:
                     log.warning("HDR capture without copies failed to start, falling back to ffmpeg")
                     state.zerocopy = False
