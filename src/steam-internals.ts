@@ -74,13 +74,13 @@ import { playerBoxMax, playerDialogWidth, readVarintFields } from "./pure";
 const sounds: Record<string, HTMLAudioElement> = {};
 
 export function loadRecordingSounds() {
-    for (const name of ["start", "stop"]) {
+    for (const name of ["start", "stop", "highlight"]) {
         sounds[name] = new Audio(`https://steamloopback.host/sounds/recording_${name}.wav`);
         sounds[name].preload = "auto";
     }
 }
 
-export function playRecordingSound(name: "start" | "stop") {
+export function playRecordingSound(name: "start" | "stop" | "highlight") {
     const sound = sounds[name];
     if (!sound) return;
     sound.currentTime = 0;

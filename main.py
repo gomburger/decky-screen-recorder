@@ -10,10 +10,12 @@ sharing one ffmpeg between kmsgrab and PulseAudio dropped capture to ~17 fps.
 
 import asyncio
 import collections
+import contextlib
 import ctypes
 import errno
 import fcntl
 import functools
+import gc
 import hashlib
 import hmac
 import json
@@ -59,6 +61,7 @@ DEV_DRI_DIR = "/dev/dri"
 KMS_DEVICE = "/dev/dri/card0"
 VAAPI_DEVICE = "/dev/dri/renderD128"
 FALLBACK_SIZE = (1280, 800)
+SCREEN_READ_SEC = 5
 FRAMERATE = 60
 FRAMERATES = (60, 30)
 START_CHECK_SEC = 1.5
@@ -79,6 +82,10 @@ LOG_LEVEL_RE = re.compile(r"\[(?:panic|fatal|error|warning)\] ")
 # zerocopy.py's force_composition: the recording goes on, so nothing else keeps it.
 COMPOSITED_LINE_RE = re.compile(r"zerocopy: (.*): recording gamescope's composited picture from here$")
 INPUT_START_RE = re.compile(r"\bstart: (\d+\.\d+)")
+# zerocopy.py's lines about the sound and the microphone it records as well (zerocopy.Sounds).
+PART_LINE_RE = re.compile(r"\[(\w+)\] (sound|mic): (.*)$")
+# What became of a save asked of zerocopy.Replay: JSON with its folder.
+REPLAY_LINE_RE = re.compile(r"\[\w+\] zerocopy: (saved|not saved) (\{.*\})$")
 # KMS ffmpeg runs as root and writes no file: the video goes to its stdout as
 # Matroska, which the user's dd writes into the capture folder (start_video).
 # Measured 2026-12-07 with a synthetic 1440p capture at 50 Mbps: the pipe cost
@@ -110,7 +117,7 @@ SAVE_MIN_BYTES_PER_SEC = 1024 ** 2
 # though some editors cannot open it. The rates are all a small part of a file:
 # 160 kbps is 1.2 MB a minute, against some 90 MB of 12 Mbps video.
 AUDIO_ENCODERS = {"aac": "aac", "opus": "libopus"}
-AUDIO_KBPS = (128, 160, 192, 256, 320)
+AUDIO_KBPS = (320, 256, 192, 160, 128)  # highest first, as the panel lists every choice
 DEFAULT_AUDIO_KBPS = 160
 
 
@@ -503,6 +510,12 @@ BUTTONS = {
 }
 # Steam has a use for STEAM and most buttons, none for this one.
 DEFAULT_SHORTCUT = ("steam", "menu")
+
+# Steam's recording sounds: at the start, at the end, and as a clip of the replay is saved.
+SOUNDS = ("start", "stop", "replay")
+# To save the replay; the second where the recording shortcut is the first. Steam uses
+# neither with its button.
+DEFAULT_REPLAY_SHORTCUTS = (("steam", "r5"), ("steam", "l5"))
 SHORTCUT_SIZE = 2
 HIDRAW_CLASS = "/sys/class/hidraw"
 DECK_CONTROLLER_ID = "0003:000028DE:00001205"
@@ -1040,13 +1053,17 @@ def mux_cmd(video, audio, output, mic=None, mic_mode="mix", full_range=False, re
     sound is left out, or below 0, it starts that much later. The sound is
     copied, cut to the sample all the same: the MP4's edit list skips what is
     left of its first audio frame (elst; Opus too), which FFmpeg and so Steam's player follow.
-    length: the video's, where the sound may not be left to end with it: what was
-    heard after a sleep is as much later as that took, and -shortest let a piece
-    of it through (28.7 s told for 18.5, 2026-12-15).
+    length: the video's (video_length), which the sound is cut to: it is stopped a
+    moment later, and what was heard after a sleep is as much later as that took
+    (28.7 s told for 18.5, 2026-12-15). Not -shortest: a sound that ended early,
+    its device or PulseAudio gone, cut the video there too.
     encode: audio_args for sound made again (mixed or repaired), by default the
     chosen ones; copied sound keeps the codec it was captured in."""
     encode = encode or chosen_audio()
-    tracks = [(path, offset) for path, offset in zip((audio, mic), offsets) if path]
+    # One that starts later than the video's end (below 0) has nothing to add.
+    tracks = [(path, offset) for path, offset in zip((audio, mic), offsets)
+              if path and (length is None or length + min(offset, 0) > 0)]
+    mixed = len(tracks) == 2 and mic_mode == "mix"
     command = ffmpeg_base() + ["-i", video]
     for path, offset in tracks:
         if offset > 0:
@@ -1054,14 +1071,19 @@ def mux_cmd(video, audio, output, mic=None, mic_mode="mix", full_range=False, re
         elif offset < 0:
             command += ["-itsoffset", f"{-offset:.3f}"]
         if length is not None:
-            command += ["-t", f"{length:.3f}"]
+            # Of sound begun later (-itsoffset), FFmpeg counts that in when it copies, and
+            # only the sound itself when it decodes.
+            command += ["-t", f"{length + (min(offset, 0) if mixed or repair else 0):.3f}"]
         command += ["-i", path]
     command += ["-map", "0:v"]
-    if len(tracks) == 2 and mic_mode == "mix":
+    if mixed:
         # Mixing needs one audio re-encode; video is still copied. Both made stereo:
-        # with a mono microphone and -ss on the game, amix made all of it mono.
+        # with a mono microphone and -ss on the game, amix made all of it mono. It does
+        # not look at when a sound starts either, so one that starts later gets silence
+        # before it: a microphone, 0.3 s after the video, was heard as much too early.
+        alike = "aresample=async=1:first_pts=0,aformat=channel_layouts=stereo"
         command += [
-            "-filter_complex", "[1:a]aformat=channel_layouts=stereo[game];[2:a]aformat=channel_layouts=stereo[mic];"
+            "-filter_complex", f"[1:a]{alike}[game];[2:a]{alike}[mic];"
             "[game][mic]amix=inputs=2:duration=longest:normalize=0[a]",
             "-map", "[a]", "-c:v", "copy",
         ] + encode
@@ -1078,8 +1100,6 @@ def mux_cmd(video, audio, output, mic=None, mic_mode="mix", full_range=False, re
             ]
     if full_range:
         command += FULL_RANGE_RETAG
-    if tracks:
-        command += ["-shortest"]
     return command + ["-movflags", "+faststart", output]
 
 
@@ -1248,8 +1268,15 @@ def remove_old_path(path):
 
 
 def remove_caches():
-    """The thumbnails, the user's, and the HDR shaders, root's in a folder of root's."""
-    remove_old_path(os.path.dirname(THUMB_DIR))
+    """The thumbnails, the user's, and the HDR shaders, root's in a folder of root's. The
+    replay's clips that are not saved yet stay, for the plugin to save once it is back."""
+    cache = os.path.dirname(THUMB_DIR)
+    if clips_wait():
+        for name in os.listdir(cache):
+            if os.path.join(cache, name) != REPLAY_DIR:
+                remove_old_path(os.path.join(cache, name))
+    else:
+        remove_old_path(cache)
     try:
         shutil.rmtree(os.path.dirname(HDR_SHADER_CACHE))
     except FileNotFoundError:
@@ -1315,14 +1342,21 @@ class ProcessLog:
     once wrote were opened by root in the user's capture folder. KMS ffmpeg's
     progress comes the same way (-progress pipe:2): frames is its last count,
     None before any. start: when the input's first packet is (INPUT_START_RE),
-    None until it is said."""
+    None until it is said. composited: zerocopy.py went over to the composited screen
+    (COMPOSITED_LINE_RE). parts: the logs of what the process records besides the video,
+    "sound" and "mic"; lines about those are theirs, and one with an error ends it (ended).
+    saves: what became of the replay's saves by folder, its error or "" (REPLAY_LINE_RE)."""
 
     KEEP = 50
 
-    def __init__(self):
+    def __init__(self, parts=None):
         self.lines = collections.deque(maxlen=self.KEEP)
         self.frames = None
         self.start = None
+        self.composited = False
+        self.parts = parts or {}
+        self.ended = False
+        self.saves = {}
         self.tasks = set()
 
     def follow(self, stream):
@@ -1341,19 +1375,33 @@ class ProcessLog:
             if not line:
                 return
             text = line.decode("utf-8", "replace").strip()
-            frame = PROGRESS_FRAME_RE.match(text)
-            if frame:
-                self.frames = int(frame.group(1))
-            elif INFO_LINE_RE.search(text):
-                start = INPUT_START_RE.search(text)
-                if start and self.start is None:
-                    self.start = float(start.group(1))
-            elif text and not PROGRESS_LINE_RE.match(text):
-                text = LOG_LEVEL_RE.sub("", text)
-                self.lines.append(text)
-                composited = COMPOSITED_LINE_RE.match(text)
-                if composited:
-                    log.warning("recording the composited screen from here: %s", composited.group(1))
+            part = self.parts and PART_LINE_RE.match(text)
+            if part:
+                level, name, rest = part.groups()
+                self.parts[name].take(f"[{level}] {rest}")
+                self.parts[name].ended |= level == "error"
+            else:
+                self.take(text)
+
+    def take(self, text):
+        frame = PROGRESS_FRAME_RE.match(text)
+        save = REPLAY_LINE_RE.match(text)
+        if frame:
+            self.frames = int(frame.group(1))
+        elif save:
+            told = json.loads(save.group(2))
+            self.saves[told["folder"]] = told.get("error", "")
+        elif INFO_LINE_RE.search(text):
+            start = INPUT_START_RE.search(text)
+            if start and self.start is None:
+                self.start = float(start.group(1))
+        elif text and not PROGRESS_LINE_RE.match(text):
+            text = LOG_LEVEL_RE.sub("", text)
+            self.lines.append(text)
+            composited = COMPOSITED_LINE_RE.match(text)
+            if composited:
+                self.composited = True
+                log.warning("recording the composited screen from here: %s", composited.group(1))
 
     async def drained(self):
         """Wait until the processes' output has all been read (they have ended)."""
@@ -2084,7 +2132,7 @@ async def remove_drive(disk):
     """Unmount all of a card or USB drive removable_drives offered, and cut its
     power; "" when it can be pulled out, else why not: "recording" (or saving),
     "transfer", "busy" (a program uses it), "gone" or "failed"."""
-    if state.status != "idle" or state.compare_step or state.lock.locked():
+    if state.status != "idle" or state.compare_step or state.lock.locked() or state.replay_saves:
         return "recording"
     if state.transfer is not None and state.transfer["running"]:
         return "transfer"
@@ -2550,6 +2598,44 @@ def time_asleep():
     return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
 
 
+def default_prefs():
+    """The settings before any is chosen; the panel marks these among the choices."""
+    return {
+        # KMS by default: everything on screen, cursor and overlays too.
+        "method": "kms", "quality": DEFAULT_PRESET, "custom_mbps": DEFAULT_CUSTOM_MBPS,
+        "original_colors": ORIGINAL_COLORS[0], "fps": FRAMERATE, "max_height": MAX_HEIGHTS[0],
+        # None: the display's own peak.
+        # hdr_peak_top: the top of the range hdr_peak was chosen under.
+        "hdr_peak": None, "hdr_peak_top": None, "hdr_paper_white": DEFAULT_PAPER_WHITE,
+        # Mono by default: most headset and built-in microphones record one voice
+        # into both channels anyway.
+        "mic": False, "mic_mode": "mix", "mic_mono": True,
+        # AAC by default: the one every player reads (AUDIO_ENCODERS).
+        "audio_codec": "aac", "audio_kbps": DEFAULT_AUDIO_KBPS,
+        # Close the Quick Access menu when recording starts (the frontend does).
+        "close_on_start": False,
+        # Steam's recording sounds, each by itself (the frontend plays them).
+        "sounds": dict.fromkeys(SOUNDS, True),
+        # A notification for each recording saved as asked (the frontend raises it);
+        # one that ended by itself is always told.
+        "saved_toast": True,
+        # Start and stop recording with two of the Deck's buttons.
+        "shortcut": False, "shortcut_buttons": list(DEFAULT_SHORTCUT),
+        # The instant replay, on while a game runs: how much it keeps, and where.
+        "replay": False, "replay_seconds": REPLAY_SECONDS[0], "replay_store": "auto",
+        "replay_shortcut": False, "replay_shortcut_buttons": list(DEFAULT_REPLAY_SHORTCUTS[0]),
+        # The tools at the end of the panel's settings are unfolded.
+        "tools": False,
+        # By method, why its last recordings were not made the usual way, and whether
+        # the log view was opened since: {method: {"cause", "seen"}} (note_fallback).
+        "fallbacks": {},
+        # Where recordings go; empty means OUTPUT_DIR.
+        "output_dir": "",
+        # The folder recordings were last copied or moved to, where the picker opens.
+        "transfer_dir": "",
+    }
+
+
 class State:
     def __init__(self):
         self.status = "idle"
@@ -2568,40 +2654,30 @@ class State:
         self.finished = 0
         self.ended = 0  # recordings whose capture has stopped, a comparison's aside
         self.shortcut_starts = 0  # recordings the shortcut started
+        self.replay_requests = 0  # clips of the replay asked for, however
+        self.replays_saved = 0  # of finished, those
         self.shortcut_held = False  # pressed, and a button of it not let go yet
         self.buttons_task = None  # watch_buttons, while the shortcut is on or being chosen
-        self.buttons_wake = asyncio.Event()  # for watch_buttons to look anew
+        self.buttons_wake = asyncio.Event()  # for watch_buttons and watch_games to look anew
         self.shortcut_task = None  # what its last press does (shortcut_pressed)
         self.shortcut_capture = None  # the buttons being pressed to choose it (ShortcutCapture)
-        self.prefs = {
-            # KMS by default: everything on screen, cursor and overlays too.
-            "method": "kms", "quality": DEFAULT_PRESET, "custom_mbps": DEFAULT_CUSTOM_MBPS,
-            "original_colors": ORIGINAL_COLORS[0], "fps": FRAMERATE, "max_height": MAX_HEIGHTS[0],
-            # None: the display's own peak.
-            # hdr_peak_top: the top of the range hdr_peak was chosen under.
-            "hdr_peak": None, "hdr_peak_top": None, "hdr_paper_white": DEFAULT_PAPER_WHITE,
-            # Mono by default: most headset and built-in microphones record one voice
-            # into both channels anyway.
-            "mic": False, "mic_mode": "mix", "mic_mono": True,
-            # AAC by default: the one every player reads (AUDIO_ENCODERS).
-            "audio_codec": "aac", "audio_kbps": DEFAULT_AUDIO_KBPS,
-            # Close the Quick Access menu when recording starts (the frontend does).
-            "close_on_start": False,
-            # Steam's recording sounds at the start and the end (the frontend plays them).
-            "sounds": True,
-            # A notification for each recording saved as asked (the frontend raises it);
-            # one that ended by itself is always told.
-            "saved_toast": True,
-            # Start and stop recording with two of the Deck's buttons.
-            "shortcut": False, "shortcut_buttons": list(DEFAULT_SHORTCUT),
-            # Show the panel's tools tab.
-            "tools": False,
-            # Where recordings go; empty means OUTPUT_DIR.
-            "output_dir": "",
-            # The folder recordings were last copied or moved to, where the picker opens.
-            "transfer_dir": "",
-        }
+        # The replay is on, though its capture (keeping) waits for a game, or stands back
+        # for a recording.
+        self.replay_wanted = False
+        self.replay_task = None  # keep_replay
+        self.replay_wake = asyncio.Event()  # for it to look anew
+        self.game = False  # one is running, as watch_games sees while the replay is on
+        self.replay_saves = {}  # write_replay's tasks, by the clip's capture folder
+        self.replay_asked = set()  # a future for each clip its capture has yet to write
+        self.replay_lock = asyncio.Lock()  # one clip after another
+        self.replay_stamp = ""  # the last clip's
+        self.replay_pressed = 0.0  # when that was asked for
+        self.replay_mic_told = False  # that it has no microphone, since it was turned on
+        self.screen = FALLBACK_SIZE  # its size as last looked at (refresh_screen)
+        self.screen_read = None  # when that was
+        self.prefs = default_prefs()
         self.lock = asyncio.Lock()
+        self.mic_lock = asyncio.Lock()  # set_mic, one at a time
         self.compare_step = ""
         self.compare_cancel = False
         # Steam's color vibrancy label set, reported by the frontend when it changes,
@@ -2635,8 +2711,8 @@ class State:
         self.write_through = False
         self.sync_task = None
         self.video = None
-        # Whether STARTS_FILE holds this capture's start times (write_starts).
-        self.starts_written = False
+        # This capture's start times as STARTS_FILE has them (write_starts).
+        self.starts_written = {}
         # PipeWire: the user's gst feeding the encoder. KMS: the user's dd writing
         # what root ffmpeg sends into the capture folder.
         self.feeder = None
@@ -2649,6 +2725,7 @@ class State:
         self.mic = None
         self.audio_lost = False
         self.mic_lost = False
+        self.mic_recorded = False  # now, with a device; for the card's icon
         self.mic_mode = "mix"
         self.work_dir = ""
         self.started_at = 0.0
@@ -2659,7 +2736,13 @@ class State:
         self.scaled_to = None  # the video's size, when not the screen's (limit_size)
         self.monitor = None
         self.sleep_watch = None  # watch_sleep, until the recording is saved
+        # What undo_display is to put back: whether open_capture forced composition or
+        # may have, and the panel settings before it.
+        self.display_changed = False
         self.panel_saved = None
+        # What the replay keeps and where, while this is its capture (start_replay):
+        # {"seconds", "bytes", "place", "settings", "external"}.
+        self.keeping = None
         # CompositeColors, when this recording sets original colors by it ("auto").
         self.composite_colors = None
         self.hdr = ""
@@ -2673,6 +2756,7 @@ class State:
         self.zerocopy = False
         # And it reads the screen's planes, so nothing forces composition.
         self.planes = False
+        self.fallback_noted = False  # note_fallback has, for this recording
         self.screen_tasks = set()  # new_screen_colors, kept from being collected
         # The shaders it does that with (plane_shaders).
         self.plane_shaders = []
@@ -2724,15 +2808,35 @@ def load_prefs():
         state.prefs["audio_kbps"] = saved["audio_kbps"]
     if isinstance(saved.get("close_on_start"), bool):
         state.prefs["close_on_start"] = saved["close_on_start"]
-    if isinstance(saved.get("sounds"), bool):
-        state.prefs["sounds"] = saved["sounds"]
+    sounds = saved.get("sounds")
+    if isinstance(sounds, bool):  # one switch for all of them, up to 1.0.1
+        sounds = dict.fromkeys(SOUNDS, sounds)
+    if isinstance(sounds, dict):
+        state.prefs["sounds"].update(
+            {sound: sounds[sound] for sound in SOUNDS if isinstance(sounds.get(sound), bool)})
     if isinstance(saved.get("saved_toast"), bool):
         state.prefs["saved_toast"] = saved["saved_toast"]
     if isinstance(saved.get("shortcut"), bool):
         state.prefs["shortcut"] = saved["shortcut"]
     if isinstance(saved.get("tools"), bool):
         state.prefs["tools"] = saved["tools"]
+    if isinstance(saved.get("fallbacks"), dict):
+        state.prefs["fallbacks"] = {
+            method: {"cause": told["cause"], "seen": told.get("seen") is True}
+            for method, told in saved["fallbacks"].items()
+            if method in METHODS and isinstance(told, dict) and isinstance(told.get("cause"), str)}
     state.prefs["shortcut_buttons"] = shortcut_buttons(saved.get("shortcut_buttons")) or list(DEFAULT_SHORTCUT)
+    if isinstance(saved.get("replay"), bool):
+        state.prefs["replay"] = saved["replay"]
+    if saved.get("replay_seconds") in REPLAY_SECONDS:
+        state.prefs["replay_seconds"] = saved["replay_seconds"]
+    if saved.get("replay_store") in REPLAY_STORES:
+        state.prefs["replay_store"] = saved["replay_store"]
+    if isinstance(saved.get("replay_shortcut"), bool):
+        state.prefs["replay_shortcut"] = saved["replay_shortcut"]
+    chosen = [shortcut_buttons(saved.get("replay_shortcut_buttons")), *map(list, DEFAULT_REPLAY_SHORTCUTS)]
+    state.prefs["replay_shortcut_buttons"] = next(
+        buttons for buttons in chosen if buttons and buttons != state.prefs["shortcut_buttons"])
     if isinstance(saved.get("output_dir"), str) and os.path.isabs(saved["output_dir"]):
         state.prefs["output_dir"] = saved["output_dir"]
     if isinstance(saved.get("transfer_dir"), str) and os.path.isabs(saved["transfer_dir"]):
@@ -3281,6 +3385,8 @@ async def refresh_original_note():
     properties hold what recording set, so the note picked before stays."""
     if state.status != "idle" or state.prefs["method"] != "kms":
         return
+    if state.panel_saved or (state.composite_colors and state.composite_colors.saved is not None):
+        return  # set by the replay
     output_hdr = external_display() and await read_root_prop(HDR_OUTPUT_PROP) == "1"
     wideness = await read_root_prop(GAMUT_WIDENESS_PROP)
     state.original_note = original_color_note(output_hdr, wideness)
@@ -3373,8 +3479,13 @@ def watch_state():
         "saved_toast": state.prefs["saved_toast"],
         "close_on_start": state.prefs["close_on_start"],
         "shortcut_starts": state.shortcut_starts,
+        "replay_requests": state.replay_requests,
+        "replays_saved": state.replays_saved,
         "shortcut_held": state.shortcut_held,
         "transfer": transfer_view(),
+        "replay": replay_state(),
+        "replay_saving": bool(state.replay_saves),
+        "original_colors": state.prefs["original_colors"],
     }
 
 
@@ -3420,6 +3531,8 @@ def snapshot():
         "finished": state.finished,
         "ended": state.ended,
         "shortcut_starts": state.shortcut_starts,
+        "replay_requests": state.replay_requests,
+        "replays_saved": state.replays_saved,
         "shortcut_held": state.shortcut_held,
         # The buttons a shortcut can have; none where they cannot be read.
         "buttons": list(BUTTONS) if deck_controller() else [],
@@ -3430,6 +3543,7 @@ def snapshot():
         "max_heights": list(MAX_HEIGHTS),
         "audio_codecs": audio_codecs(),
         "audio_kbps_choices": list(AUDIO_KBPS),
+        "defaults": default_prefs(),
         "kbps": state.kbps,
         "hdr": state.hdr,
         "fps": state.fps,
@@ -3438,6 +3552,9 @@ def snapshot():
         "compare_index": COMPARE_METHODS.index(state.compare_step) + 1 if state.compare_step else 0,
         "size": list(state.size),
         "capturing": capturing,
+        "mic_switchable": mic_switchable(),
+        # Not where it is on but has no device, or has failed.
+        "mic_recorded": capturing and state.mic_recorded,
         "elapsed": round(time.monotonic() - state.started_at, 2) if capturing else 0,
         "free_gb": free_gb(),
         "original_color": original_color_note() if state.original_note is None else state.original_note,
@@ -3447,6 +3564,8 @@ def snapshot():
         "hdr_peak_range": list(hdr_peak_range()),
         "hdr_peak": hdr_peak(),
         "paper_whites": PAPER_WHITES,
+        # The panel's dot on the way to the log view.
+        "fallback_unseen": fallback_unseen(),
         # 10-bit HDR input failed (the check or a capture): NV12 until retried.
         "hdr_rgb10_failed": _rgb10_order == "",
         "output_dir": output_dir(),
@@ -3459,6 +3578,7 @@ def snapshot():
         "drives_mounted": bool(removable_mounts()),
         "transfer": transfer_view(),
         "transfer_start": transfer_start_dir(),
+        "replay": replay_view(),
     }
 
 
@@ -3485,6 +3605,14 @@ async def default_source():
     code, output = await run_user(["pactl", "get-default-source"], timeout=5)
     source = output.strip() if code == 0 else ""
     return "" if source.endswith(".monitor") else source
+
+
+async def refresh_screen():
+    """state.screen, for what the panel tells of the replay: every few seconds, as it
+    asks every second."""
+    if state.screen_read is None or time.monotonic() - state.screen_read > SCREEN_READ_SEC:
+        state.screen_read = time.monotonic()
+        state.screen = await display_size()
 
 
 def limit_size(screen, limit=True):
@@ -3851,6 +3979,12 @@ ZEROCOPY_OFF_MARK = "zerocopy-off"
 ZEROCOPY_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zerocopy.py")
 # The system's: the plugin runs in Decky's own Python.
 ZEROCOPY_PYTHON = "/usr/bin/python3"
+# Imported, not run as a script, which Python compiles anew every time: so it is read
+# from its bytecode in the zip (build.py), for 4.8 MiB less while recording (PipeWire,
+# 2026-12-22). Its path and arguments follow as a script's do.
+ZEROCOPY_START = ("import os, sys; del sys.argv[0]; sys.path.insert(0, os.path.dirname(sys.argv[0])); "
+                  "import zerocopy; zerocopy.main()")
+ZEROCOPY_RUN = [ZEROCOPY_PYTHON, "-I", "-c", ZEROCOPY_START, ZEROCOPY_SCRIPT]
 # zerocopy.IN_*: what libplacebo does to the buffer before the shader on the
 # ffmpeg path (HDR_INPUT_FILTER, HDR_PQ_INPUT_FILTER, pq_tonemap_filter).
 ZEROCOPY_IN_NONE, ZEROCOPY_IN_GAMMA22, ZEROCOPY_IN_PQ = 0, 1, 2
@@ -3859,6 +3993,11 @@ ZEROCOPY_IN_NONE, ZEROCOPY_IN_GAMMA22, ZEROCOPY_IN_PQ = 0, 1, 2
 # otherwise is asked again at the next recording.
 _zerocopy_ok = None
 ZEROCOPY_UNSUPPORTED = 3  # zerocopy.EXIT_UNSUPPORTED
+# Whether zerocopy.py can record the sound as well (sound.py), as it said when
+# _zerocopy_ok was kept; else ffmpeg does, beside it. That saves an ffmpeg's libraries,
+# about 20 MiB, and as much again with a microphone.
+_zerocopy_sound_ok = False
+NO_SOUND_RE = re.compile(r"zerocopy: no sound here: (.*)")  # zerocopy.NO_SOUND
 # zerocopy.py's words (Display) for a display driver that does not give what reading
 # the planes needs. Kept for that KMS device while the plugin runs, so the next
 # recordings go at once the way such a start falls back to (start_recording); any
@@ -3872,13 +4011,17 @@ def zerocopy_wanted():
 
 
 async def zerocopy_supported():
-    """Whether this system's FFmpeg is one zerocopy.py knows."""
-    global _zerocopy_ok
+    """Whether this system's FFmpeg is one zerocopy.py knows (and _zerocopy_sound_ok)."""
+    global _zerocopy_ok, _zerocopy_sound_ok
     if _zerocopy_ok is not None:
         return _zerocopy_ok
-    code, output = await run_user([ZEROCOPY_PYTHON, "-I", ZEROCOPY_SCRIPT, "--check"])
+    code, output = await run_user([*ZEROCOPY_RUN, "--check"])
     if code in (0, ZEROCOPY_UNSUPPORTED):
         _zerocopy_ok = code == 0
+        no_sound = NO_SOUND_RE.search(output)
+        _zerocopy_sound_ok = code == 0 and not no_sound
+        if no_sound:
+            log.warning("the sound is recorded by ffmpeg: %s", no_sound.group(1))
     if code:
         log.warning("capture without copies unavailable%s: %s",
                     "" if code == ZEROCOPY_UNSUPPORTED else " this time", output.strip()[-200:] or f"exit {code}")
@@ -3899,17 +4042,21 @@ def size_args(size):
     return ["--size", "{}x{}".format(*size)] if size else []
 
 
-def zerocopy_cmd(socket_fd, shader_fd, in_mode, kbps, fps, render_node, size=None):
-    command = [ZEROCOPY_PYTHON, "-I", ZEROCOPY_SCRIPT, "--socket-fd", str(socket_fd), "--in-mode", str(in_mode),
-               "--kbps", str(kbps), "--fps", str(fps), "--render-node", render_node, *size_args(size)]
+def zerocopy_cmd(output, socket_fd, shader_fd, in_mode, kbps, fps, render_node, size=None):
+    """zerocopy.py on the composited screen, writing the Matroska file output itself."""
+    command = [*ZEROCOPY_RUN, "--output", output, "--socket-fd", str(socket_fd),
+               "--in-mode", str(in_mode), "--kbps", str(kbps), "--fps", str(fps), "--render-node", render_node,
+               *size_args(size)]
     if shader_fd is not None:
         command += ["--shader-fd", str(shader_fd)]
     return command
 
 
-def zerocopy_planes_cmd(socket_fd, card, kbps, fps, render_node, hooks=(), hdr=False, size=None):
-    """hooks: (zerocopy.HOOK_KINDS name, its shader's descriptor, its input); hdr: the game is HDR now."""
-    command = [ZEROCOPY_PYTHON, "-I", ZEROCOPY_SCRIPT, "--socket-fd", str(socket_fd), "--planes", card,
+def zerocopy_planes_cmd(output, socket_fd, card, kbps, fps, render_node, hooks=(), hdr=False, size=None):
+    """zerocopy.py on the screen's planes, writing output. hooks: (zerocopy.HOOK_KINDS
+    name, its shader's descriptor, its input); hdr: the game is HDR now."""
+    command = [*ZEROCOPY_RUN, "--output", output, "--socket-fd", str(socket_fd),
+               "--planes", card,
                "--kbps", str(kbps), "--fps", str(fps), "--render-node", render_node, *size_args(size)]
     for hook in hooks:
         command += ["--hook", *map(str, hook)]
@@ -3938,35 +4085,36 @@ async def plane_shaders(output_hdr):
     return shaders
 
 
-def zerocopy_writer_cmd(output, fps):
-    """zerocopy.py's H.264 (Annex B, a constant fps) into a Matroska file, as the other captures write."""
-    return ffmpeg_base() + ["-f", "h264", "-framerate", str(fps), "-i", "-", "-c", "copy",
-                            "-f", "matroska"] + FLUSH_ARGS + [output]
+def zerocopy_pw_cmd(output, width, height, kbps, fps, render_node):
+    """zerocopy.py on gamescope's PipeWire stream, writing output: as the user throughout."""
+    return [*ZEROCOPY_RUN, "--output", output, "--pipewire", f"{width}x{height}",
+            "--kbps", str(kbps), "--fps", str(fps), "--render-node", render_node]
 
 
-def zerocopy_pw_cmd(width, height, kbps, fps, render_node):
-    """zerocopy.py on gamescope's PipeWire stream: as the user throughout."""
-    return [ZEROCOPY_PYTHON, "-I", ZEROCOPY_SCRIPT, "--pipewire", f"{width}x{height}", "--kbps", str(kbps),
-            "--fps", str(fps), "--render-node", render_node]
+def sound_args(work_dir, sink, source, mic_mono):
+    """zerocopy.py's arguments to record what audio_cmd and mic_cmd would."""
+    args = ["--sound", f"{sink}.monitor", os.path.join(work_dir, "audio.mka")] if sink else []
+    if source:
+        args += ["--mic", *mic_to(work_dir, source)]
+    # Without a microphone too: it can be turned on later (switch_mic).
+    args += ["--mic-mono"] * mic_mono
+    return args + ["--audio-codec", audio_codec(), "--audio-kbps", str(state.prefs["audio_kbps"])]
 
 
-async def start_zerocopy_pw(video_path, log, kbps, size, fps):
-    """Start zerocopy.py on the PipeWire stream and its writer: (video process,
-    None, writer process)."""
-    read_fd, write_fd = os.pipe()
-    writer = None
-    try:
-        writer = await spawn(zerocopy_writer_cmd(video_path, fps), log, stdin=read_fd)
-        command = zerocopy_pw_cmd(*size, kbps, fps, display_devices()[1])
-        return await spawn(command, log, stdout=write_fd), None, writer
-    except BaseException:
-        if writer is not None:
-            writer.kill()
-            await writer.wait()
-        raise
-    finally:
-        os.close(read_fd)
-        os.close(write_fd)
+def mic_to(work_dir, source):
+    return [source, os.path.join(work_dir, "mic.mka")]
+
+
+def replay_args():
+    """zerocopy.py's arguments to keep the last seconds and write no file, for the replay."""
+    keeping = state.keeping
+    return ["--replay", str(keeping["seconds"]), str(keeping["bytes"]), REPLAY_FOLDERS[keeping["place"]]] if keeping else []
+
+
+async def start_zerocopy_pw(video_path, log, kbps, size, fps, sound=()):
+    """Start zerocopy.py on the PipeWire stream: (video process, None, None). sound: sound_args."""
+    command = zerocopy_pw_cmd(video_path, *size, kbps, fps, display_devices()[1])
+    return await spawn([*command, *sound, *replay_args()], log, stdin=asyncio.subprocess.PIPE), None, None
 
 
 # zerocopy.py waits for them, its last picture standing still.
@@ -4024,7 +4172,7 @@ async def new_screen_colors(output_hdr):
     """Original colors as this recording has them, for another screen: what was set
     for the one before is put back first, so the end restores the user's own."""
     async with state.lock:
-        if state.status != "recording" or not state.planes:
+        if not (state.status == "recording" or state.keeping) or not state.planes:
             return
         props = original_color_props(output_hdr)
         if state.composite_colors:
@@ -4053,10 +4201,10 @@ def serve_screen_until_done(sock, grabber, composited=None, changed=None):
         grabber.close()
 
 
-async def start_zerocopy(video_path, log, kbps, fps, hdr):
-    """Start zerocopy.py and its writer: (video process, None, writer process). It
-    records the screen's planes (state.planes), or the composited screen through the
-    HDR shader. root keeps only the KMS device, in a thread answering it."""
+async def start_zerocopy(video_path, log, kbps, fps, hdr, sound=()):
+    """Start zerocopy.py: (video process, None, None). It records the screen's planes
+    (state.planes), or the composited screen through the HDR shader, into video_path
+    itself. root keeps only the KMS device, in a thread answering it. sound: sound_args."""
     card, render_node = display_devices()
     try:
         grabber = await asyncio.to_thread(ScreenGrabber, card)
@@ -4064,40 +4212,31 @@ async def start_zerocopy(video_path, log, kbps, fps, hdr):
         raise RuntimeError(f"no KMS screen: {error}") from error
     ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
     serving = False
-    read_fd, write_fd = os.pipe()
     shader_fds = []
-    writer = None
     try:
         if state.planes:
             hooks = []
             for kind, text, in_mode in state.plane_shaders:
                 shader_fds.append(shader_memfd(text))
                 hooks.append((kind, shader_fds[-1], in_mode))
-            command = zerocopy_planes_cmd(theirs.fileno(), card, kbps, fps, render_node, hooks,
+            command = zerocopy_planes_cmd(video_path, theirs.fileno(), card, kbps, fps, render_node, hooks,
                                           hdr in ("deck", "external"), state.scaled_to)
         else:
             if state.hdr_shader:
                 shader_fds.append(shader_memfd(state.hdr_shader))
-            command = zerocopy_cmd(theirs.fileno(), shader_fds[0] if shader_fds else None,
+            command = zerocopy_cmd(video_path, theirs.fileno(), shader_fds[0] if shader_fds else None,
                                    zerocopy_in_mode(hdr, state.hdr_wide), kbps, fps, render_node,
                                    state.scaled_to)
-        writer = await spawn(zerocopy_writer_cmd(video_path, fps), log, stdin=read_fd)
-        video = await spawn(command, log, stdout=write_fd, pass_fds=(theirs.fileno(), *shader_fds))
+        video = await spawn([*command, *sound, *replay_args()], log, stdin=asyncio.subprocess.PIPE,
+                            pass_fds=(theirs.fileno(), *shader_fds))
         composited = state.composite_colors.told if state.composite_colors else None
         changed = functools.partial(screen_changed, asyncio.get_running_loop()) if state.planes else None
         threading.Thread(target=serve_screen_until_done, args=(ours, grabber, composited, changed), daemon=True,
                          name="screen-framebuffer").start()
         serving = True
-        return video, None, writer
-    except BaseException:
-        if writer is not None:
-            writer.kill()
-            await writer.wait()
-        raise
+        return video, None, None
     finally:
         theirs.close()
-        os.close(read_fd)
-        os.close(write_fd)
         for fd in shader_fds:
             os.close(fd)
         if not serving:
@@ -4105,8 +4244,9 @@ async def start_zerocopy(video_path, log, kbps, fps, hdr):
             grabber.close()
 
 
-async def start_video(method, video_path, log, kbps, size, hdr="", fps=FRAMERATE):
+async def start_video(method, video_path, log, kbps, size, hdr="", fps=FRAMERATE, sound=()):
     """Start the capture and return (video process, feeder process, writer process).
+    sound: what zerocopy.py is to record as well (sound_args), with state.zerocopy only.
 
     KMS: root ffmpeg sends the video through a pipe to the user's dd, which
     writes video_path; root writes nothing in the capture folder. With
@@ -4114,9 +4254,9 @@ async def start_video(method, video_path, log, kbps, size, hdr="", fps=FRAMERATE
     (start_zerocopy_pw), or without state.zerocopy the user's gst feeds the
     user's ffmpeg, which writes it."""
     if method == "kms" and state.zerocopy:
-        return await start_zerocopy(video_path, log, kbps, fps, hdr)
+        return await start_zerocopy(video_path, log, kbps, fps, hdr, sound)
     if method == "pw" and state.zerocopy:
-        return await start_zerocopy_pw(video_path, log, kbps, size, fps)
+        return await start_zerocopy_pw(video_path, log, kbps, size, fps, sound)
     read_fd, write_fd = os.pipe()
     try:
         if method == "kms":
@@ -4158,26 +4298,30 @@ async def start_capture(method, work_dir, sink, source, kbps, size, mic_mono=Fal
                         fps=FRAMERATE):
     """Start audio, microphone and video together, retrying KMS from scratch if it exits early.
     Returns (video, feeder, writer, audio, mic); their output is in state.capture_log,
-    state.audio_log and state.mic_log."""
+    state.audio_log and state.mic_log. audio and mic are None where zerocopy.py records
+    them as well."""
     attempts = KMS_START_ATTEMPTS if method == "kms" else 1
+    inside = state.zerocopy and _zerocopy_sound_ok
+    sound = sound_args(work_dir, sink, source, mic_mono) if inside else ()
     for attempt in range(1, attempts + 1):
         audio = mic = None
         # Each attempt's own, so a count or an error of a failed one does not pass for this one.
-        capture_log = state.capture_log = ProcessLog()
         state.audio_log, state.mic_log = ProcessLog(), ProcessLog()
-        if sink:
+        capture_log = state.capture_log = ProcessLog(
+            {"sound": state.audio_log, "mic": state.mic_log} if inside else None)
+        if sink and not inside:
             audio = await spawn(audio_cmd(sink, os.path.join(work_dir, "audio.mka")), state.audio_log)
-        else:
+        elif not sink:
             log.warning("no default audio sink, recording video only")
         try:
-            if source:
+            if source and not inside:
                 mic = await spawn(mic_cmd(source, os.path.join(work_dir, "mic.mka"), mic_mono), state.mic_log)
             # The file starts here (a retry rewrites it), so the timer does too.
             state.started_at = time.monotonic()
             state.slept_before = time_asleep()
             publish()
             video, feeder, writer = await start_video(method, os.path.join(work_dir, "video.mkv"),
-                                                      capture_log, kbps, size, hdr, fps)
+                                                      capture_log, kbps, size, hdr, fps, sound)
         except BaseException as error:
             # Not even started: nobody else knows of the sound and the microphone.
             if isinstance(error, Exception):
@@ -4227,6 +4371,193 @@ async def start_capture(method, work_dir, sink, source, kbps, size, mic_mono=Fal
     raise RuntimeError(state.capture_log.last_line() or "capture exited at start")
 
 
+async def open_capture(method, work_dir, screen):
+    """Set the screen up and start recording it, without copies or, where that does not
+    start, as a way before that can; returns the microphone's source. An exception
+    leaves what was changed on the screen to undo_display. For the replay
+    (state.keeping) only without copies: ffmpeg writes files, it keeps nothing."""
+    global _rgb10_order
+    fps = state.prefs["fps"]
+    state.display_changed, state.panel_saved, state.composite_colors = False, None, None
+    # Only an external display: a built-in panel may report HDR output while
+    # its buffer holds SDR (HDR_OUTPUT_PROP), so there only HDR games go to PQ.
+    output_hdr = external_display() and await read_root_prop(HDR_OUTPUT_PROP) == "1"
+    # KMS switches to the HDR path; for PipeWire gamescope already sends SDR.
+    # hdr is "" for SDR, otherwise how the picture becomes SDR.
+    hdr = ""
+    app_hdr = await read_root_prop(HDR_APP_PROP) == "1"
+    if method != "kms":
+        hdr = "gamescope" if app_hdr else ""
+    elif output_hdr:
+        hdr = "external" if app_hdr else "external_sdr"
+    elif app_hdr:
+        hdr = hdr_mode()
+    state.zerocopy = zerocopy_wanted() and await zerocopy_supported()
+    if not zerocopy_wanted():
+        log.info("capture without copies is turned off (%s)", ZEROCOPY_OFF_MARK)
+    state.planes = method == "kms" and state.zerocopy
+    card = display_devices()[0] if state.planes else ""
+    if card in _planes_unreadable:
+        # Where a start that fails so falls back to: ffmpeg for SDR.
+        log.warning("KMS capture from the planes skipped, as it failed before: %s", _planes_unreadable[card])
+        state.planes = False
+        state.zerocopy = bool(hdr)
+    if state.keeping and not (state.zerocopy and _zerocopy_sound_ok):
+        raise RuntimeError(_planes_unreadable.get(card) or "capture without copies is not possible here")
+    if method == "kms" and hdr and not state.zerocopy and not await hdr_filters_work():
+        log.warning("HDR capture through ffmpeg cannot start here, recording the SDR path")
+        hdr = ""
+    # ffmpeg's KMS HDR filters record the screen's own size.
+    size, kbps = limit_size(screen, method != "kms" or state.zerocopy or not hdr)
+    if method == "kms":
+        # Said before it is done. Without composition forced here too: for a
+        # picture it cannot read, zerocopy.py forces it.
+        note_display_change(None)
+        state.display_changed = True
+        if not state.planes:
+            await set_composite_force(True)
+        # Nothing is changed where neither setting applies (unknown vibrancy
+        # label set and no mura correction).
+        original = original_color_props(output_hdr)
+        # The replay's screen is not to stay changed for the hours it may go on.
+        if state.planes and (state.prefs["original_colors"] == "auto"
+                             or state.keeping and state.prefs["original_colors"] == "always"):
+            state.composite_colors = CompositeColors(original)
+        elif state.prefs["original_colors"] != "off" and original:
+            state.panel_saved = await use_original_colors(original)
+            note_display_change(state.panel_saved)
+        await asyncio.sleep(COMPOSITE_SETTLE_SEC)
+    # zerocopy.py reads the buffer's own bits: no red and blue to swap back.
+    order = await rgb10_order() if hdr in HDR_SHADER_MODES and not state.zerocopy else ""
+    state.hdr_rgb10 = bool(order)
+    if state.planes:
+        state.plane_shaders = await plane_shaders(output_hdr)
+    else:
+        state.hdr_shader = await hdr_shader(hdr, swap_rb=order == "swapped")
+    # Shown on the card already while the start check runs.
+    state.kbps, state.size, state.fps, state.hdr = kbps, size, fps, hdr
+    sink = await default_sink()
+    source = ""
+    if state.prefs["mic"]:
+        source = await default_source()
+        if not source:
+            log.warning("microphone enabled but no input device found")
+    try:
+        video, feeder, writer, audio, mic = await start_capture(method, work_dir, sink, source, kbps, size,
+                                                        state.prefs["mic_mono"], hdr, fps)
+    except RuntimeError:
+        if not (state.zerocopy or (hdr and method == "kms")):
+            raise
+        video = None
+        from_planes, state.planes = state.planes, False
+        told = next((line for line in state.capture_log.tail().splitlines()
+                     if any(words in line for words in PLANES_DRIVER_ERRORS)), None)
+        if from_planes and told:
+            _planes_unreadable[card] = told
+        if state.keeping and not (from_planes and hdr):
+            raise
+        if from_planes:
+            # The composited screen instead, with its colors set throughout.
+            if state.composite_colors:
+                state.panel_saved = await state.composite_colors.close()
+                state.composite_colors = None
+                if state.panel_saved is None and original:
+                    state.panel_saved = await use_original_colors(original)
+                    note_display_change(state.panel_saved)
+            await set_composite_force(True)
+            await asyncio.sleep(COMPOSITE_SETTLE_SEC)
+            state.hdr_shader = await hdr_shader(hdr)
+        if method == "pw":
+            log.warning("PipeWire capture without copies failed to start, falling back to GStreamer")
+            state.zerocopy = False
+            video, feeder, writer, audio, mic = await start_capture(
+                method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
+        elif not hdr:
+            log.warning("KMS capture without copies failed to start, falling back to ffmpeg")
+            state.zerocopy = False
+            video, feeder, writer, audio, mic = await start_capture(
+                method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
+        elif from_planes:
+            log.warning("HDR capture from the planes failed to start, falling back to the composited screen")
+            try:
+                video, feeder, writer, audio, mic = await start_capture(
+                    method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
+            except RuntimeError:
+                if state.keeping:
+                    raise
+        if video is None and state.zerocopy and not await hdr_filters_work():
+            state.zerocopy = False  # on to the SDR path below
+        if video is None and state.zerocopy:
+            log.warning("HDR capture without copies failed to start, falling back to ffmpeg")
+            state.zerocopy = False
+            state.size, state.kbps = size, kbps = limit_size(screen, False)
+            order = await rgb10_order()
+            state.hdr_rgb10 = bool(order)
+            state.hdr_shader = await hdr_shader(hdr, swap_rb=order == "swapped")
+            try:
+                video, feeder, writer, audio, mic = await start_capture(
+                    method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
+            except RuntimeError:
+                pass
+        if video is None and state.hdr_rgb10:
+            # Real KMS frames may not take the 10-bit path; NV12 is the tried one.
+            # Not tried again until the panel's retry button (retry_rgb10) or a
+            # plugin reload, so later recordings do not wait for the same failure.
+            log.warning("10-bit HDR capture failed to start, falling back to NV12")
+            state.hdr_rgb10 = False
+            _rgb10_order = ""
+            state.hdr_shader = await hdr_shader(hdr)
+            try:
+                video, feeder, writer, audio, mic = await start_capture(
+                    method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
+            except RuntimeError:
+                pass
+        if video is None:
+            # Keep recording even if the HDR conversion cannot start on this system.
+            log.warning("HDR capture failed to start, falling back to the SDR path")
+            hdr = state.hdr = ""
+            video, feeder, writer, audio, mic = await start_capture(method, work_dir, sink, source, kbps, size,
+                                                            state.prefs["mic_mono"], hdr, fps)
+    state.video, state.feeder, state.writer, state.audio, state.mic = video, feeder, writer, audio, mic
+    state.method, state.mic_recorded = method, bool(source)
+    return source
+
+
+async def undo_display():
+    """The screen as it was before open_capture."""
+    if state.composite_colors:
+        state.panel_saved = await state.composite_colors.close()
+        state.composite_colors = None
+    if state.display_changed:
+        await restore_display(state.panel_saved)
+        state.display_changed, state.panel_saved = False, None
+
+
+def capture_words():
+    """How it is recorded, for the log (LOG_RECORDING_RE)."""
+    return "{} {}x{} {} fps {} kbps{}{}{}".format(
+        state.method, *state.size, state.fps, state.kbps, f" {state.hdr}" if state.hdr else "",
+        " without copies" if state.zerocopy else "", " from the planes" if state.planes else "")
+
+
+async def save_folder():
+    """output_dir(), which is there then; RuntimeError when it cannot be."""
+    folder = output_dir()
+    if state.prefs.get("output_dir"):
+        # Never create a chosen folder: a missing card would put the
+        # recording on the internal drive under its mount point. A
+        # card or drive game mode did not mount is mounted first.
+        # Its mount can outlast a pulled-out drive for a moment.
+        if (not os.path.isdir(folder) or drive_gone(folder)) and not await mount_save_folder(folder):
+            raise RuntimeError(OUTPUT_MISSING)
+    else:
+        # Made by the user, who owns it: root makes nothing in their folders.
+        code, output = await run_user(["mkdir", "-p", "--", folder])
+        if code != 0:
+            raise RuntimeError(f"could not make {folder}: {output.strip()}")
+    return folder
+
+
 async def start_recording(method=None):
     async with state.lock:
         if state.status != "idle":
@@ -4237,30 +4568,13 @@ async def start_recording(method=None):
         state.error_detail = ""
         publish()
         method = method or state.prefs["method"]
-        display_changed = False
-        panel_saved = None
-        hdr = ""
-        fps = FRAMERATE
         work_dir = ""
         # The folder the capture folder goes in, once it is known to be there.
         parent = ""
         try:
-            fps = state.prefs["fps"]
+            await end_replay()  # it goes on once this is saved (keep_replay)
             screen = await display_size()
-            target = output_dir()
-            if state.prefs.get("output_dir"):
-                # Never create a chosen folder: a missing card would put the
-                # recording on the internal drive under its mount point. A
-                # card or drive game mode did not mount is mounted first.
-                # Its mount can outlast a pulled-out drive for a moment.
-                if (not os.path.isdir(target) or drive_gone(target)) and not await mount_save_folder(target):
-                    raise RuntimeError(OUTPUT_MISSING)
-            else:
-                # Made by the user, who owns it: root makes nothing in their folders.
-                code, output = await run_user(["mkdir", "-p", "--", target])
-                if code != 0:
-                    raise RuntimeError(f"could not make {target}: {output.strip()}")
-            parent = target
+            parent = target = await save_folder()
             work_dir = os.path.join(target, time.strftime(".rec-%Y%m%d-%H%M%S"))
             # Not -p: one already there (or a link in its place) is not used.
             code, output = await run_user(["mkdir", "--", work_dir])
@@ -4270,150 +4584,14 @@ async def start_recording(method=None):
             if on_removable(work_dir):
                 # The folder itself first: without it nothing is found again.
                 await asyncio.to_thread(sync_capture, work_dir)
-            # Only an external display: a built-in panel may report HDR output while
-            # its buffer holds SDR (HDR_OUTPUT_PROP), so there only HDR games go to PQ.
-            output_hdr = external_display() and await read_root_prop(HDR_OUTPUT_PROP) == "1"
-            # KMS switches to the HDR path; for PipeWire gamescope already sends SDR.
-            # hdr is "" for SDR, otherwise how the picture becomes SDR.
-            hdr = ""
-            app_hdr = await read_root_prop(HDR_APP_PROP) == "1"
-            if method != "kms":
-                hdr = "gamescope" if app_hdr else ""
-            elif output_hdr:
-                hdr = "external" if app_hdr else "external_sdr"
-            elif app_hdr:
-                hdr = hdr_mode()
-            state.zerocopy = zerocopy_wanted() and await zerocopy_supported()
-            if not zerocopy_wanted():
-                log.info("capture without copies is turned off (%s)", ZEROCOPY_OFF_MARK)
-            state.planes = method == "kms" and state.zerocopy
-            card = display_devices()[0] if state.planes else ""
-            if card in _planes_unreadable:
-                # Where a start that fails so falls back to: ffmpeg for SDR.
-                log.warning("KMS capture from the planes skipped, as it failed before: %s", _planes_unreadable[card])
-                state.planes = False
-                state.zerocopy = bool(hdr)
-            if method == "kms" and hdr and not state.zerocopy and not await hdr_filters_work():
-                log.warning("HDR capture through ffmpeg cannot start here, recording the SDR path")
-                hdr = ""
-            # ffmpeg's KMS HDR filters record the screen's own size.
-            size, kbps = limit_size(screen, method != "kms" or state.zerocopy or not hdr)
-            if method == "kms":
-                # Said before it is done. Without composition forced here too: for a
-                # picture it cannot read, zerocopy.py forces it.
-                note_display_change(None)
-                display_changed = True
-                if not state.planes:
-                    await set_composite_force(True)
-                # Nothing is changed where neither setting applies (unknown vibrancy
-                # label set and no mura correction).
-                original = original_color_props(output_hdr)
-                if state.planes and state.prefs["original_colors"] == "auto":
-                    state.composite_colors = CompositeColors(original)
-                elif state.prefs["original_colors"] != "off" and original:
-                    panel_saved = await use_original_colors(original)
-                    note_display_change(panel_saved)
-                await asyncio.sleep(COMPOSITE_SETTLE_SEC)
-            # zerocopy.py reads the buffer's own bits: no red and blue to swap back.
-            order = await rgb10_order() if hdr in HDR_SHADER_MODES and not state.zerocopy else ""
-            state.hdr_rgb10 = bool(order)
-            if state.planes:
-                state.plane_shaders = await plane_shaders(output_hdr)
-            else:
-                state.hdr_shader = await hdr_shader(hdr, swap_rb=order == "swapped")
-            # Shown on the card already while the start check runs.
-            state.kbps, state.size, state.fps, state.hdr = kbps, size, fps, hdr
-            sink = await default_sink()
-            source = ""
-            if state.prefs["mic"]:
-                source = await default_source()
-                if not source:
-                    log.warning("microphone enabled but no input device found")
-            try:
-                video, feeder, writer, audio, mic = await start_capture(method, work_dir, sink, source, kbps, size,
-                                                                state.prefs["mic_mono"], hdr, fps)
-            except RuntimeError:
-                if not (state.zerocopy or (hdr and method == "kms")):
-                    raise
-                video = None
-                from_planes, state.planes = state.planes, False
-                told = next((line for line in state.capture_log.tail().splitlines()
-                             if any(words in line for words in PLANES_DRIVER_ERRORS)), None)
-                if from_planes and told:
-                    _planes_unreadable[card] = told
-                if from_planes:
-                    # The composited screen instead, with its colors set throughout.
-                    if state.composite_colors:
-                        panel_saved = await state.composite_colors.close()
-                        state.composite_colors = None
-                        if panel_saved is None and original:
-                            panel_saved = await use_original_colors(original)
-                            note_display_change(panel_saved)
-                    await set_composite_force(True)
-                    await asyncio.sleep(COMPOSITE_SETTLE_SEC)
-                    state.hdr_shader = await hdr_shader(hdr)
-                if method == "pw":
-                    log.warning("PipeWire capture without copies failed to start, falling back to GStreamer")
-                    state.zerocopy = False
-                    video, feeder, writer, audio, mic = await start_capture(
-                        method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
-                elif not hdr:
-                    log.warning("KMS capture without copies failed to start, falling back to ffmpeg")
-                    state.zerocopy = False
-                    video, feeder, writer, audio, mic = await start_capture(
-                        method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
-                elif from_planes:
-                    log.warning("HDR capture from the planes failed to start, falling back to the composited screen")
-                    try:
-                        video, feeder, writer, audio, mic = await start_capture(
-                            method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
-                    except RuntimeError:
-                        pass
-                if video is None and state.zerocopy and not await hdr_filters_work():
-                    state.zerocopy = False  # on to the SDR path below
-                if video is None and state.zerocopy:
-                    log.warning("HDR capture without copies failed to start, falling back to ffmpeg")
-                    state.zerocopy = False
-                    state.size, state.kbps = size, kbps = limit_size(screen, False)
-                    order = await rgb10_order()
-                    state.hdr_rgb10 = bool(order)
-                    state.hdr_shader = await hdr_shader(hdr, swap_rb=order == "swapped")
-                    try:
-                        video, feeder, writer, audio, mic = await start_capture(
-                            method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
-                    except RuntimeError:
-                        pass
-                if video is None and state.hdr_rgb10:
-                    # Real KMS frames may not take the 10-bit path; NV12 is the tried one.
-                    # Not tried again until the panel's retry button (retry_rgb10) or a
-                    # plugin reload, so later recordings do not wait for the same failure.
-                    global _rgb10_order
-                    log.warning("10-bit HDR capture failed to start, falling back to NV12")
-                    state.hdr_rgb10 = False
-                    _rgb10_order = ""
-                    state.hdr_shader = await hdr_shader(hdr)
-                    try:
-                        video, feeder, writer, audio, mic = await start_capture(
-                            method, work_dir, sink, source, kbps, size, state.prefs["mic_mono"], hdr, fps)
-                    except RuntimeError:
-                        pass
-                if video is None:
-                    # Keep recording even if the HDR conversion cannot start on this system.
-                    log.warning("HDR capture failed to start, falling back to the SDR path")
-                    hdr = state.hdr = ""
-                    video, feeder, writer, audio, mic = await start_capture(method, work_dir, sink, source, kbps, size,
-                                                                    state.prefs["mic_mono"], hdr, fps)
+            source = await open_capture(method, work_dir, screen)
         except Exception as error:
             log.exception("start failed")
             # A card or USB drive pulled out between the check above and the
             # capture's first files: its mount goes, and the capture folder with
             # it. Told as the missing drive it is, not as the file error it gave.
             pulled = bool(parent) and on_removable(parent) and drive_gone(parent)
-            if state.composite_colors:
-                panel_saved = await state.composite_colors.close()
-                state.composite_colors = None
-            if display_changed:
-                await restore_display(panel_saved)
+            await undo_display()
             if work_dir:
                 await asyncio.to_thread(remove_user_paths, [work_dir], True)
             if str(error) == KMS_NO_FRAMES:
@@ -4425,28 +4603,22 @@ async def start_recording(method=None):
             state.status = "idle"
             publish()
             return
-        state.video, state.feeder, state.writer, state.audio, state.mic = video, feeder, writer, audio, mic
-        state.mic_mode = state.prefs["mic_mode"]
-        state.work_dir, state.method, state.kbps, state.size = work_dir, method, kbps, size
+        state.mic_mode, state.work_dir = state.prefs["mic_mode"], work_dir
         state.write_through = on_removable(work_dir)
-        state.panel_saved = panel_saved
-        state.hdr = hdr
-        state.fps = fps
-        if method == "kms" and not hdr and not state.zerocopy:
+        if method == "kms" and not state.hdr and not state.zerocopy:
             code, output = await run_user(["touch", "--", os.path.join(work_dir, FULL_RANGE_MARK)])
             if code != 0:
                 log.error("could not mark the capture as full range: %s", output.strip())
         if method == "kms" or capture_started():
             await asyncio.to_thread(write_starts, work_dir)
-            state.starts_written = True
         state.status = "recording"
         state.monitor = asyncio.create_task(monitor_capture())
         state.sleep_watch = asyncio.create_task(watch_sleep())
         publish()
-        if state.prefs["mic"] and mic is None:
+        if state.prefs["mic"] and not source:
             fail("mic_missing")
-        log.info("recording: %s %sx%s %s fps %s kbps%s%s", method, size[0], size[1], fps, kbps, f" {hdr}" if hdr else "",
-                 (" without copies" if state.zerocopy else "") + (" from the planes" if state.planes else ""))
+        log.info("recording: %s", capture_words())
+        await note_fallback()
 
 
 # A capture on a card or USB drive is written through this often. The kernel
@@ -4536,10 +4708,43 @@ async def watch_sleep():
                 await process.wait()
 
 
+def sound_stopped(process, capture):
+    """Whether a sound is no longer recorded: its process ended, or where zerocopy.py
+    records it (no process), it said that it did."""
+    return process.returncode is not None if process else capture is not None and capture.ended
+
+
+def mic_switchable():
+    """Whether the microphone can be turned on or off as it records: where zerocopy.py
+    records it, and until it fails. The replay's as well."""
+    recording = state.status == "recording" and not state.compare_step or replay_state() == "on"
+    return (recording and not state.mic_lost
+            and state.capture_log is not None and bool(state.capture_log.parts))
+
+
+async def switch_mic(enabled):
+    """Turn it on or off in the recording, or the replay, which keeps what it has; whether
+    that was asked of zerocopy.py. A recording's file begins where it is first turned on,
+    which monitor_capture notes (write_starts)."""
+    source = await default_source() if enabled else ""
+    if not mic_switchable():  # it may have ended meanwhile
+        return False
+    if enabled and not source:
+        fail("mic_missing")
+        return False
+    try:
+        await ask_zerocopy(state.video, mic=mic_to(state.work_dir, source) if enabled else None)
+    except ConnectionError:
+        return False
+    state.mic_recorded = enabled
+    log.info("microphone turned %s", "on" if enabled else "off")
+    return True
+
+
 async def monitor_capture():
     """Save what exists if the capture dies, for example when gamescope restarts.
 
-    A sound process that stops does not end the recording, but is reported. A
+    A sound that stops (sound_stopped) does not end the recording, but is reported. A
     sleep ends it: the video's clock stands still meanwhile, the sound's does not.
     """
     ticks = 0
@@ -4552,10 +4757,11 @@ async def monitor_capture():
                 and (state.sync_task is None or state.sync_task.done())):
             # In a thread, not awaited: a slow drive must not hold up the watch.
             state.sync_task = asyncio.create_task(asyncio.to_thread(sync_capture, state.work_dir))
-        if not state.starts_written and state.work_dir and capture_started():
-            # PipeWire's first picture came only now. For a recovered capture too.
+        if state.work_dir and starts_changed():
+            # PipeWire's first picture came only now, or a microphone was turned on. For
+            # a recovered capture too.
             await asyncio.to_thread(write_starts, state.work_dir)
-            state.starts_written = True
+        await note_fallback()  # zerocopy.py may go over to the composited screen
         # The save folder's card or drive was pulled out: nothing more can be
         # written, and nothing can be saved until it is back.
         if state.work_dir and drive_gone(state.work_dir):
@@ -4564,8 +4770,8 @@ async def monitor_capture():
         if slept_while_recording():
             await finish_recording("slept")
             return
-        audio_stopped = state.audio is not None and state.audio.returncode is not None and not state.audio_lost
-        mic_stopped = state.mic is not None and state.mic.returncode is not None and not state.mic_lost
+        audio_stopped = sound_stopped(state.audio, state.audio_log) and not state.audio_lost
+        mic_stopped = sound_stopped(state.mic, state.mic_log) and not state.mic_lost
         if audio_stopped or mic_stopped:
             # A pulled-out drive ends the sound first, its device going a moment
             # later (34 ms on Deck): look again before telling of the sound.
@@ -4580,7 +4786,7 @@ async def monitor_capture():
                 log.warning("sound stopped: %s", state.audio_log.tail() if state.audio_log else "")
                 fail("audio_stopped")
             if mic_stopped:
-                state.mic_lost = True
+                state.mic_lost, state.mic_recorded = True, False
                 log.warning("microphone stopped: %s", state.mic_log.tail() if state.mic_log else "")
                 fail("mic_stopped")
         feeder_gone = state.feeder is not None and state.feeder.returncode is not None
@@ -4621,10 +4827,7 @@ async def finish_recording(error=""):
                 state.ended += 1
                 publish()
         finally:
-            if state.composite_colors:
-                state.panel_saved = await state.composite_colors.close()
-            if method == "kms":
-                await restore_display(state.panel_saved)
+            await undo_display()
         await capture_log.drained()
         detail = capture_log.last_line() if error and error != "slept" else ""
         if error:
@@ -4642,7 +4845,7 @@ async def finish_recording(error=""):
             fail("drive_removed", work_dir)
         else:
             try:
-                if not state.starts_written and capture_started():
+                if starts_changed():
                     await asyncio.to_thread(write_starts, work_dir)
                 length = capture_log.frames / state.fps if slept and capture_log.frames else None
                 output = await mux_recording(work_dir, method, state.mic_mode, length=length)
@@ -4656,17 +4859,18 @@ async def finish_recording(error=""):
                 fail_save(mux_error, work_dir)
         if state.sleep_watch is not None and state.sleep_watch is not asyncio.current_task():
             state.sleep_watch.cancel()  # saved: a sleep may come
+        await note_fallback(ended=True)
         state.reset_capture()
         refresh_latest()
         state.status = "idle"
         publish()
 
 
-def fail_save(error, work_dir):
-    """Tell that a capture could not be saved; returns the error's code. With its
-    drive pulled out meanwhile, it is saved once that is back, as one pulled out
-    while recording (notice_save_folder_back)."""
-    if drive_gone(work_dir):
+def fail_save(error, work_dir, into=None):
+    """Tell that a capture could not be saved (into: mux_recording's); returns the
+    error's code. With its drive pulled out meanwhile, it is saved once that is back,
+    as one pulled out while recording (notice_save_folder_back)."""
+    if drive_gone(into or work_dir):
         state.output_present = False
         fail("drive_removed", work_dir)
         return "drive_removed"
@@ -4708,6 +4912,29 @@ async def video_start(path):
         return 0.0
 
 
+async def video_length(path, timeout=10):
+    """A captured video's length in seconds, from its first frame to its last one's
+    end; None when ffprobe cannot tell. A capture cut short (a crash, a drive pulled
+    out) does not say, and its packets are read through."""
+    # quiet: what it says of a file cut short would be in the middle of the JSON.
+    probe = ["ffprobe", "-v", "quiet", "-select_streams", "v:0", "-of", "json", "-show_entries"]
+    try:
+        code, output = await run_user([*probe, "stream=start_time:stream_tags=DURATION", path], timeout)
+        stream = json.loads(output)["streams"][0]
+        if "DURATION" in stream.get("tags", {}):
+            hours, minutes, seconds = stream["tags"]["DURATION"].split(":")
+            length = int(hours) * 3600 + int(minutes) * 60 + float(seconds) - float(stream.get("start_time", 0))
+        else:
+            code, output = await run_user([*probe, "packet=pts_time,duration_time", path], timeout)
+            times = [(float(packet["pts_time"]), float(packet.get("duration_time", 0)))
+                     for packet in json.loads(output)["packets"] if "pts_time" in packet]
+            length = max(at + lasts for at, lasts in times) - min(times)[0]
+    except (KeyError, IndexError, ValueError, TypeError):
+        log.warning("the captured video's length is not known: %s", output.strip()[-200:])
+        return None
+    return length if length > 0 else None
+
+
 def capture_started():
     """Whether the video capture has said when it started (write_starts). KMS has
     once recording; PipeWire without copies may wait for a first picture, and the
@@ -4715,10 +4942,19 @@ def capture_started():
     return state.capture_log is not None and state.capture_log.start is not None
 
 
-def write_starts(work_dir):
-    """STARTS_FILE: the real time each capture's input started at, as far as said."""
+def capture_starts():
+    """The real time each capture's input started at, as far as said."""
     logs = {"video": state.capture_log, "audio": state.audio_log, "mic": state.mic_log}
-    starts = {name: capture.start for name, capture in logs.items() if capture and capture.start is not None}
+    return {name: capture.start for name, capture in logs.items() if capture and capture.start is not None}
+
+
+def starts_changed():
+    return capture_started() and capture_starts() != state.starts_written
+
+
+def write_starts(work_dir):
+    """STARTS_FILE: capture_starts."""
+    starts = state.starts_written = capture_starts()
     if "video" not in starts:
         log.warning("no start time from the video capture, sound lined up by the file starts")
         return
@@ -4752,17 +4988,20 @@ def track_offset(video_from, video_real, sound_real, kms):
 SAVE_PART = "saved.mp4"
 
 
-async def mux_recording(work_dir, method, mic_mode="mix", stamp=None, repair=False, length=None):
+async def mux_recording(work_dir, method, mic_mode="mix", stamp=None, repair=False, length=None, into=None, suffix=""):
     """repair: for a recovered capture, encode the audio again (mux_cmd) when
-    some of it is broken; copied as it is otherwise. length: as mux_cmd's."""
+    some of it is broken; copied as it is otherwise. length: as mux_cmd's, by
+    default the captured video's. into: the recording's folder, by default the
+    one work_dir is in, so that a recovered capture stays where it was recorded.
+    suffix: after the method in the recording's name."""
     video = os.path.join(work_dir, "video.mkv")
     audio = os.path.join(work_dir, "audio.mka")
     mic = os.path.join(work_dir, "mic.mka")
     if not file_has_data(video):
         raise RuntimeError("no video was captured")
     stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
-    # Next to the capture folder, so a recovered capture stays where it was recorded.
-    output = os.path.join(os.path.dirname(work_dir), f"Recording_{stamp}_{method}.mp4")
+    name = f"Recording_{stamp}_{method}{suffix}.mp4"
+    output = os.path.join(into or os.path.dirname(work_dir), name)
     with_audio = audio if file_has_data(audio) else None
     with_mic = mic if file_has_data(mic) else None
     full_range = os.path.exists(os.path.join(work_dir, FULL_RANGE_MARK))
@@ -4780,24 +5019,32 @@ async def mux_recording(work_dir, method, mic_mode="mix", stamp=None, repair=Fal
         log.info("sound lined up with the video: %s (%s)", ", ".join(f"{offset:+.3f} s" for offset in offsets),
                  "start times" if "video" in starts else "file starts")
     timeout = save_timeout(*filter(None, (video, with_audio, with_mic)))
+    if length is None and (with_audio or with_mic):
+        length = await video_length(video, timeout)
     removable = on_removable(output)
     # Made in the capture folder: cut short (a full drive, one pulled out), it is not
     # left among the recordings, where it would not play.
-    made = part = os.path.join(work_dir, SAVE_PART)
+    part = os.path.join(work_dir, SAVE_PART)
+    made = [part]
     command = mux_cmd(video, with_audio, part, with_mic, mic_mode, full_range, repair, offsets, length)
     try:
         await save_step(command, timeout, "ffmpeg")
+        if into and not same_device(part, into):
+            # Copied over under a hidden name first, as mv would write the recording itself.
+            part = os.path.join(into, f".{name}.part")
+            made.append(part)
+            await save_step(["dd", f"if={made[0]}", f"of={part}", f"bs={COPY_BLOCK}", "status=none"], timeout, "dd")
         if removable:
             # On the drive itself before its capture is deleted and it is told as saved:
             # pulled out 9 s after, a USB stick had none of it (2026-12-15).
             await save_step(["sync", "--", part], timeout, "sync")
         await save_step(["mv", "-f", "-T", "--", part, output], timeout, "mv")
-        made = output
+        made[-1] = output
         if removable:
             await save_step(["sync", "--", os.path.dirname(output)], timeout, "sync")
     except Exception:
         # The capture is left, to save again; what was made of it takes its room.
-        await asyncio.to_thread(remove_user_paths, [made])
+        await asyncio.to_thread(remove_user_paths, made)
         raise
     await asyncio.to_thread(remove_user_paths, [work_dir], True)
     if removable:
@@ -4841,8 +5088,9 @@ async def run_comparison(seconds=COMPARE_SECONDS):
 
 async def recover_leftovers():
     """Save capture folders left by a crash, so the recording is not lost."""
-    # The default folder too, in case the save folder changed since the crash.
-    folders = list(dict.fromkeys((output_dir(), OUTPUT_DIR)))
+    # The default folder too, in case the save folder changed since the crash. The
+    # replay's clips wait in REPLAY_DIR for the save folder.
+    folders = list(dict.fromkeys((output_dir(), OUTPUT_DIR, REPLAY_DIR)))
     found = []
     for folder in folders:
         try:
@@ -4859,20 +5107,25 @@ async def recover_leftovers():
         try:
             for name, folder in found:
                 work_dir = os.path.join(folder, name)
+                into = None
+                if folder == REPLAY_DIR and (work_dir in state.replay_saves or save_folder_gone()):
+                    continue
                 if not file_has_data(os.path.join(work_dir, "video.mkv")):
                     # Empty, not only unreadable because its drive was pulled out meanwhile.
                     if not drive_gone(folder):
                         await asyncio.to_thread(remove_user_paths, [work_dir], True)
                     continue
                 try:
+                    if folder == REPLAY_DIR:
+                        into = await save_folder()
                     state.last_file = await mux_recording(
-                        work_dir, "recovered", state.prefs["mic_mode"], name[len(".rec-"):], repair=True)
+                        work_dir, "recovered", state.prefs["mic_mode"], name[len(".rec-"):], repair=True, into=into)
                     state.finished += 1
                     state.recover_failed.discard(work_dir)
                     log.info("recovered %s", state.last_file)
                 except Exception as error:
                     log.exception("could not recover %s", work_dir)
-                    if fail_save(error, work_dir) == "save_failed":
+                    if fail_save(error, work_dir, into) == "save_failed":
                         state.recover_failed.add(work_dir)
         finally:
             refresh_latest()
@@ -4903,23 +5156,25 @@ LEFTOVER_NAME_RE = re.compile(r"^\.rec-[0-9A-Za-z_.-]+$")
 
 
 def leftover_captures():
-    """Captures in the save folder still to be saved (recover_leftovers), for
-    the list, as the recordings they will become; not the one recording now.
-    Each is "recovering", "waiting" (recovery runs only while idle) or "failed"
-    (it could not be saved; the list offers to delete it)."""
-    folder = output_dir()
-    current = os.path.basename(state.work_dir or "")
-    try:
-        names = sorted(os.listdir(folder), reverse=True)
-    except OSError:
-        return []
-    found = []
-    for name in names:
-        work_dir = os.path.join(folder, name)
-        if not LEFTOVER_NAME_RE.match(name) or name == current or not file_has_data(os.path.join(work_dir, "video.mkv")):
+    """Captures in the save folder still to be saved (recover_leftovers), and the
+    replay's clips that are to go there, for the list, as the recordings they will
+    become; not those being made now. Each is "recovering", "waiting" (recovery runs
+    only while idle, and with the save folder there) or "failed" (it could not be
+    saved; the list offers to delete it)."""
+    names = []
+    for folder in (output_dir(), REPLAY_DIR):
+        try:
+            names += [(name, folder) for name in os.listdir(folder)]
+        except OSError:
             continue
-        status = ("failed" if work_dir in state.recover_failed
-                  else "recovering" if state.status in ("idle", "saving") else "waiting")
+    found = []
+    for name, folder in sorted(names, reverse=True):
+        work_dir = os.path.join(folder, name)
+        if (not LEFTOVER_NAME_RE.match(name) or work_dir == state.work_dir or work_dir in state.replay_saves
+                or not file_has_data(os.path.join(work_dir, "video.mkv"))):
+            continue
+        waits = state.status not in ("idle", "saving") or (folder == REPLAY_DIR and save_folder_gone())
+        status = "failed" if work_dir in state.recover_failed else "waiting" if waits else "recovering"
         found.append({"name": f"Recording_{name[len('.rec-'):]}_recovered.mp4", "folder": name, "status": status})
     return found
 
@@ -4928,8 +5183,9 @@ def delete_leftover(name):
     """Delete a capture the list shows as failed to recover; False otherwise."""
     if not isinstance(name, str) or not LEFTOVER_NAME_RE.match(name):
         return False
-    work_dir = os.path.join(output_dir(), name)
-    if work_dir not in state.recover_failed or not os.path.lexists(work_dir):
+    work_dir = next((path for path in (os.path.join(folder, name) for folder in (output_dir(), REPLAY_DIR))
+                     if path in state.recover_failed), "")
+    if not os.path.lexists(work_dir):
         return False
     remove_user_paths([work_dir], tree=True)
     state.recover_failed.discard(work_dir)
@@ -4958,6 +5214,444 @@ async def stop_recording():
     if state.compare_step:
         state.compare_cancel = True
     await finish_recording()
+
+
+# ---- The instant replay: the last seconds, kept by zerocopy.Replay and saved when asked ----
+
+REPLAY_SECONDS = tuple(range(30, 301, 30))
+REPLAY_STORES = ("memory", "auto", "ssd")
+# Where the last seconds are kept on the SSD, and a clip's capture folder is until it is a
+# recording: on the internal drive whatever the save folder is, so that a card or USB
+# drive is written once (mux_recording), and is not needed until then.
+REPLAY_DIR = os.path.join(USER_HOME, ".cache", "decky-screen-recorder", "replay")
+REPLAY_FOLDERS = {"memory": "/dev/shm", "ssd": REPLAY_DIR}
+# What memory is right for, and the most it is given: the oldest go first above that. A
+# heavy game (Cyberpunk 2077) leaves some 3.1 to 3.5 GB of 11.8 (2026-12-15).
+REPLAY_MEMORY_GOOD = 256 * 10 ** 6
+REPLAY_MEMORY_LIMIT = 512 * 10 ** 6
+# With less than this left to others, "auto" keeps on the SSD from then on.
+REPLAY_MEMORY_SPARE = 10 ** 9
+# The SSD has to have this much besides twice the replay: a clip is written beside it.
+REPLAY_SSD_SPARE = 2 * 10 ** 9
+REPLAY_SAVES = 2  # the clip being saved, and one more after it
+REPLAY_APART_SEC = 1  # a clip begins where the one before it ended: no shorter ones
+# The settings it is recorded with: it begins anew when one changes (replay_over).
+REPLAY_SETTINGS = ("method", "quality", "custom_mbps", "fps", "max_height", "audio_codec", "audio_kbps", "mic_mono",
+                   "hdr_peak", "hdr_paper_white", "replay_seconds", "replay_store")
+REPLAY_SETTLE_SEC = 1  # for more changes to come
+REPLAY_SCREEN_SEC = 2  # for another display's size to be known
+REPLAY_WAKE_SEC = 3    # for the display to be back after a sleep
+# Ended by itself or not started, it is tried again once after this, unless it had
+# failed within the time after that already.
+REPLAY_RETRY_SEC = 3
+REPLAY_STEADY_SEC = 60
+# The apps with a window that can be shown, as gamescope lists them: Steam, and a game
+# from its first window on, also while Steam's menu is over it.
+APPS_PROP = "GAMESCOPE_FOCUSABLE_APPS"
+STEAM_APP = 769
+# A game that opens another window, or a launcher that gives way to its game, has none
+# for a moment: what is kept stays until none has come within this.
+GAME_GONE_SEC = 5
+
+
+def clips_wait():
+    """Whether a clip is there that is not a recording yet (write_replay)."""
+    try:
+        return any(name.startswith(".rec-") and file_has_data(os.path.join(REPLAY_DIR, name, "video.mkv"))
+                   for name in os.listdir(REPLAY_DIR))
+    except OSError:
+        return False
+
+
+def replay_need(size):
+    """Bytes the replay takes, at the bit rates set, for a video of this size."""
+    prefs = state.prefs
+    kbps = bitrate_for(prefs["quality"], size[1], prefs["custom_mbps"]) + prefs["audio_kbps"] * (1 + prefs["mic"])
+    return prefs["replay_seconds"] * kbps * 125
+
+
+def replay_places(need, room, available):
+    """({store: how it suits a replay of need bytes}, the place "auto" takes), with room
+    bytes free on the SSD and available of memory: "good", "caution" (a heavy game may
+    be short of memory), "bad" (not all of it fits), or "possible" (the SSD is written to
+    all the time, though memory would do)."""
+    memory = "good" if need <= REPLAY_MEMORY_GOOD else "caution" if need <= REPLAY_MEMORY_LIMIT else "bad"
+    ssd = "bad" if room < replay_room(need) else "possible" if memory == "good" else "good"
+    place = "memory" if ssd == "bad" or (memory == "good" and available - need >= REPLAY_MEMORY_SPARE) else "ssd"
+    return {"memory": memory, "ssd": ssd, "auto": memory if place == "memory" else "good"}, place
+
+
+def replay_room(need):
+    return need * 2 + REPLAY_SSD_SPARE
+
+
+def ssd_room():
+    try:
+        return shutil.disk_usage(USER_HOME).free
+    except OSError:
+        return 0
+
+
+def memory_available():
+    """Bytes a program could still take, as the kernel estimates them."""
+    with open("/proc/meminfo", encoding="ascii") as file:
+        return next(int(line.split()[1]) * 1024 for line in file if line.startswith("MemAvailable:"))
+
+
+def replay_limit(place, need):
+    """zerocopy.Replay's limit: a scene can take half as much again as the bit rate set."""
+    return REPLAY_MEMORY_LIMIT if place == "memory" else need * 2
+
+
+def replay_settings():
+    return [state.prefs[name] for name in REPLAY_SETTINGS] + [state.prefs["original_colors"] == "off"]
+
+
+def replay_state():
+    """"off", "waiting" for a game, "on", "starting" (or about to begin anew), or
+    "paused" for a recording."""
+    if not state.replay_wanted:
+        return "off"
+    if state.keeping is None and not state.game:
+        return "waiting"
+    if state.keeping is None and (state.status != "idle" or state.compare_step):
+        return "paused"
+    return "on" if state.keeping and state.video is not None else "starting"
+
+
+def settings_open():
+    """Whether what recordings are made with can be changed: not while one is made, nor
+    while the replay holds a game's last moments, which a change would clear."""
+    return state.status == "idle" and replay_state() not in ("on", "starting")
+
+
+def replay_view():
+    """What the panel shows of it."""
+    size = recording_size(state.screen, state.prefs["max_height"])
+    need, room = replay_need(size), ssd_room()
+    if state.keeping and state.keeping["place"] == "ssd":
+        room += need  # what it takes now
+    suits, place = replay_places(need, room, memory_available())
+    if state.keeping and state.prefs["replay_store"] == "auto":
+        place = state.keeping["place"]
+    return {
+        "state": replay_state(),
+        "saving": bool(state.replay_saves),
+        "seconds": list(REPLAY_SECONDS),
+        "size": list(size),
+        "bytes": need,
+        "suits": suits,
+        "auto_place": place,
+        # How much of it memory holds, what the SSD has to have free, and what an hour writes there.
+        "memory_seconds": min(state.prefs["replay_seconds"],
+                              int(state.prefs["replay_seconds"] * REPLAY_MEMORY_LIMIT / need)),
+        "ssd_room": replay_room(need),
+        "ssd_hour": need * 3600 // state.prefs["replay_seconds"],
+    }
+
+
+def choose_keeping(screen):
+    """state.keeping for a replay that starts now."""
+    need, store = replay_need(recording_size(screen, state.prefs["max_height"])), state.prefs["replay_store"]
+    suits, place = replay_places(need, ssd_room(), memory_available())
+    if store != "auto":
+        place = store
+    if place == "ssd" and suits["ssd"] == "bad":
+        raise RuntimeError(f"No space left on device: the replay needs {replay_room(need) / 10 ** 9:.1f} GB free")
+    return {"seconds": state.prefs["replay_seconds"], "bytes": replay_limit(place, need), "place": place,
+            "settings": replay_settings(), "external": external_display()}
+
+
+async def start_replay():
+    """Start the replay's capture; None, or why it did not start. Also None where it has
+    to wait for a game or a recording. The save folder is not asked for before a clip
+    is saved."""
+    async with state.lock:
+        if not state.replay_wanted or not state.game or state.status != "idle" or state.compare_step:
+            return None
+        state.reset_capture()
+        try:
+            state.screen = await display_size()
+            state.keeping = choose_keeping(state.screen)
+            source = await open_capture(state.prefs["method"], "", state.screen)
+        except Exception as error:
+            log.warning("replay did not start: %s", error)
+            await undo_display()
+            state.reset_capture()
+            return str(error) or type(error).__name__
+        log.info("replay: %s, the last %d s in %s", capture_words(), state.keeping["seconds"], state.keeping["place"])
+        if state.prefs["mic"] and not source and not state.replay_mic_told:
+            state.replay_mic_told = True
+            fail("mic_missing")
+        publish()
+        return None
+
+
+async def end_replay(error=""):
+    """End the replay's capture, if there is one, under state.lock: what it keeps is
+    gone, but for the clips asked for, which it writes first."""
+    if state.keeping is None:
+        return
+    capture_log = state.capture_log
+    if state.replay_asked:
+        await asyncio.wait(state.replay_asked, timeout=STOP_TIMEOUT_SEC)
+    try:
+        await stop_capture()
+    finally:
+        await undo_display()
+        await capture_log.drained()
+        if error:
+            log.warning("replay ended by itself: %s\n%s", error, capture_log.tail())
+        else:
+            log.info("replay ended")
+        state.reset_capture()
+        publish()
+
+
+async def ask_zerocopy(video, **command):
+    """One line for zerocopy.listen; ConnectionError when it is gone."""
+    video.stdin.write(json.dumps(command).encode() + b"\n")
+    await video.stdin.drain()
+
+
+async def replay_over():
+    """Look after the running replay: None while it goes on, else why it ended, or ""
+    when it is only to begin anew, without what was kept."""
+    keeping, video, settings = state.keeping, state.video, replay_settings()
+    if slept_while_recording():
+        # The video's clock stood still meanwhile, the sound's did not.
+        await replay_rest(REPLAY_WAKE_SEC)
+        return ""
+    if video.returncode is not None:
+        await state.capture_log.drained()
+        return state.capture_log.last_line() or f"the capture ended ({video.returncode})"
+    for sound in (state.audio_log, state.mic_log):
+        if sound.ended:
+            return sound.last_line() or "the sound ended"
+    if settings != keeping["settings"]:
+        await asyncio.sleep(REPLAY_SETTLE_SEC)
+        return "" if settings == replay_settings() else None
+    external = await asyncio.to_thread(external_display)
+    if external != keeping["external"]:
+        # It goes on on another display, in the first one's size: anew if that differs.
+        await asyncio.sleep(REPLAY_SCREEN_SEC)
+        state.screen = await display_size()
+        keeping["external"] = external
+        if state.keeping is keeping and recording_size(state.screen, state.prefs["max_height"]) != state.size:
+            return ""
+    if (keeping["place"] == "memory" and state.prefs["replay_store"] == "auto"
+            and memory_available() < REPLAY_MEMORY_SPARE):
+        need = replay_need(state.size)
+        if state.keeping is keeping and ssd_room() >= replay_room(need):
+            log.info("replay: little memory is left, kept on the SSD from here")
+            keeping.update(place="ssd", bytes=replay_limit("ssd", need))
+            try:
+                await ask_zerocopy(video, keep=REPLAY_FOLDERS["ssd"], bytes=keeping["bytes"])
+            except ConnectionError:
+                pass  # it has just ended, found next time
+    return None
+
+
+async def replay_rest(seconds=1):
+    """Wait, for less when it is turned off or the game ends."""
+    state.replay_wake.clear()
+    try:
+        await asyncio.wait_for(state.replay_wake.wait(), seconds)
+    except asyncio.TimeoutError:
+        pass
+
+
+def set_game(running):
+    if running != state.game:
+        log.info("a game is running" if running else "no game is running")
+        state.game = running
+        state.replay_wake.set()
+        publish()
+
+
+async def read_games(lines):
+    """set_game from xprop's lines, one at each change; that none is left counts only
+    after GAME_GONE_SEC."""
+    gone = None
+    try:
+        async for line in lines:
+            match = ROOT_PROP_RE.search(line.decode(errors="replace"))
+            running = bool(match) and any(int(app) not in (0, STEAM_APP) for app in match.group(1).split(","))
+            if gone is not None:
+                gone.cancel()
+                gone = None
+            if running:
+                set_game(True)
+            elif state.game:
+                gone = asyncio.get_running_loop().call_later(GAME_GONE_SEC, set_game, False)
+    finally:
+        if gone is not None:
+            gone.cancel()
+
+
+async def watch_games():
+    """state.game, while the replay is on (keep_replay ends this). Steam's end and start
+    are told as to watch_buttons."""
+    loop = asyncio.get_running_loop()
+    # Killed as the plugin ends, however it does (watch_sleep).
+    command = ["setpriv", "--pdeathsig", "KILL", "xprop", "-root", "-spy", APPS_PROP]
+    while True:
+        state.buttons_wake.clear()
+        steam = game_mode_steam()
+        if steam is None:
+            await state.buttons_wake.wait()
+            continue
+        process = reading = None
+        ended = loop.create_future()
+        loop.add_reader(steam, lambda ended=ended: ended.done() or ended.set_result(None))
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *as_user(command), env=clean_env(), stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            reading = asyncio.create_task(read_games(process.stdout))
+            await asyncio.wait((reading, ended), return_when=asyncio.FIRST_COMPLETED)
+        except OSError as error:
+            log.warning("cannot see whether a game runs: %s", error)
+        finally:
+            loop.remove_reader(steam)
+            os.close(steam)
+            if reading is not None:
+                reading.cancel()
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.wait()
+            set_game(False)
+        await asyncio.sleep(BUTTON_RETRY_SEC)  # xprop ended by itself, or Steam is ending
+
+
+async def keep_replay():
+    """Keeps the replay going while it is wanted, from set_replay on: starts it with a
+    game, again after a recording, a sleep or a change of what it is recorded with, and
+    once more after it failed; then it is turned off and told of. It ends with the game."""
+    failed = None
+    games = asyncio.create_task(watch_games())
+    try:
+        while state.replay_wanted or state.keeping:
+            if not state.replay_wanted or not state.game:
+                async with state.lock:
+                    await end_replay()
+                # Nothing is awaited between looking and clearing, or a change could be missed.
+                while state.replay_wanted and not state.game:
+                    state.replay_wake.clear()
+                    await state.replay_wake.wait()
+                continue
+            try:
+                if state.keeping is None:
+                    error = await start_replay()
+                else:
+                    error = await replay_over()
+                    if error is not None:
+                        async with state.lock:
+                            await end_replay(error)
+            except Exception as unforeseen:
+                log.exception("the replay's watch failed")
+                error = repr(unforeseen)
+                async with state.lock:
+                    await end_replay(error)
+            if error and failed is not None and time.monotonic() - failed < REPLAY_STEADY_SEC:
+                state.replay_wanted = state.prefs["replay"] = False
+                save_prefs()
+                fail("replay_stopped", error)
+            elif error:
+                failed = time.monotonic()
+                await replay_rest(REPLAY_RETRY_SEC)
+            elif error is None:
+                await replay_rest()
+    finally:
+        games.cancel()
+        await asyncio.gather(games, return_exceptions=True)
+    if state.replay_wanted:  # turned on again meanwhile: set_replay found this still going
+        state.replay_task = asyncio.create_task(keep_replay())
+
+
+def set_replay(wanted):
+    state.replay_wanted = wanted
+    state.replay_wake.set()
+    state.replay_mic_told = False
+    if wanted and (state.replay_task is None or state.replay_task.done()):
+        state.replay_task = asyncio.create_task(keep_replay())
+    publish()
+
+
+async def stop_replay():
+    """Turned off and ended, the clips asked for saved: for the plugin's end."""
+    set_replay(False)
+    await asyncio.gather(*filter(None, (state.replay_task, *state.replay_saves.values())), return_exceptions=True)
+
+
+def save_replay():
+    """Save what the replay keeps now as a recording, while it goes on, anew from here;
+    whether it was asked for. While a clip is being saved one more can be, after it, and
+    no third; nor a second one within REPLAY_APART_SEC, a button pressed twice."""
+    stamp, now = time.strftime("%Y%m%d-%H%M%S"), time.monotonic()
+    if replay_state() != "on" or state.video.returncode is not None or slept_while_recording():
+        log.info("no replay to save")
+        return False
+    if (len(state.replay_saves) >= REPLAY_SAVES or stamp == state.replay_stamp
+            or now - state.replay_pressed < REPLAY_APART_SEC):
+        return False
+    state.replay_stamp, state.replay_pressed = stamp, now
+    state.replay_requests += 1  # the frontend plays a sound on it
+    folder = os.path.join(REPLAY_DIR, f".rec-{stamp}_replay")
+    written = asyncio.get_running_loop().create_future()
+    state.replay_asked.add(written)
+    written.add_done_callback(state.replay_asked.discard)
+    state.replay_saves[folder] = asyncio.create_task(
+        write_replay(folder, stamp, state.video, state.capture_log, written, state.method, state.prefs["mic_mode"]))
+    publish()
+    return True
+
+
+async def write_replay(folder, stamp, video, capture_log, written, method, mic_mode):
+    """One clip: its captures, which zerocopy.Replay writes in folder (written is set
+    then), then the MP4 in the save folder. Where that is missing, the clip is kept until
+    it is back (notice_save_folder_back), as is one that could not be saved
+    (recover_leftovers)."""
+    captured = False
+    try:
+        # As the user, who the capture runs as.
+        code, output = await run_user(["mkdir", "-p", "--", folder])
+        if code != 0:
+            raise RuntimeError(f"could not make {folder}: {output.strip()}")
+        await ask_zerocopy(video, save=folder)
+        while folder not in capture_log.saves and video.returncode is None:
+            await asyncio.sleep(0.05)
+        if folder not in capture_log.saves:
+            await capture_log.drained()
+        error = capture_log.saves.pop(folder, "the capture ended")
+        if error:
+            raise RuntimeError(error)
+        captured = True
+        written.set_result(None)
+        async with state.replay_lock:
+            output = await mux_recording(folder, method, mic_mode, stamp, into=await save_folder(), suffix="_replay")
+        state.last_file = output
+        state.finished += 1
+        state.replays_saved += 1
+        log.info("replay saved %s", output)
+    except Exception as error:
+        if captured and (str(error) == OUTPUT_MISSING or save_folder_gone()):
+            state.output_present = False
+            fail("replay_waits", output_dir())
+        else:
+            fail("replay_not_saved", str(error) or type(error).__name__)
+        if not captured:
+            written.set_result(None)
+            await asyncio.to_thread(remove_user_paths, [folder], True)
+    finally:
+        del state.replay_saves[folder]
+        refresh_latest()
+        publish()
+
+
+def save_folder_gone():
+    """Whether the chosen save folder is on a card or USB drive that is not there."""
+    return output_dir().startswith(MEDIA_ROOTS) and drive_gone(output_dir())
 
 
 def shortcut_buttons(buttons):
@@ -5087,8 +5781,14 @@ async def capture_shortcut():
             state.buttons_wake.set()
 
 
+def shortcuts_on():
+    """The buttons of each shortcut that is on: "record", "replay"."""
+    return {name: frozenset(state.prefs[f"{pref}_buttons"])
+            for name, pref in (("record", "shortcut"), ("replay", "replay_shortcut")) if state.prefs[pref]}
+
+
 def buttons_wanted():
-    return state.prefs["shortcut"] or state.shortcut_capture is not None
+    return bool(shortcuts_on()) or state.shortcut_capture is not None
 
 
 def watch_buttons_if_wanted():
@@ -5119,7 +5819,7 @@ async def watch_buttons():
     loop = asyncio.get_running_loop()
     steam = fd = None
     told = False
-    presses = ShortcutPresses()
+    presses = {}  # ShortcutPresses of each shortcut
 
     def close_buttons():
         nonlocal fd
@@ -5148,15 +5848,19 @@ async def watch_buttons():
             try:
                 if fd is None:
                     fd = open_buttons()
-                    presses = ShortcutPresses()
+                    presses = {}
                 for held in read_buttons(fd) if fd is not None else ():
                     if state.shortcut_capture is not None:
                         state.shortcut_capture.note(held)
-                        presses = ShortcutPresses()
-                    elif presses.pressed(held, frozenset(state.prefs["shortcut_buttons"])):
+                        presses = {}
+                        continue
+                    shortcuts = shortcuts_on()
+                    presses = {name: presses.get(name) or ShortcutPresses() for name in shortcuts}
+                    pressed = [name for name in shortcuts if presses[name].pressed(held, shortcuts[name])]
+                    if pressed:
                         hold_shortcut(True)
-                        state.shortcut_task = asyncio.create_task(shortcut_pressed())
-                    elif presses.armed:
+                        state.shortcut_task = asyncio.create_task(shortcut_pressed(pressed[0]))
+                    elif all(shortcut.armed for shortcut in presses.values()):
                         hold_shortcut(False)
             except OSError as error:
                 # Gone for a moment after sleep, as it connects anew.
@@ -5169,9 +5873,13 @@ async def watch_buttons():
         steam_ended()
 
 
-async def shortcut_pressed():
-    """Start, or stop what is recording; nothing while either is under way."""
-    if state.status == "recording":
+async def shortcut_pressed(name="record"):
+    """Start, or stop what is recording; nothing while either is under way. "replay":
+    save it, while it is on."""
+    if name == "replay":
+        log.info("a replay asked for with the shortcut")
+        save_replay()
+    elif state.status == "recording":
         log.info("stopped with the shortcut")
         await stop_recording()
     elif state.status == "idle" and not state.compare_step:
@@ -5200,12 +5908,13 @@ LOG_PART_FAILED_RE = re.compile(r"^could not rename .*/\.([^/]+)\.part: ")
 RECORDING_CODES = ("slept", "capture_stopped", "save_failed", "drive_removed", "audio_stopped", "mic_stopped")
 START_CODES = ("start_failed", "kms_no_frames", "output_missing")
 OTHER_CODES = ("remount_failed", "output_invalid")
+REPLAY_CODES = ("replay_stopped", "replay_waits", "replay_not_saved")
 # The start of an error told again, for people, by the line after it.
 LOG_FOLLOWED = ("start failed", "save failed")
 # What an error's own words mean: (a part of them, the frontend's log.reason.* text).
 LOG_REASONS = (
     ("turned off (", "off"),
-    ("FFmpeg is libavcodec", "ffmpeg"), ("no FFmpeg ", "ffmpeg"), ("AVCodecContext is not laid out", "ffmpeg"),
+    ("FFmpeg is libavcodec", "ffmpeg"), ("no FFmpeg ", "ffmpeg"), ("is not laid out as expected", "ffmpeg"),
     ("FFmpeg has no h264_vaapi", "encoder"),
     ("first picture cannot be read", "format"),
     ("target not found", "no_screen"), ("nothing on the screen", "no_screen"), ("had no picture for a second", "no_screen"),
@@ -5256,7 +5965,8 @@ def log_entries(text):
     recorded the usual way: "gst", "ffmpeg", "ffmpeg_hdr" or "composited", or
     "switched" to that as it ran; reason None where the log has none.
     "start": it did not start, code and reason. "recovered" and "recover_failed", "transfer"
-    (file), and "problem" (code and detail, code "" for one not known here)."""
+    (file), "replay" (file: a saved one), and "problem" (code and detail, code "" for one not
+    known here; reason with REPLAY_CODES)."""
     entries = []
     messages = log_messages(text)
     current = None       # the recording the lines are about
@@ -5266,6 +5976,7 @@ def log_entries(text):
     # Of the start under way: why not the usual way, the last failed attempt, what zerocopy.py switched for.
     why = attempt = switched = None
     early = []           # problems told just before the line that tells of the recording
+    replaying = False    # the replay goes on, which a recording ends before anything of its own
 
     def add(at, kind, **values):
         entries.append({"time": at, "kind": kind, **values})
@@ -5317,6 +6028,14 @@ def log_entries(text):
             current.update(result="saved", file=os.path.basename(first[len("saved "):]))
             if current["seconds"] is None:
                 current["seconds"] = log_seconds(current["time"], at)
+        elif first.startswith("replay "):
+            if first.startswith("replay saved "):
+                add(at, "replay", file=os.path.basename(first[len("replay saved "):]))
+            elif first.startswith("replay ended"):
+                why = attempt = switched = None  # told of its capture, not of the next recording's
+                replaying = False
+        elif first.startswith("replay: "):
+            replaying = True
         elif first.startswith("recovered "):
             add(at, "recovered", file=os.path.basename(first[len("recovered "):]))
         elif first.startswith("could not recover "):
@@ -5338,13 +6057,20 @@ def log_entries(text):
                 # The way tried last often says less than the first one did.
                 add(at, "start", code=code, reason=why if why and why["code"] and not reason["code"] else reason)
                 current = why = attempt = switched = None
-            elif code == "mic_missing":
+            elif code == "mic_missing" and replaying:
+                add(at, "problem", code=code, detail="")
+            elif code == "mic_missing" and not (current and current["result"] == "open" and current["seconds"] is None):
                 early = [{"code": code, "reason": {"code": "", "detail": ""}}]
-            elif code in RECORDING_CODES and current:
+            elif code in (*RECORDING_CODES, "mic_missing") and current:
                 reason = log_reason(detail) if code in ("capture_stopped", "save_failed") else {"code": "", "detail": ""}
                 current["problems"].append({"code": code, "reason": reason})
                 if code in ("save_failed", "drive_removed"):
                     current["result"] = "failed"
+            elif code in REPLAY_CODES:
+                reason = log_reason(detail if code != "replay_waits" else "")
+                reason = reason if reason["code"] else why or unsupported or reason
+                add(at, "problem", code=code, detail="", reason=reason)
+                why = attempt = switched = None
             elif code in OTHER_CODES:
                 add(at, "problem", code=code, detail="")
             else:
@@ -5369,6 +6095,43 @@ def read_log():
         if len(entries) >= LOG_ENTRIES:
             break
     return entries[:LOG_ENTRIES]
+
+
+def fallback_unseen():
+    """Whether a recording was not made the usual way and the log view, which says why,
+    has not been opened since."""
+    return any(not told["seen"] for told in state.prefs["fallbacks"].values())
+
+
+async def note_fallback(ended=False):
+    """Show the way to the log view for a recording not made the usual way: a dot
+    (fallback_unseen). Once for the same cause, or a system that never records the
+    usual way would show it again at each recording; anew after one that ended
+    made the usual way throughout. As the log view tells it, so that it is there to be
+    read. Nothing here may stop a recording or its saving."""
+    try:
+        method, fallbacks = state.method, state.prefs["fallbacks"]
+        usual = state.zerocopy and (state.planes or method == "pw")
+        if usual and not (state.capture_log and state.capture_log.composited):
+            if ended and fallbacks.pop(method, None):
+                save_prefs()
+            return
+        if state.fallback_noted:
+            return
+        state.fallback_noted = True
+        entries = await asyncio.to_thread(read_log)
+        fallback = next((entry["fallback"] for entry in entries if entry["kind"] == "recording"), None)
+        if not fallback:
+            return
+        # Not by the way as well: the same cause has another for HDR games.
+        cause = (fallback["reason"] or {}).get("code") or fallback["way"]
+        # "off": chosen, with ZEROCOPY_OFF_MARK.
+        if cause == "off" or fallbacks.get(method, {}).get("cause") == cause:
+            return
+        fallbacks[method] = {"cause": cause, "seen": False}
+        save_prefs()
+    except Exception as error:
+        log.warning("could not note how it was recorded: %r", error)
 
 
 # Decky's end of the socket in this process (3.3.1 and 4.0.0): as Decky stops the plugin
@@ -5399,6 +6162,18 @@ def mend_decky_socket():
     return True
 
 
+def give_back_memory(libc="libc.so.6"):
+    """Hands back to the system what compiling this file took, about 10 of 16 MiB, kept
+    otherwise for as long as the plugin runs. None to give back when Decky read the
+    bytecode the zip holds (build.py), but its Python may be another version."""
+    gc.collect()
+    try:
+        ctypes.CDLL(libc).malloc_trim(0)
+    except (OSError, AttributeError):  # not glibc
+        return False
+    return True
+
+
 class Plugin:
     async def _main(self):
         global state
@@ -5415,6 +6190,9 @@ class Plugin:
         asyncio.create_task(recover_leftovers())
         asyncio.create_task(find_audio_encoders())
         watch_buttons_if_wanted()
+        if state.prefs["replay"]:
+            set_replay(True)
+        give_back_memory()  # last: after what loading leaves behind
 
     async def _unload(self):
         await recording_server.stop()
@@ -5424,7 +6202,12 @@ class Plugin:
             # Also keeps a running comparison from starting its next step.
             state.compare_cancel = True
             await cancel_transfer()
+            # The replay is not to start anew after the recording, which goes first: Decky
+            # waits 5 s, and a clip still being saved can be saved later, while the
+            # screen is to be put back.
+            set_replay(False)
             await finish_recording()
+            await stop_replay()
 
     async def _uninstall(self):
         """What can be made again goes with the plugin; recordings and settings stay.
@@ -5434,7 +6217,7 @@ class Plugin:
     async def get_state(self):
         # Asked first as the frontend loads, which is as Steam starts.
         state.buttons_wake.set()
-        await refresh_original_note()
+        await asyncio.gather(refresh_original_note(), refresh_screen())
         notice_save_folder_back()
         return snapshot()
 
@@ -5524,83 +6307,125 @@ class Plugin:
         return snapshot()
 
     async def set_method(self, method):
-        if method in METHODS and state.status == "idle":
+        if method in METHODS and settings_open():
             state.prefs["method"] = method
             save_prefs()
         return snapshot()
 
     async def set_quality(self, quality):
-        if quality in QUALITIES and state.status == "idle":
+        if quality in QUALITIES and settings_open():
             state.prefs["quality"] = quality
             save_prefs()
         return snapshot()
 
     async def set_custom_mbps(self, mbps):
         low, high = CUSTOM_MBPS_RANGE
-        if isinstance(mbps, (int, float)) and state.status == "idle":
+        if isinstance(mbps, (int, float)) and settings_open():
             state.prefs["custom_mbps"] = int(min(max(round(mbps), low), high))
             save_prefs()
         return snapshot()
 
     async def set_fps(self, fps):
-        if fps in FRAMERATES and state.status == "idle":
+        if fps in FRAMERATES and settings_open():
             state.prefs["fps"] = fps
             save_prefs()
         return snapshot()
 
     async def set_max_height(self, height):
-        if height in MAX_HEIGHTS and not isinstance(height, bool) and state.status == "idle":
+        if height in MAX_HEIGHTS and not isinstance(height, bool) and settings_open():
             state.prefs["max_height"] = height
             save_prefs()
         return snapshot()
 
     async def set_mic(self, enabled):
-        if state.status == "idle":
-            state.prefs["mic"] = enabled is True
-            save_prefs()
+        async with state.mic_lock:  # one after the other, as they were asked
+            # The replay's not while it starts or ends.
+            replays = state.status == "idle" and not settings_open()
+            async with state.lock if replays else contextlib.nullcontext():
+                idle = state.status == "idle" and state.keeping is None
+                if idle or await switch_mic(enabled is True):
+                    state.prefs["mic"] = enabled is True
+                    save_prefs()
         return snapshot()
 
     async def set_audio_codec(self, codec):
-        if codec in audio_codecs() and state.status == "idle":
+        if codec in audio_codecs() and settings_open():
             state.prefs["audio_codec"] = codec
             save_prefs()
         return snapshot()
 
     async def set_audio_kbps(self, kbps):
-        if kbps in AUDIO_KBPS and not isinstance(kbps, bool) and state.status == "idle":
+        if kbps in AUDIO_KBPS and not isinstance(kbps, bool) and settings_open():
             state.prefs["audio_kbps"] = kbps
             save_prefs()
         return snapshot()
 
     async def set_mic_mono(self, enabled):
-        if state.status == "idle":
+        if settings_open():
             state.prefs["mic_mono"] = enabled is True
             save_prefs()
         return snapshot()
 
-    async def set_sounds(self, enabled):
-        if state.status == "idle":
-            state.prefs["sounds"] = enabled is True
+    async def set_sound(self, sound, enabled):
+        if sound in SOUNDS:
+            state.prefs["sounds"] = {**state.prefs["sounds"], sound: enabled is True}
             save_prefs()
         return snapshot()
 
     async def set_saved_toast(self, enabled):
-        if state.status == "idle":
-            state.prefs["saved_toast"] = enabled is True
-            save_prefs()
+        state.prefs["saved_toast"] = enabled is True
+        save_prefs()
         return snapshot()
 
     async def set_shortcut(self, enabled):
-        if state.status == "idle":
-            state.prefs["shortcut"] = enabled is True
-            save_prefs()
-            watch_buttons_if_wanted()
+        state.prefs["shortcut"] = enabled is True
+        save_prefs()
+        watch_buttons_if_wanted()
         return snapshot()
 
     async def set_shortcut_buttons(self, buttons):
         buttons = shortcut_buttons(buttons)
-        if buttons and state.status == "idle":
+        if buttons and buttons != state.prefs["replay_shortcut_buttons"]:
             state.prefs["shortcut_buttons"] = buttons
+            save_prefs()
+        return snapshot()
+
+    async def set_replay(self, enabled):
+        """The instant replay on or off; on, it stays so until it is turned off or fails."""
+        if enabled is True:
+            state.error = state.error_detail = ""
+        state.prefs["replay"] = enabled is True
+        save_prefs()
+        set_replay(enabled is True)
+        return snapshot()
+
+    async def save_replay(self):
+        """Save the last seconds; asked is False when nothing is kept, or enough is being saved."""
+        return {"asked": save_replay(), "state": snapshot()}
+
+    async def set_replay_seconds(self, seconds):
+        if seconds in REPLAY_SECONDS:
+            state.prefs["replay_seconds"] = seconds
+            save_prefs()
+        return snapshot()
+
+    async def set_replay_store(self, store):
+        if store in REPLAY_STORES:
+            state.prefs["replay_store"] = store
+            save_prefs()
+        return snapshot()
+
+    async def set_replay_shortcut(self, enabled):
+        state.prefs["replay_shortcut"] = enabled is True
+        save_prefs()
+        watch_buttons_if_wanted()
+        return snapshot()
+
+    async def set_replay_shortcut_buttons(self, buttons):
+        """Not the recording shortcut's: the state then has those from before."""
+        buttons = shortcut_buttons(buttons)
+        if buttons and buttons != state.prefs["shortcut_buttons"]:
+            state.prefs["replay_shortcut_buttons"] = buttons
             save_prefs()
         return snapshot()
 
@@ -5615,23 +6440,27 @@ class Plugin:
         return snapshot()
 
     async def set_close_on_start(self, enabled):
-        if state.status == "idle":
-            state.prefs["close_on_start"] = enabled is True
-            save_prefs()
+        state.prefs["close_on_start"] = enabled is True
+        save_prefs()
         return snapshot()
 
     async def set_tools(self, enabled):
-        if state.status == "idle" and isinstance(enabled, bool):
+        if isinstance(enabled, bool):
             state.prefs["tools"] = enabled
             save_prefs()
         return snapshot()
 
     async def get_log(self):
-        """What the log files say of recordings and problems, for the log view."""
+        """What the log files say of recordings and problems, for the log view, which
+        is what note_fallback pointed to."""
+        if fallback_unseen():
+            for told in state.prefs["fallbacks"].values():
+                told["seen"] = True
+            save_prefs()
         return {"entries": await asyncio.to_thread(read_log), "recording": state.status in ("recording", "saving")}
 
     async def set_mic_mode(self, mode):
-        if mode in MIC_MODES and state.status == "idle":
+        if mode in MIC_MODES and settings_open():
             state.prefs["mic_mode"] = mode
             save_prefs()
         return snapshot()
@@ -5658,7 +6487,7 @@ class Plugin:
 
     async def set_hdr_peak(self, nits):
         low, high = hdr_peak_range()
-        if isinstance(nits, (int, float)) and not isinstance(nits, bool) and state.status == "idle":
+        if isinstance(nits, (int, float)) and not isinstance(nits, bool) and settings_open():
             peak = int(min(max(round(nits / 10) * 10, low), high))
             # The top itself follows the display from then on.
             state.prefs["hdr_peak"] = None if peak == high else peak
@@ -5667,13 +6496,13 @@ class Plugin:
         return snapshot()
 
     async def set_hdr_paper_white(self, nits):
-        if nits in PAPER_WHITES and state.status == "idle":
+        if nits in PAPER_WHITES and settings_open():
             state.prefs["hdr_paper_white"] = nits
             save_prefs()
         return snapshot()
 
     async def set_original_colors(self, when):
-        if when in ORIGINAL_COLORS and state.status == "idle":
+        if when in ORIGINAL_COLORS and settings_open():
             state.prefs["original_colors"] = when
             save_prefs()
         return snapshot()

@@ -2,7 +2,7 @@
 // backend says a capture has ended (src/watch.ts).
 
 import assert from "node:assert/strict";
-import { beforeEach, test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 import "./support/src-hooks.mjs";
 import { toasts } from "./support/fake-decky-api.mjs";
 
@@ -19,8 +19,9 @@ const { loadRecordingSounds, playRecordingSound } = await import("../../src/stea
 const watch = await import("../../src/watch.ts");
 
 const STOP = "https://steamloopback.host/sounds/recording_stop.wav 0";
+const ALL = { start: true, stop: true, replay: true };
 // As watch_state() in main.py sends it.
-const tell = (status, ended, changes = {}) => watch.stateTold({ status, ended, sounds: true, compare_step: "",
+const tell = (status, ended, changes = {}) => watch.stateTold({ status, ended, sounds: ALL, compare_step: "",
     method: "pw", finished: 0, error: "", error_count: 0, last_file: "", ...changes });
 
 beforeEach(() => {
@@ -29,6 +30,8 @@ beforeEach(() => {
     watch.stopWatching();
     played.length = toasts.length = 0;
 });
+
+afterEach(() => watch.stopWatching());  // or its timer keeps the tests from ending
 
 test("the stop sound plays once, when the capture has ended", () => {
     tell("starting", 0);
@@ -47,14 +50,14 @@ test("the saved toast is silent after the stop sound, and a failure is not", () 
     tell("recording", 1, { finished: 1 });
     tell("idle", 2, { finished: 1, error: "save_failed", error_count: 1 });
     assert.equal(toasts[1].playSound, undefined);
-    tell("recording", 2, { finished: 1, error_count: 1, sounds: false });
-    tell("idle", 3, { finished: 2, error_count: 1, sounds: false });
+    tell("recording", 2, { finished: 1, error_count: 1, sounds: { ...ALL, stop: false } });
+    tell("idle", 3, { finished: 2, error_count: 1, sounds: { ...ALL, stop: false } });
     assert.equal(toasts[2].playSound, undefined);
 });
 
 test("none when it is off, or for what happened before the plugin looked", () => {
-    tell("recording", 0, { sounds: false });
-    tell("saving", 1, { sounds: false });
+    tell("recording", 0, { sounds: { ...ALL, stop: false } });
+    tell("saving", 1, { sounds: { ...ALL, stop: false } });
     tell("idle", 1);
     watch.stopWatching();
     tell("idle", 2);
@@ -65,4 +68,35 @@ test("a sound that cannot play is no error", async () => {
     playRecordingSound("start");
     await new Promise((done) => setTimeout(done));
     assert.deepEqual(played, ["https://steamloopback.host/sounds/recording_start.wav 0"]);
+});
+
+test("a clip of the replay sounds as it is asked for, and is told once saved, with no watch running", () => {
+    const HIGHLIGHT = "https://steamloopback.host/sounds/recording_highlight.wav 0";
+    const kept = (changes) => tell("idle", 0, { replay: "on", replay_requests: 0, replays_saved: 0, ...changes });
+    kept();
+    watch.stopWatching();
+    kept({ replay_requests: 1, replay_saving: true });
+    assert.deepEqual([played, toasts], [[HIGHLIGHT], []]);
+    kept({ replay_requests: 1, replays_saved: 1, finished: 1, last_file: "/v/Recording_1_kms_replay.mp4" });
+    assert.deepEqual([played.length, toasts], [1, [{ title: "Replay saved", body: "Recording_1_kms_replay.mp4", playSound: false }]]);
+    // Its problems have their own title; the sound and the toast go by the settings.
+    watch.stopWatching();
+    const more = { replay_requests: 1, replays_saved: 1, finished: 1 };
+    kept({ ...more, replay: "off", error: "replay_stopped", error_count: 1 });
+    assert.deepEqual([toasts.length, toasts[1].title, toasts[1].playSound], [2, "Replay problem", undefined]);
+    kept({ replay_requests: 2, replays_saved: 2, finished: 2, error_count: 1, sounds: { ...ALL, replay: false }, saved_toast: false });
+    assert.deepEqual([played.length, toasts.length], [1, 2]);
+    // Nothing has sounded, so the toast does.
+    kept({ replay_requests: 3, replays_saved: 3, finished: 3, error_count: 1, sounds: { ...ALL, replay: false } });
+    assert.deepEqual([played.length, toasts[2].playSound], [1, undefined]);
+});
+
+test("a clip saved as a comparison runs is not one of its recordings", () => {
+    const step = (changes) => tell("recording", 0, { compare_step: "pw", replay_requests: 0, replays_saved: 0, ...changes });
+    step();
+    step({ replays_saved: 1, finished: 1, last_file: "/v/a_replay.mp4" });
+    step({ replays_saved: 1, finished: 2, last_file: "/v/b.mp4" });
+    tell("idle", 0, { replay_requests: 0, replays_saved: 1, finished: 2 });
+    assert.deepEqual(toasts.map(({ title }) => title), ["Replay saved", "Comparison saved"]);
+    assert.match(toasts[1].body, /^1 /);
 });

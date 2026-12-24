@@ -1,8 +1,8 @@
-// Layer 6: choosing the recording shortcut, two of the Deck's buttons.
+// Layer 6: choosing a shortcut, the recording's or the replay's: two of the Deck's buttons.
 
 import { DialogButton, Dropdown, Focusable, ModalRoot, showModal, staticClasses } from "@decky/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { cancelShortcutCapture, captureShortcut, setShortcutButtons } from "./backend";
+import { cancelShortcutCapture, captureShortcut, setReplayShortcutButtons, setShortcutButtons } from "./backend";
 import { GuardedConfirmModal, guardOpenEcho, markModalShown } from "./focus";
 import { ButtonGlyph, MODAL_TITLE, NOTE, WARN_COLOR, buttonLabel, glyphText, h, t } from "./shared";
 import { holdGamepad, narrowDialog, openSteamRecordingSettings, steamRecordingOff } from "./steam-internals";
@@ -28,7 +28,16 @@ const ROW = { display: "flex", gap: "8px" };
 // After the buttons are let go the page still hears of it for a moment.
 const RELEASE_ECHO_MS = 300;
 
-export function ShortcutModal({ buttons, chosen, onSaved, closeModal }: any) {
+// What each shortcut's popup is called, what stores it, and what its buttons being the
+// other shortcut's is told as: main.py keeps the two apart.
+const KINDS: Record<string, any> = {
+    record: { title: "shortcut.title", store: setShortcutButtons, same: "shortcut.same.replay" },
+    replay: { title: "replay.shortcut.title", store: setReplayShortcutButtons, same: "shortcut.same" },
+};
+
+// taken: the other shortcut's buttons.
+export function ShortcutModal({ kind = "record", buttons, chosen, taken = [], onSaved, closeModal }: any) {
+    const { title, store, same } = KINDS[kind];
     useEffect(markModalShown, []);
     const [pair, setPair] = useState<string[]>(chosen);
     const [pressing, setPressing] = useState(false);
@@ -57,12 +66,13 @@ export function ShortcutModal({ buttons, chosen, onSaved, closeModal }: any) {
             if (!gone.current) setPressing(false);
         });
     };
-    const save = () => setShortcutButtons(pair).then((state: any) => {
+    const isTaken = pair.every((name) => taken.includes(name));
+    const save = () => store(pair).then((state: any) => {
         onSaved(state);
         closeModal?.();
     }).catch(() => {});
     const confirm = () => {
-        if (pressing) return;
+        if (pressing || isTaken) return;
         if (steamUse(pair) !== "record" || steamRecordingOff()) {
             save();
             return;
@@ -89,19 +99,21 @@ export function ShortcutModal({ buttons, chosen, onSaved, closeModal }: any) {
     const use = steamUse(pair);
     const button = (label: string, onClick: () => void, style: any = { flex: 1, minWidth: 0 }) => h(DialogButton, { style, onClick }, label);
     return h(ModalRoot, { closeModal },
-        h("div", { ref: element, className: staticClasses.Title, style: MODAL_TITLE }, t("shortcut.title")),
+        h("div", { ref: element, className: staticClasses.Title, style: MODAL_TITLE }, t(title)),
         h(Focusable, { "flow-children": "row", style: { ...ROW, alignItems: "center" } },
             list(0, "shortcut.first"), "+", list(1, "shortcut.second"),
             button(t(pressing ? "shortcut.waiting" : "shortcut.press"), press, PRESS_BUTTON)),
         // Without anything else to say, that the game may get the buttons too.
-        h("div", { style: { ...NOTE, minHeight: "32px", margin: "12px 0", color: !pressing && (notice || use) ? WARN_COLOR : NOTE.color } },
-            pressing ? t("shortcut.two") : notice || (use ? t("shortcut.steam", { use: t(`shortcut.steam.${use}`) }) : glyphText(t("shortcut.game")))),
+        h("div", { style: { ...NOTE, minHeight: "32px", margin: "12px 0", color: !pressing && (notice || isTaken || use) ? WARN_COLOR : NOTE.color } },
+            pressing ? t("shortcut.two") : notice || (isTaken ? t(same) : use ? t("shortcut.steam", { use: t(`shortcut.steam.${use}`) }) : glyphText(t("shortcut.game")))),
         h(Focusable, { "flow-children": "row", style: ROW },
             button(t("shortcut.save"), confirm),
             button(t("shortcut.cancel"), () => closeModal?.())));
 }
 
-export function openShortcut(s: any, onSaved: (state: any) => void) {
+export function openShortcut(kind: "record" | "replay", s: any, onSaved: (state: any) => void) {
+    const { shortcut_buttons: record, replay_shortcut_buttons: replay } = s.prefs;
+    const [chosen, taken] = kind === "replay" ? [replay, record] : [record, replay];
     guardOpenEcho();
-    showModal(h(ShortcutModal, { buttons: s.buttons, chosen: s.prefs.shortcut_buttons, onSaved }));
+    showModal(h(ShortcutModal, { kind, buttons: s.buttons, chosen, taken, onSaved }));
 }

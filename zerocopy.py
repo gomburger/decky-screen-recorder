@@ -2,7 +2,8 @@
 """Capture without copies. KMS, the user's side: the screen's framebuffer, handed
 over by the plugin (root) as a DMA-BUF and only read here, is drawn by OpenGL ES
 through the plugin's HDR shader straight into VAAPI surfaces, which libavcodec's
-h264_vaapi encodes. H.264 (Annex B) goes to stdout, at a constant frame rate.
+h264_vaapi encodes, at a constant frame rate, into a Matroska file (--output) that
+libavformat writes as the plugin's ffmpeg captures write theirs.
 KMS planes (--planes CARD): the game and each overlay as gamescope hands them
 to the display, blended here the way the display does it, so gamescope need not
 composite them into one first (composite_force, which costs the game frames). Which
@@ -16,10 +17,11 @@ DMA-BUFs through GStreamer (PyGObject), without the plugin or root.
 The plugin's ffmpeg path for KMS HDR, kept for when this cannot start, copies every
 frame through the CPU (vaapi download, Vulkan upload for libplacebo); this one never
 maps a frame. There is no compiler on SteamOS, so it is Python and ctypes:
-libEGL, libGLESv2, libgbm, libva and FFmpeg's libavcodec/libavutil. FFmpeg's
-structures are reached by offset, from FFmpeg 8.1 and 9.0 headers (MAJORS; FFmpeg
-keeps public layouts within a major version), and checked against fields its options
-set (check()). Another major: exit EXIT_UNSUPPORTED, and the plugin records the old way.
+libEGL, libGLESv2, libgbm, libva and FFmpeg's libavcodec/libavutil/libavformat.
+FFmpeg's structures are reached by offset, from FFmpeg 8.1 and 9.0 headers (MAJORS;
+FFmpeg keeps public layouts within a major version), and checked against fields its
+options and functions set (check()). Another major: exit EXIT_UNSUPPORTED, and the
+plugin records the old way.
 
 Protocol on --socket-fd (SOCK_SEQPACKET): send FRAME_REQUEST, get FRAME_REPLY with
 one fd per buffer plane (SCM_RIGHTS), or ok 0 and none. With --planes send
@@ -32,19 +34,39 @@ stderr speaks like the plugin's ffmpeg captures (ProcessLog): "[info] ... start:
 <real time>" for the first frame, "frame=N" as frames are encoded, "[error] ..."
 on failure. SIGINT or SIGTERM ends it, after the frames so far are written.
 
+--sound and --mic record the game's sound and the microphone too, each into a Matroska
+file of its own (sound.py, in threads), from before the video's first frame to after its
+last. Their lines on stderr are the same with "sound: " or "mic: " after the level. One
+that fails ends alone, and the video goes on. Asked for on stdin, a line of JSON, {"mic":
+[DEVICE, PATH]} turns the microphone on and {"mic": null} off, also where --mic did not
+begin it; while it is off its device is closed, and its file gets silence. --check says
+with NO_SOUND, and exits 0, where the sound is for the plugin's ffmpeg to record.
+
+--replay SECONDS BYTES DIR: an instant replay. Nothing is written but on request: the last
+SECONDS, as many of them as BYTES hold, are kept in files without names in DIR, encoded
+(Replay). --output's, --sound's and --mic's PATHs are then names in the folder of each
+save. Asked for on stdin too: {"save": FOLDER} writes what is kept into FOLDER, there
+already, with the tracks' start times (STARTS_FILE), and is answered on stderr with
+"saved" or "not saved" and JSON; {"keep": DIR, "bytes": BYTES} keeps what comes from then
+on in DIR.
+
 --size WxH: the video's size, the picture scaled into it; else it is the screen's.
 
 usage: zerocopy.py --check
-       zerocopy.py --socket-fd N [--shader-fd N] --in-mode {0,1,2} --kbps K [--fps F] [--size WxH]
-                   [--render-node PATH]
-       zerocopy.py --socket-fd N --planes CARD --kbps K [--fps F] [--size WxH] [--render-node PATH]
-                   [--hook KIND FD IN_MODE]... [--hdr]
-       zerocopy.py --pipewire WxH --kbps K [--fps F] [--render-node PATH]
+       zerocopy.py --output PATH --socket-fd N [--shader-fd N] --in-mode {0,1,2} --kbps K [--fps F]
+                   [--size WxH] [--render-node PATH]
+       zerocopy.py --output PATH --socket-fd N --planes CARD --kbps K [--fps F] [--size WxH]
+                   [--render-node PATH] [--hook KIND FD IN_MODE]... [--hdr]
+       zerocopy.py --output PATH --pipewire WxH --kbps K [--fps F] [--render-node PATH]
+       each with [--sound DEVICE PATH] [--mic DEVICE PATH [--mic-mono]] [--audio-codec {aac,opus}] [--audio-kbps K]
+                 [--replay SECONDS BYTES DIR]
 """
 import argparse
+import array
 import collections
 import ctypes as C
 import fcntl
+import functools
 import json
 import os
 import shutil
@@ -54,6 +76,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 RENDER_NODE = "/dev/dri/renderD128"
@@ -75,8 +98,13 @@ PLANE_REPLY = struct.Struct("<IIIIIIQI4I4I")
 # libavcodec and libavutil majors known here, the newest first: FFmpeg 9.0 and 8.1.
 # The fields used here sit at the same offsets in both (their headers, 2026-12-21:
 # 9.0 drops only AVCodecContext.properties, after them).
-MAJORS = ((63, 61), (62, 60))
+# (libavcodec, libavutil, libavformat) of FFmpeg 9.0 and 8.1
+MAJORS = ((63, 61, 63), (62, 60, 62))
 EXIT_UNSUPPORTED = 3
+# --check's words before why sound.py does not work here (main.NO_SOUND_RE).
+NO_SOUND = "zerocopy: no sound here: "
+# The plugin kills this STOP_TIMEOUT_SEC (10) after asking it to end.
+SOUND_STOP_SEC = 3
 # Without a framebuffer for this long, capture has failed (kmsgrab ends at once).
 NO_FRAME_LIMIT_SEC = 1.0
 # Longer while the screen changes to another one. A monitor unplugged and plugged in,
@@ -104,11 +132,14 @@ SCREENSHOT_LIMIT_SEC = 3.0
 # size, its buffer in the new one (gamescope 3.16.30.2, 2026-12-14). Such frames are
 # left out, and more than this many in a row end the capture.
 MISFIT_LIMIT = 10
-# KMS planes. The plugin is asked for the buffers again this often, and at once for
+# KMS planes. The plugin is asked for each buffer again this often, and at once for
 # one not known, or not on screen for BUFFER_STALE_SEC: its fb id may be another
-# buffer's by now. A texture pins its buffer in memory, so one not on screen for
-# BUFFER_KEPT_SEC goes: a game may make new ones as it runs (one a minute, 4.5 MB each,
-# 2026-12-14). Never more than PLANE_TEXTURES: each overlay cycles through its own.
+# buffer's by now. A new one has the others asked for again too, as each next shows:
+# a launcher's end gave ids of its last black pictures to the game's buffers at once,
+# and black came between the game's pictures for 13 s (2026-12-24). A texture pins its
+# buffer in memory, so one not on screen for BUFFER_KEPT_SEC goes: a game may make new
+# ones as it runs (one a minute, 4.5 MB each, 2026-12-14). Never more than
+# PLANE_TEXTURES: each overlay cycles through its own.
 PLANES_REFRESH_SEC = 0.5
 BUFFER_STALE_SEC = 0.25
 BUFFER_KEPT_SEC = 10
@@ -116,6 +147,10 @@ PLANE_TEXTURES = 24
 MAX_LAYERS = 8
 # How far from its place in the video a new frame may be, in frames (Pacer).
 EARLY, LATE = 0.6, 0.6
+# A game that keeps the GPU busy holds up whatever is drawn beside it, by one of its own
+# pictures (36 ms at 27 fps). Drawn for every frame, the video fell behind for as long as
+# it went on, minutes of it, and the sound was off (2026-12-24). So a picture is drawn
+# once and encoded for all the frames due.
 
 # What libplacebo does before the plugin's shader runs (HDR_INPUT_FILTER and
 # HDR_PQ_INPUT_FILTER, then a BT.709 output): BT.2020 to BT.709 primaries in linear
@@ -138,8 +173,14 @@ def fourcc(name):
 DRM_FORMAT_R8, DRM_FORMAT_GR88 = fourcc("R8  "), fourcc("GR88")
 
 
+def say(text):
+    # In one write, unlike print's: the sound's threads speak too.
+    sys.stderr.write(text + "\n")
+    sys.stderr.flush()
+
+
 def log(level, text):
-    print(f"[{level}] {text}", file=sys.stderr, flush=True)
+    say(f"[{level}] {text}")
 
 
 # ---- OpenGL ES on a GBM device, with DMA-BUF images ----
@@ -410,7 +451,8 @@ class Converter:
 CTX_BIT_RATE, CTX_TIME_BASE, CTX_FRAMERATE, CTX_WIDTH, CTX_HEIGHT = 56, 84, 100, 112, 116
 CTX_SAMPLE_ASPECT, CTX_PIX_FMT, CTX_MAX_B_FRAMES, CTX_GOP, CTX_HW_FRAMES, CTX_EXTRA_HW_FRAMES = \
     128, 136, 200, 332, 552, 572
-FRAME_DATA3, FRAME_PTS = 24, 136
+FRAME_DATA3, FRAME_PICT_TYPE, FRAME_PTS = 24, 120, 136
+PICTURE_TYPE_NONE, PICTURE_TYPE_I = 0, 1  # AV_PICTURE_TYPE_*: of a frame to encode, I asks for a keyframe
 PACKET_DATA, PACKET_SIZE = 24, 32
 BUFFER_DATA = 8  # AVBufferRef.data
 DEVICE_HWCTX = 16  # AVHWDeviceContext.hwctx -> AVVAAPIDeviceContext, display first
@@ -420,20 +462,42 @@ OFFSET_PROBES = ((b"b", 12345678, CTX_BIT_RATE, C.c_int64), (b"g", 77, CTX_GOP, 
                  (b"bf", 3, CTX_MAX_B_FRAMES, C.c_int), (b"extra_hw_frames", 5, CTX_EXTRA_HW_FRAMES, C.c_int))
 AV_HWDEVICE_TYPE_VAAPI = 3
 AVERROR_EAGAIN = -11
+AVERROR_EOF = -541478725
+# libavformat's, the same in 8.1 and 9.0: AVFormatContext, AVStream, AVPacket, AVCodecParameters.
+FORMAT_OFORMAT, FORMAT_PB = 16, 32
+STREAM_INDEX, STREAM_CODECPAR, STREAM_TIME_BASE, STREAM_AVG_FRAME_RATE = 8, 16, 32, 88
+PACKET_PTS, PACKET_DTS, PACKET_STREAM_INDEX, PACKET_FLAGS, PACKET_DURATION = 8, 16, 36, 40, 64
+PACKET_FLAG_KEY = 1
+PAR_EXTRADATA, PAR_EXTRADATA_SIZE = 16, 24
+AVIO_FLAG_WRITE = 2
+EXTRADATA_PADDING = 64  # AV_INPUT_BUFFER_PADDING_SIZE
+MUX_OPTIONS = ((b"flush_packets", b"1"), (b"cluster_time_limit", b"1000"))  # main.FLUSH_ARGS
+# Packets waiting for a slow drive: past this, the drive does not keep up with the
+# recording and it ends (about 40 s of 12 Mbps).
+MUX_QUEUE_BYTES = 64 << 20
+# And of packets there already, which wait for the drive instead (Muxer.put's wait).
+MUX_AHEAD_BYTES = 8 << 20
+M_TRIM_THRESHOLD = -1  # malloc.h
 
 
 def at(base, offset, ctype):
     return ctype.from_address(base + offset)
 
 
+class Rational(C.Structure):
+    """AVRational."""
+    _fields_ = [("num", C.c_int), ("den", C.c_int)]
+
+
 class AV:
-    """libavutil and libavcodec, with the functions used here typed."""
+    """libavutil, libavcodec and libavformat, with the functions used here typed."""
 
     def __init__(self):
-        self.util, self.codec = open_ffmpeg()
-        u, c = self.util, self.codec
+        self.util, self.codec, self.format = open_ffmpeg()
+        u, c, f = self.util, self.codec, self.format
         for lib, name, res, args in [
             (u, "avutil_version", C.c_uint, []), (c, "avcodec_version", C.c_uint, []),
+            (f, "avformat_version", C.c_uint, []),
             (u, "av_hwdevice_ctx_create", C.c_int, [C.POINTER(vp), C.c_int, C.c_char_p, vp, C.c_int]),
             (u, "av_hwframe_ctx_alloc", vp, [vp]), (u, "av_hwframe_ctx_init", C.c_int, [vp]),
             (u, "av_buffer_ref", vp, [vp]), (u, "av_buffer_unref", None, [C.POINTER(vp)]),
@@ -449,13 +513,28 @@ class AV:
             (c, "avcodec_open2", C.c_int, [vp, vp, vp]),
             (c, "avcodec_send_frame", C.c_int, [vp, vp]), (c, "avcodec_receive_packet", C.c_int, [vp, vp]),
             (c, "av_packet_alloc", vp, []), (c, "av_packet_unref", None, [vp]),
+            (c, "av_packet_clone", vp, [vp]), (c, "av_packet_free", None, [C.POINTER(vp)]),
+            (c, "av_packet_rescale_ts", None, [vp, Rational, Rational]),
+            (c, "av_new_packet", C.c_int, [vp, C.c_int]),
+            (c, "avcodec_parameters_from_context", C.c_int, [vp, vp]),
+            (c, "avcodec_parameters_alloc", vp, []), (c, "avcodec_parameters_copy", C.c_int, [vp, vp]),
+            (u, "av_mallocz", vp, [C.c_size_t]),
+            (u, "av_dict_set", C.c_int, [C.POINTER(vp), C.c_char_p, C.c_char_p, C.c_int]),
+            (u, "av_dict_count", C.c_int, [vp]), (u, "av_dict_free", None, [C.POINTER(vp)]),
+            (f, "avformat_alloc_output_context2", C.c_int, [C.POINTER(vp), vp, C.c_char_p, C.c_char_p]),
+            (f, "av_guess_format", vp, [C.c_char_p, C.c_char_p, C.c_char_p]),
+            (f, "avformat_new_stream", vp, [vp, vp]), (f, "avformat_free_context", None, [vp]),
+            (f, "avio_open", C.c_int, [vp, C.c_char_p, C.c_int]), (f, "avio_closep", C.c_int, [vp]),
+            (f, "avformat_write_header", C.c_int, [vp, C.POINTER(vp)]),
+            (f, "av_interleaved_write_frame", C.c_int, [vp, vp]), (f, "av_write_trailer", C.c_int, [vp]),
         ]:
             function = getattr(lib, name)
             function.restype, function.argtypes = res, args
         u.av_log_set_level(16)  # AV_LOG_ERROR
 
     def majors(self):
-        return self.codec.avcodec_version() >> 16, self.util.avutil_version() >> 16
+        return (self.codec.avcodec_version() >> 16, self.util.avutil_version() >> 16,
+                self.format.avformat_version() >> 16)
 
     def check(self, result, what):
         if result < 0:
@@ -466,11 +545,11 @@ class AV:
 
 
 def open_ffmpeg():
-    """libavutil and libavcodec of the first of MAJORS installed, else OSError."""
+    """libavutil, libavcodec and libavformat of the first of MAJORS installed, else OSError."""
     errors = []
-    for codec, util in MAJORS:
+    for codec, util, format_ in MAJORS:
         try:
-            return C.CDLL(f"libavutil.so.{util}"), C.CDLL(f"libavcodec.so.{codec}")
+            return C.CDLL(f"libavutil.so.{util}"), C.CDLL(f"libavcodec.so.{codec}"), C.CDLL(f"libavformat.so.{format_}")
         except OSError as error:
             errors.append(str(error))
     raise OSError("; ".join(errors))
@@ -481,10 +560,10 @@ def check():
     try:
         av = AV()
     except OSError as error:
-        known = ", ".join(str(codec) for codec, _ in MAJORS)
+        known = ", ".join(str(codec) for codec, _, _ in MAJORS)
         return f"no FFmpeg libraries of libavcodec {known} ({error})"
     if av.majors() not in MAJORS:
-        return "FFmpeg is libavcodec %d, libavutil %d" % av.majors()
+        return "FFmpeg is libavcodec %d, libavutil %d, libavformat %d" % av.majors()
     codec = av.codec.avcodec_find_encoder_by_name(b"h264_vaapi")
     if not codec:
         return "FFmpeg has no h264_vaapi"
@@ -496,6 +575,35 @@ def check():
                 return f"FFmpeg's AVCodecContext is not laid out as expected ({name.decode()})"
     finally:
         av.codec.avcodec_free_context(C.byref(context))
+    return check_muxer(av)
+
+
+def check_muxer(av):
+    """"" when libavformat's fields used here (Muxer) are where they are expected, else why not."""
+    f, c = av.format, av.codec
+    context = vp()
+    if f.avformat_alloc_output_context2(C.byref(context), None, b"matroska", None) < 0:
+        return "FFmpeg has no Matroska muxer"
+    try:
+        if at(context.value, FORMAT_OFORMAT, vp).value != f.av_guess_format(b"matroska", None, None):
+            return "FFmpeg's AVFormatContext is not laid out as expected (oformat)"
+        if at(context.value, FORMAT_PB, vp).value is not None:
+            return "FFmpeg's AVFormatContext is not laid out as expected (pb)"
+        stream = f.avformat_new_stream(context, None)
+        if not stream or at(stream, STREAM_INDEX, C.c_int).value != 0 or not at(stream, STREAM_CODECPAR, vp).value:
+            return "FFmpeg's AVStream is not laid out as expected"
+    finally:
+        f.avformat_free_context(context)
+    packet = vp(c.av_packet_alloc())
+    try:
+        times = (PACKET_PTS, PACKET_DTS, PACKET_DURATION)
+        for offset, value in zip(times, (2, 3, 4)):
+            at(packet.value, offset, C.c_int64).value = value
+        c.av_packet_rescale_ts(packet, Rational(1, 10), Rational(1, 1000))
+        if [at(packet.value, offset, C.c_int64).value for offset in times] != [200, 300, 400]:
+            return "FFmpeg's AVPacket is not laid out as expected"
+    finally:
+        c.av_packet_free(C.byref(packet))
     return ""
 
 
@@ -513,11 +621,179 @@ class VAPrime(C.Structure):
                 ("num_layers", u32), ("layers", Layer * 4)]
 
 
-class Encoder:
-    """h264_vaapi on surfaces that GLES draws into, writing H.264 to out (a file)."""
+def parameter_sets(data):
+    """The SPS and PPS of an Annex B packet, with their start codes; b"" without both."""
+    units = [unit.rstrip(b"\x00") for unit in data.split(b"\x00\x00\x01")]  # the zero of a 4-byte start code
+    kept = [unit for unit in units if unit and unit[0] & 0x1F in (7, 8)]
+    if {unit[0] & 0x1F for unit in kept} != {7, 8}:
+        return b""
+    return b"".join(b"\x00\x00\x00\x01" + unit for unit in kept)
 
-    def __init__(self, gles, width, height, fps, kbps, out, node=RENDER_NODE):
-        self.gles, self.width, self.height, self.out = gles, width, height, out
+
+class Muxer:
+    """A Matroska file of an encoder's packets, written by libavformat as the plugin's
+    ffmpeg captures write theirs (MUX_OPTIONS), in a thread of its own: a slow drive
+    holds up the file, not what is recorded. The file is begun with the first packet.
+    rate: the encoder's times count 1/rate seconds. what: the recording's name in errors.
+    parameters: AVCodecParameters to copy, in place of an encoder's (codec_context)."""
+
+    def __init__(self, av, codec_context, path, rate, what, parameters=None):
+        self.start = None  # Encoder.started
+        self.key_wanted = False
+        self.av, self.rate, self.what, self.url = av, rate, what, b"file:" + os.fsencode(path)
+        f = av.format
+        context = vp()
+        av.check(f.avformat_alloc_output_context2(C.byref(context), None, b"matroska", None), "Matroska")
+        self.context = context
+        try:
+            self.stream = f.avformat_new_stream(context, None)
+            if not self.stream:
+                raise RuntimeError("Matroska: no stream")
+            self.parameters = at(self.stream, STREAM_CODECPAR, vp).value
+            c = av.codec
+            av.check(c.avcodec_parameters_copy(self.parameters, parameters) if parameters
+                     else c.avcodec_parameters_from_context(self.parameters, codec_context), f"the {what}'s parameters")
+        except BaseException:
+            f.avformat_free_context(context)
+            raise
+        time_base = at(self.stream, STREAM_TIME_BASE, Rational)
+        time_base.num, time_base.den = 1, rate
+        self.headed = False
+        self.queue, self.queued, self.ending = collections.deque(), 0, False
+        self.error, self.told = None, False
+        self.ready = threading.Condition()
+        self.thread = threading.Thread(target=self.write_all, daemon=True, name="matroska")
+        self.thread.start()
+
+    def private_data(self, packet):
+        """The codec's private data, from the first packet; b"" to keep the encoder's own."""
+        return b""
+
+    def put(self, packet, wait=False):
+        """A reference to the encoder's packet, for the file. Raises what writing met.
+        wait: for a drive that is behind, as nothing is being recorded meanwhile."""
+        if self.error is not None:
+            self.told = True
+            raise RuntimeError(self.error)
+        copy = vp(self.av.codec.av_packet_clone(packet))
+        if not copy.value:
+            raise RuntimeError("no memory for a packet")
+        size = at(copy.value, PACKET_SIZE, C.c_int).value
+        with self.ready:
+            while wait and self.queued > MUX_AHEAD_BYTES and self.error is None:
+                self.ready.wait()
+            if self.queued and self.queued + size > MUX_QUEUE_BYTES:
+                self.av.codec.av_packet_free(C.byref(copy))
+                raise RuntimeError(f"the drive does not take the {self.what} as fast as it is recorded")
+            self.queue.append((copy, size))
+            self.queued += size
+            self.ready.notify()
+
+    def write_all(self):
+        # SIGINT and SIGTERM are for the main thread, which ends the recording.
+        signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+        while True:
+            with self.ready:
+                while not self.queue and not self.ending:
+                    self.ready.wait()
+                if not self.queue:
+                    return
+                packet, size = self.queue.popleft()
+            try:
+                if self.error is None:
+                    self.write(packet)
+            except RuntimeError as error:
+                self.error = str(error)
+            finally:
+                self.av.codec.av_packet_free(C.byref(packet))
+                with self.ready:
+                    self.queued -= size
+                    self.ready.notify()  # put(wait=True)
+
+    def write(self, packet):
+        if not self.headed:
+            self.begin(packet)
+        at(packet.value, PACKET_STREAM_INDEX, C.c_int).value = 0
+        self.av.codec.av_packet_rescale_ts(packet, Rational(1, self.rate), at(self.stream, STREAM_TIME_BASE, Rational))
+        self.av.check(self.av.format.av_interleaved_write_frame(self.context, packet), f"writing the {self.what}")
+
+    def begin(self, packet):
+        """Open the file and write its header."""
+        u, f = self.av.util, self.av.format
+        private = self.private_data(packet)
+        if private:
+            extradata = u.av_mallocz(len(private) + EXTRADATA_PADDING)
+            if not extradata:
+                raise RuntimeError(f"no memory for the {self.what}'s parameters")
+            C.memmove(extradata, private, len(private))
+            at(self.parameters, PAR_EXTRADATA, vp).value = extradata  # freed with the stream
+            at(self.parameters, PAR_EXTRADATA_SIZE, C.c_int).value = len(private)
+        self.av.check(f.avio_open(self.context.value + FORMAT_PB, self.url, AVIO_FLAG_WRITE), f"opening the {self.what}")
+        options = vp()
+        try:
+            for name, value in MUX_OPTIONS:
+                u.av_dict_set(C.byref(options), name, value, 0)
+            self.av.check(f.avformat_write_header(self.context, C.byref(options)), f"writing the {self.what}")
+            if u.av_dict_count(options):
+                raise RuntimeError("Matroska did not take its options")
+        finally:
+            u.av_dict_free(C.byref(options))
+        self.headed = True
+
+    def close(self):
+        """Write what is queued and end the file. Raises what writing met, unless put did."""
+        if self.context is None:
+            return
+        with self.ready:
+            self.ending = True
+            self.ready.notify()
+        self.thread.join()
+        f = self.av.format
+        try:
+            if self.headed and self.error is None:
+                try:
+                    self.av.check(f.av_write_trailer(self.context), f"writing the {self.what}")
+                except RuntimeError as error:
+                    self.error = str(error)
+        finally:
+            f.avio_closep(self.context.value + FORMAT_PB)
+            f.avformat_free_context(self.context)
+            self.context = None
+        if self.error is not None and not self.told:
+            self.told = True
+            raise RuntimeError(self.error)
+
+
+class VideoMuxer(Muxer):
+    """Muxer for h264_vaapi. The codec's private data is the first packet's SPS and PPS:
+    the encoder's own (a global header) are made before it encodes and do not match its
+    stream."""
+
+    def __init__(self, av, codec_context, path, fps, parameters=None):
+        super().__init__(av, codec_context, path, fps, "video", parameters)
+        rate = at(self.stream, STREAM_AVG_FRAME_RATE, Rational)
+        rate.num, rate.den = fps, 1  # as ffmpeg's -framerate: a file's frame rate is told from it
+
+    def private_data(self, packet):
+        sets = parameter_sets(C.string_at(at(packet.value, PACKET_DATA, vp).value,
+                                          at(packet.value, PACKET_SIZE, C.c_int).value))
+        if not sets:
+            raise RuntimeError("the first packet has no SPS and PPS")
+        return sets
+
+    def write(self, packet):
+        duration = at(packet.value, PACKET_DURATION, C.c_int64)
+        if not duration.value:
+            duration.value = 1  # a frame
+        super().write(packet)
+
+
+class Encoder:
+    """h264_vaapi on surfaces that GLES draws into, writing a Matroska file at output
+    (VideoMuxer), or into a replay (output from Replay.into)."""
+
+    def __init__(self, gles, width, height, fps, kbps, output, node=RENDER_NODE):
+        self.gles, self.width, self.height = gles, width, height
         self.av = av = AV()
         u, c = av.util, av.codec
         self.va = C.CDLL("libva.so.2")
@@ -560,9 +836,15 @@ class Encoder:
                             (b"colorspace", b"bt709"), (b"color_range", b"tv")):
             av.check(u.av_opt_set(ctx, name, value, 1), name.decode())
         av.check(c.avcodec_open2(ctx, codec, None), "h264_vaapi")
+        self.muxer = output(av, ctx, fps, 0, "video") if callable(output) else VideoMuxer(av, ctx, output, fps)
         self.packet = c.av_packet_alloc()
         self.targets = {}
-        self.frames_sent = 0
+        self.sent, self.frames_sent = vp(), 0  # the last frame encoded, and how many were
+
+    def started(self):
+        """Says when 0 s of the video is, which the sound is lined up with."""
+        self.muxer.start = time.time()
+        log("info", f"Input #0, zerocopy: start: {self.muxer.start:.6f}")
 
     def target(self, surface):
         """The Y and UV planes of a pool surface as framebuffers, imported once."""
@@ -587,9 +869,9 @@ class Encoder:
             self.targets[surface] = planes
         return self.targets[surface]
 
-    def encode(self, draw):
-        """One frame: draw(target) fills a surface, which is then encoded."""
-        self.send(self.prepare(draw))
+    def encode(self, draw, times=1):
+        """draw(target) fills a surface, which is then encoded as so many frames."""
+        self.send(self.prepare(draw), times)
 
     def prepare(self, draw):
         """A surface filled by draw(target), for send() or discard()."""
@@ -606,34 +888,394 @@ class Encoder:
     def discard(self, frame):
         self.av.util.av_frame_free(C.byref(frame))
 
-    def send(self, frame):
-        try:
+    def send(self, frame, times=1):
+        """Encode a prepared surface, kept for again() until the next one."""
+        self.discard(self.sent)
+        self.sent = frame
+        self.again(times)
+
+    def again(self, times):
+        """The last surface once more for each of so many frames: nothing is drawn."""
+        frame = self.sent
+        for _ in range(times):
             at(frame.value, FRAME_PTS, C.c_int64).value = self.frames_sent
+            key, self.muxer.key_wanted = self.muxer.key_wanted, False  # by a replay, to begin anew with
+            at(frame.value, FRAME_PICT_TYPE, C.c_int).value = PICTURE_TYPE_I if key else PICTURE_TYPE_NONE
             self.av.check(self.av.codec.avcodec_send_frame(self.context, frame), "encoding")
             self.frames_sent += 1
-        finally:
-            self.discard(frame)
-        self.drain()
+            self.drain()
 
     def drain(self):
         c = self.av.codec
         while True:
             result = c.avcodec_receive_packet(self.context, self.packet)
-            if result == AVERROR_EAGAIN or result < 0:
-                if result not in (AVERROR_EAGAIN, -541478725):  # AVERROR_EOF
+            if result < 0:
+                if result not in (AVERROR_EAGAIN, AVERROR_EOF):
                     self.av.check(result, "encoding")
                 return
-            data = C.string_at(at(self.packet, PACKET_DATA, vp).value, at(self.packet, PACKET_SIZE, C.c_int).value)
-            c.av_packet_unref(self.packet)
-            view = memoryview(data)
-            while view:
-                view = view[os.write(self.out, view):]
+            try:
+                self.muxer.put(self.packet)
+            finally:
+                c.av_packet_unref(self.packet)
 
     def finish(self):
-        if not self.frames_sent:
-            return  # h264_vaapi crashes when flushed without a frame (FFmpeg 8.1 and 9.0)
-        self.av.codec.avcodec_send_frame(self.context, None)
-        self.drain()
+        """The last frames, and the file ended."""
+        self.discard(self.sent)
+        if self.frames_sent:  # h264_vaapi crashes when flushed without a frame (FFmpeg 8.1 and 9.0)
+            self.av.codec.avcodec_send_frame(self.context, None)
+            self.drain()
+        self.muxer.close()
+
+    def close(self):
+        """After an error elsewhere: what is encoded so far ends as a whole file, as it
+        did when an ffmpeg wrote it and ended at the end of its input."""
+        self.discard(self.sent)
+        try:
+            self.muxer.close()
+        except RuntimeError as error:
+            log("error", f"zerocopy: {error}")
+
+
+# ---- The instant replay ----
+
+STARTS_FILE = "starts.json"  # main.STARTS_FILE
+# The last sound to save comes this much after it is asked for, at most: sound.py keeps
+# it back 0.5 s (KEPT_BACK), more on a busy computer.
+SOUND_WAIT_SEC = 1.5
+# And the keyframe it ends at, which is the next frame: one comes even of a still screen,
+# though not while the display changes.
+CUT_WAIT_SEC = 1
+# What a group's index says of a packet: its track's number, where it is in the file, its
+# size, pts, dts, duration, flags. An array: 5 minutes are 46,000 packets.
+INDEX_FIELDS = 7
+
+
+class Group:
+    """The packets of all tracks that came from one keyframe of the video to the next. Their
+    bytes are in a file without a name, which is gone once nothing here holds it, however
+    this process ends."""
+
+    def __init__(self, folder, first):
+        self.fd = None
+        self.first, self.size, self.index = first, 0, array.array("q")
+        self.fd = os.open(folder, os.O_TMPFILE | os.O_RDWR | os.O_CLOEXEC, 0o600)
+
+    def write(self, data):
+        """Where in the file data went."""
+        offset, left = self.size, memoryview(data)
+        while left:
+            left = left[os.pwrite(self.fd, left, offset + len(data) - len(left)):]
+        self.size += len(data)
+        return offset
+
+    def __del__(self):
+        if self.fd is not None:
+            os.close(self.fd)
+
+
+class Track:
+    """One recording of a replay, which its encoder takes for its Muxer. padding: samples the
+    encoder puts before the first, which players leave out."""
+
+    def __init__(self, replay, number, name, file, av, codec_context, rate, padding, what):
+        self.replay, self.number, self.name, self.file = replay, number, name, file
+        self.av, self.rate, self.padding, self.what = av, rate, padding, what
+        # Of its own: it is saved from after its encoder is gone, too.
+        self.parameters = vp(av.codec.avcodec_parameters_alloc())
+        av.check(av.codec.avcodec_parameters_from_context(self.parameters, codec_context), f"the {what}'s parameters")
+        self.start = None  # the real time of its 0 s
+        self.given = self.kept = 0  # the ends of the last packet put, and of the last one in a group
+        self.key_wanted = False  # the video's next frame is to be a keyframe (Encoder.send)
+        self.ended = False
+
+    def put(self, packet):
+        self.replay.put(self, packet)
+
+    def close(self):
+        self.replay.end(self)
+
+    def real(self, ticks):
+        return self.start + ticks / self.rate
+
+    def ticks(self, real):
+        return (real - self.start) * self.rate
+
+    def muxer(self, folder):
+        path = os.path.join(folder, self.file)
+        if self.name == "video":
+            return VideoMuxer(self.av, None, path, self.rate, self.parameters)
+        return Muxer(self.av, None, path, self.rate, self.what, self.parameters)
+
+
+class Save:
+    """What was asked for in folder: groups, from the first on, up to end in the video's
+    ticks. That is the keyframe after asked, once there is one."""
+
+    def __init__(self, folder, groups, asked):
+        self.folder, self.groups, self.asked, self.end = folder, groups, asked, None
+
+    def hold(self, groups):
+        self.groups += [group for group in groups if group not in self.groups]
+
+
+def libc(function, *args):
+    try:
+        getattr(C.CDLL("libc.so.6"), function)(*args)
+    except (OSError, AttributeError):  # not glibc: it is only for less memory
+        pass
+
+
+def keep_little_memory():
+    """A save passes its packets from thread to thread, and glibc keeps what they were in:
+    some 20 to 40 MiB after a few saves. malloc_trim (give_back_memory) leaves the free end
+    of each thread's memory, which goes back as it is freed with this set."""
+    libc("mallopt", M_TRIM_THRESHOLD, 1 << 20)
+
+
+def give_back_memory():
+    """What is free goes back to the system, in about 2 ms."""
+    libc("malloc_trim", 0)
+
+
+class Replay:
+    """The last seconds of a recording, encoded, up to limit bytes: whole groups, from a
+    keyframe on, so up to 2 s more than asked for. A save takes what is there, and it
+    begins anew with the frame after it. A thread writes the groups, as Muxer's does, and
+    another one the saves, one after another, while the recording goes on."""
+
+    def __init__(self, seconds, limit, folder):
+        keep_little_memory()
+        self.seconds, self.tracks = seconds, {}
+        self.off = {}  # the real time a sound's track has been turned off since, by name
+        self.groups, self.size = collections.deque(), 0
+        self.queue, self.queued, self.saves, self.ending = collections.deque(), 0, collections.deque(), False
+        self.uncut = []  # the saves the next keyframe ends
+        self.open = []   # those whose sound can still be coming: they hold the groups it is in
+        self.error = None
+        self.keep_in(folder, limit)
+        self.lock = threading.Lock()  # never held while a drive is written to
+        self.arrived, self.changed = threading.Condition(self.lock), threading.Condition(self.lock)
+        self.threads = [threading.Thread(target=target, daemon=True, name=name) for target, name in (
+            (self.keep_all, "replay"), (self.save_all, "replay saves"))]
+        for thread in self.threads:
+            thread.start()
+
+    def keep_in(self, folder, limit):
+        """The groups from the next keyframe on in folder; limit is for all there are."""
+        os.makedirs(folder, exist_ok=True)
+        self.folder, self.limit = folder, limit
+
+    def into(self, name, file):
+        """What makes the track of an encoder (Encoder's output, sound.SoundEncoder's)."""
+        def track(av, codec_context, rate, padding, what):
+            with self.lock:
+                self.tracks[name] = made = Track(self, len(self.tracks), name, file, av, codec_context, rate, padding,
+                                                 what)
+            return made
+        return track
+
+    def put(self, track, packet):
+        """A reference to the packet, to keep. Raises what keeping met."""
+        if self.error is not None:
+            raise RuntimeError(self.error)
+        copy = vp(track.av.codec.av_packet_clone(packet))
+        if not copy.value:
+            raise RuntimeError("no memory for a packet")
+        size = at(copy.value, PACKET_SIZE, C.c_int).value
+        with self.lock:
+            if self.queued and self.queued + size > MUX_QUEUE_BYTES:
+                track.av.codec.av_packet_free(C.byref(copy))
+                raise RuntimeError("the drive does not take the replay as fast as it is recorded")
+            track.given = at(copy.value, PACKET_PTS, C.c_int64).value + self.duration(track, copy)
+            self.queue.append((track, copy, size))
+            self.queued += size
+            self.arrived.notify()
+
+    def end(self, track):
+        with self.lock:
+            self.queue.append((track, None, 0))
+            self.arrived.notify()
+
+    @staticmethod
+    def duration(track, packet):
+        return at(packet.value, PACKET_DURATION, C.c_int64).value or (1 if track.name == "video" else 0)
+
+    def keep_all(self):
+        # SIGINT and SIGTERM are for the main thread, which ends the recording.
+        signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+        while True:
+            with self.lock:
+                while not self.queue and not self.ending:
+                    self.arrived.wait()
+                if not self.queue:
+                    return
+                track, packet, size = self.queue.popleft()
+                if packet is None:
+                    track.ended = True
+                    self.changed.notify_all()
+                    continue
+            try:
+                if self.error is None:
+                    self.keep(track, packet, size)
+            except OSError as error:
+                self.error = f"keeping the replay: {error.strerror}"
+            finally:
+                track.av.codec.av_packet_free(C.byref(packet))
+                with self.lock:
+                    self.queued -= size
+
+    def keep(self, track, packet, size):
+        pts, dts = (at(packet.value, offset, C.c_int64).value for offset in (PACKET_PTS, PACKET_DTS))
+        duration, flags = self.duration(track, packet), at(packet.value, PACKET_FLAGS, C.c_int).value
+        begins = track.name == "video" and flags & PACKET_FLAG_KEY
+        if begins:
+            group = Group(self.folder, pts)
+        elif self.groups:
+            group = self.groups[-1]
+        else:
+            return  # from before the video: sound comes after the picture it goes with
+        offset = group.write(C.string_at(at(packet.value, PACKET_DATA, vp).value, size))
+        dropped = []  # their files are closed after the lock
+        with self.lock:
+            if begins:
+                if self.uncut and pts >= self.uncut[0].asked:
+                    for save in self.open:
+                        save.hold(self.groups)
+                    for save in self.uncut:
+                        save.end = pts if save.end is None else save.end
+                    self.uncut.clear()
+                    dropped.extend(self.groups)
+                    self.groups.clear()
+                    self.size = 0
+                self.groups.append(group)
+            group.index.extend((track.number, offset, size, pts, dts, duration, flags))
+            self.size += size
+            track.kept = pts + duration
+            while track.name == "video" and len(self.groups) > 1 and (
+                    self.size > self.limit or track.kept - self.groups[1].first >= self.seconds * track.rate):
+                dropped.append(self.groups.popleft())
+                self.size -= dropped[-1].size
+            self.changed.notify_all()
+
+    def save(self, folder):
+        """Ask for what is kept now in folder, and begin anew."""
+        with self.lock:
+            video = self.tracks.get("video")
+            save = Save(folder, list(self.groups), video.given if video else 0)
+            self.saves.append(save)
+            if save.groups:
+                self.uncut.append(save)
+                self.open.append(save)
+                video.key_wanted = True
+            self.changed.notify_all()
+
+    def save_all(self):
+        signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+        while True:
+            with self.lock:
+                while not self.saves and not self.ending:
+                    self.changed.wait()
+                if not self.saves:
+                    return
+                save = self.saves.popleft()
+            try:
+                seconds = self.write_save(save)
+                log("info", "zerocopy: saved " + json.dumps({"folder": save.folder, "seconds": round(seconds, 3)}))
+            except (RuntimeError, OSError) as error:
+                log("warning", "zerocopy: not saved " + json.dumps({"folder": save.folder, "error": str(error)}))
+            del save  # its groups hold their files
+            give_back_memory()
+
+    def write_save(self, save):
+        """The tracks' files; the video's seconds."""
+        folder = save.folder
+        if not save.groups:
+            raise RuntimeError("nothing is kept yet")
+        with self.lock:
+            video = self.tracks["video"]
+            self.changed.wait_for(lambda: save.end is not None or self.error is not None or video.ended, CUT_WAIT_SEC)
+            if save.end is None:
+                save.end = video.given
+            begin, until = video.real(save.groups[0].first), video.real(save.end)
+            tracks = [track for track in self.tracks.values()
+                      if track.start is not None and self.off.get(track.name, until) > begin]
+            self.changed.wait_for(lambda: self.error is not None or all(
+                track.ended or track.real(track.kept) >= until for track in tracks), SOUND_WAIT_SEC)
+            save.hold(self.groups)
+            self.open.remove(save)
+            kept = [(group, group.index[:]) for group in save.groups]
+        starts, parts = {}, []
+        for track in tracks:
+            first = None
+            # The last packet that leaves nothing out at begin: a player skips its padding
+            # samples, as those before a recording's first. Half a tick is for the rounding.
+            for _, _, _, pts, *_ in self.packets(kept, track):
+                if first is not None and pts + track.padding > track.ticks(begin) + 0.5:
+                    break
+                first = pts
+            last = track.ticks(until) - 0.5
+            if first is not None and first < last:
+                zero = first + track.padding
+                starts[track.name] = track.real(zero)
+                parts.append((track, first, last, zero))
+        with open(os.path.join(folder, STARTS_FILE), "w", encoding="utf-8") as file:
+            json.dump(starts, file)
+        for part in parts:
+            self.write_track(folder, kept, *part)
+        return until - begin
+
+    @staticmethod
+    def packets(kept, track):
+        for group, index in kept:
+            for entry in range(0, len(index), INDEX_FIELDS):
+                if index[entry] == track.number:
+                    yield group, *index[entry + 1:entry + INDEX_FIELDS]
+
+    def write_track(self, folder, kept, track, first, last, zero):
+        """Its packets from first to before last, in a file whose 0 s is at zero."""
+        c = track.av.codec
+        muxer, packet = track.muxer(folder), vp(c.av_packet_alloc())
+        try:
+            for group, offset, size, pts, dts, duration, flags in self.packets(kept, track):
+                if not first <= pts < last:
+                    continue
+                track.av.check(c.av_new_packet(packet, size), "a packet")
+                data = os.pread(group.fd, size, offset)
+                if len(data) != size:
+                    raise RuntimeError("the replay is not whole")
+                C.memmove(at(packet.value, PACKET_DATA, vp).value, data, size)
+                for where, value in ((PACKET_PTS, pts - zero), (PACKET_DTS, dts - zero), (PACKET_DURATION, duration)):
+                    at(packet.value, where, C.c_int64).value = value
+                at(packet.value, PACKET_FLAGS, C.c_int).value = flags
+                muxer.put(packet, wait=True)
+                c.av_packet_unref(packet)
+        finally:
+            c.av_packet_free(C.byref(packet))
+            muxer.close()
+
+    def turned(self, name, on):
+        """A sound's track, silence while it is off: a save has none that is only that."""
+        with self.lock:
+            if on:
+                self.off.pop(name, None)
+            else:
+                self.off.setdefault(name, time.time())
+
+    def asked(self, command):
+        """Do what a line on stdin asks (listen)."""
+        if "save" in command:
+            self.save(os.fspath(command["save"]))
+        else:
+            self.keep_in(os.fspath(command["keep"]), int(command["bytes"]))
+
+    def close(self):
+        """After its encoders: what was asked for is written first."""
+        with self.lock:
+            self.ending = True
+            self.arrived.notify_all()
+            self.changed.notify_all()
+        for thread in self.threads:
+            thread.join()
 
 
 # ---- The framebuffers, from the plugin ----
@@ -1087,7 +1729,7 @@ class Planes:
         self.between = False          # none is lit since
         self.kinds = {}     # fb id of the game's plane -> Place.kind
         self.textures = {}  # (fb id, inode) -> texture, the least recently asked first
-        self.known = {}     # fb id -> [texture or None, shape, when it was last on screen]
+        self.known = {}     # fb id -> [texture or None, shape, when it was last on screen, and asked for]
         self.places = {}    # plane -> Place
         self.showed = {}    # plane -> fb id, at the last look
         self.asked = float("-inf")
@@ -1118,7 +1760,7 @@ class Planes:
             if self.places[plane].skip:
                 continue
             known = self.known.get(fb_id)
-            if known is None or now - known[2] > BUFFER_STALE_SEC:
+            if known is None or now - known[2] > BUFFER_STALE_SEC or now - known[3] > PLANES_REFRESH_SEC:
                 return True
             if self.showed.get(plane) != fb_id and self.display.shape(fb_id) != known[1]:
                 return True
@@ -1143,6 +1785,7 @@ class Planes:
                 raise RuntimeError("the plugin closed the screen socket")
             count, = PLANES_COUNT.unpack_from(message)
             lit, self.places, rest = {}, {}, list(fds)
+            before, new = dict(self.known), False
             for i in range(count):
                 reply = PLANE_REPLY.unpack_from(message, PLANES_COUNT.size + i * PLANE_REPLY.size)
                 plane, crtc, fb_id = reply[:3]
@@ -1152,13 +1795,19 @@ class Planes:
                     continue
                 lit[plane], self.places[plane] = fb_id, place
                 if not place.skip:
-                    self.known[fb_id] = [self.texture(fb_id, buffer, own), buffer[:4], now]
+                    texture = self.texture(fb_id, buffer, own)
+                    new = new or fb_id not in before or before[fb_id][0] != texture
+                    self.known[fb_id] = [texture, buffer[:4], now, now]
                 if place.primary:
                     # By the buffer it was read with, which may be newer than the
                     # plugin's: one shown as HDR begins or ends is never taken for
                     # the other kind.
                     self.kinds[place.fb] = kind = self.kind(place, buffer[2])
                     self.kinds.setdefault(fb_id, kind)
+            if new:
+                for fb_id, known in self.known.items():
+                    if fb_id not in lit.values():
+                        known[3] = float("-inf")
             self.asked = now
             composited = any(place.composited for place in self.places.values())
             if composited != self.composited:
@@ -1277,7 +1926,7 @@ def record_planes(display, planes, compositor, encoder, fps, stop):
     """The screen's planes as H.264 from encoder until stop has something in it. Each
     new picture of the game is read at the refresh that shows it, before the game
     gets the buffer back, and waits as a drawn surface for its frame (Pacer). What
-    moves over a still game is read again for every frame."""
+    moves over a still game is read again for every frame, or for all that are due."""
     def read():
         picture = planes.picture(time.monotonic())
         return picture and (encoder.prepare(lambda target: compositor.draw(picture[0], target)), picture[1])
@@ -1292,7 +1941,7 @@ def record_planes(display, planes, compositor, encoder, fps, stop):
     try:
         display.wait()
         pacer, progress, rate = Pacer(fps, time.monotonic()), Progress(), Rate(fps)
-        log("info", f"Input #0, zerocopy: start: {time.time():.6f}")
+        encoder.started()
         last, seen_at = shown, pacer.start
         while not stop:
             now = time.monotonic()
@@ -1307,19 +1956,23 @@ def record_planes(display, planes, compositor, encoder, fps, stop):
                         encoder.discard(held)
                     held, shown = newer
                     pacer.new, seen_at = True, now
-            for left in range(pacer.due(now), 0, -1):
-                if held is None:
-                    again = read()
-                    if again is None:
-                        pacer.frames -= left  # made up for once there is a picture
-                        if (now - seen_at > NO_FRAME_LIMIT_SEC
-                                and now - planes.changed > SCREEN_CHANGE_LIMIT_SEC):
-                            raise RuntimeError("the screen has had no picture for a second")
-                        break
+            # Reading that took longer than a frame: what it read is for the time it took too.
+            now = max(now, time.monotonic() - 1 / fps)
+            due = pacer.due(now)
+            if due and held is None:
+                again = read()
+                if again is not None:
                     held, shown = again
                     seen_at = now
+                else:
+                    pacer.frames -= due  # made up for once there is a picture
+                    due = 0
+                    if (now - seen_at > NO_FRAME_LIMIT_SEC
+                            and now - planes.changed > SCREEN_CHANGE_LIMIT_SEC):
+                        raise RuntimeError("the screen has had no picture for a second")
+            if due:
                 frame, held = held, None
-                encoder.send(frame)
+                encoder.send(frame, due)
                 progress.frame(encoder.frames_sent, now)
             try:
                 display.wait()
@@ -1330,7 +1983,7 @@ def record_planes(display, planes, compositor, encoder, fps, stop):
         if held is not None:
             encoder.discard(held)
     encoder.finish()
-    print(f"frame={encoder.frames_sent}\nprogress=end", file=sys.stderr, flush=True)
+    say(f"frame={encoder.frames_sent}\nprogress=end")
 
 
 # ---- gamescope's PipeWire stream ----
@@ -1522,32 +2175,42 @@ class Progress:
 
     def frame(self, count, now):
         if now - self.reported >= PROGRESS_EVERY_SEC:
-            print(f"frame={count}\nprogress=continue", file=sys.stderr, flush=True)
+            say(f"frame={count}\nprogress=continue")
             self.reported = now
 
 
-def record_stream(gles, stream, args, out, stop, screenshot=None):
-    """gamescope's stream (Stream) as H.264 to out until stop has something in it."""
+def record_stream(gles, stream, args, stop, screenshot=None):
+    """gamescope's stream (Stream) into args.output until stop has something in it."""
     converter = Converter(gles, "", IN_NONE)
-    encoder = Encoder(gles, *args.pipewire, args.fps, args.kbps, out, args.render_node)
+    encoder = Encoder(gles, *args.pipewire, args.fps, args.kbps, args.output, args.render_node)
+    try:
+        record_pictures(gles, stream, args, stop, screenshot, converter, encoder)
+    finally:
+        encoder.close()
+    say(f"frame={encoder.frames_sent}\nprogress=end")
+
+
+def record_pictures(gles, stream, args, stop, screenshot, converter, encoder):
     picture = first_picture(stream, screenshot or (lambda: Screenshot(gles)), stop)
     if picture is not None:
         log("info", f"zerocopy: PipeWire {picture[1][0]}x{picture[1][1]}, recorded at "
             f"{args.pipewire[0]}x{args.pipewire[1]}")
         pacer, progress = Pacer(args.fps, time.monotonic()), Progress()
-        # 0 s of the video, which the sound is lined up with.
-        log("info", f"Input #0, zerocopy: start: {time.time():.6f}")
+        encoder.started()
         while not stop:
             # Not longer, for stop: a signal does not end GStreamer's wait.
             newer = stream.pull(min(pacer.wait(time.monotonic()), 0.1))
             if newer is not None:
                 picture, pacer.new = newer, True
-            now = time.monotonic()
-            for _ in range(pacer.due(now)):
-                encoder.encode(lambda target: converter.draw(picture[0], target, picture[1]))
+            now, new = time.monotonic(), pacer.new
+            due = pacer.due(now)
+            if due and new:
+                encoder.encode(lambda target: converter.draw(picture[0], target, picture[1]), due)
+            elif due:
+                encoder.again(due)
+            if due:
                 progress.frame(encoder.frames_sent, now)
     encoder.finish()
-    print(f"frame={encoder.frames_sent}\nprogress=end", file=sys.stderr, flush=True)
 
 
 def stop_signals():
@@ -1563,7 +2226,7 @@ def run_pipewire(args):
     gles = Gles(args.render_node)
     stream = Stream(gles)
     try:
-        record_stream(gles, stream, args, sys.stdout.fileno(), stop)
+        record_stream(gles, stream, args, stop)
     finally:
         stream.close()
 
@@ -1590,8 +2253,11 @@ def run_planes(args):
         compositor = Compositor(gles, hooks)
         planes = Planes(gles, socket.socket(fileno=args.socket_fd), display, hdr=args.hdr, use=compositor.use,
                         frame=args.size)
-        encoder = Encoder(gles, *planes.frame, args.fps, args.kbps, sys.stdout.fileno(), args.render_node)
-        record_planes(display, planes, compositor, encoder, args.fps, stop)
+        encoder = Encoder(gles, *planes.frame, args.fps, args.kbps, args.output, args.render_node)
+        try:
+            record_planes(display, planes, compositor, encoder, args.fps, stop)
+        finally:
+            encoder.close()
     finally:
         display.close()
 
@@ -1607,12 +2273,19 @@ def run(args):
         raise RuntimeError("the screen has no framebuffer")
     width, height = screen.format[:2]
     converter = Converter(gles, hook, args.in_mode)
-    encoder = Encoder(gles, *(args.size or (width, height)), args.fps, args.kbps, sys.stdout.fileno(),
-                      args.render_node)
+    encoder = Encoder(gles, *(args.size or (width, height)), args.fps, args.kbps, args.output, args.render_node)
+    try:
+        record_screen(screen, source, converter, encoder, args, stop)
+    finally:
+        encoder.close()
+
+
+def record_screen(screen, source, converter, encoder, args, stop):
+    width, height = screen.format[:2]
     log("info", f"zerocopy: {width}x{height} "
         f"{screen.format[2].to_bytes(4, 'little').decode('ascii', 'replace')} modifier {screen.format[3]:#x}")
     started = time.monotonic()
-    log("info", f"Input #0, zerocopy: start: {time.time():.6f}")
+    encoder.started()
     last_seen = started
     progress = Progress()
     frame = 0
@@ -1629,13 +2302,14 @@ def run(args):
             source, last_seen = grabbed, now
         elif now - last_seen > NO_FRAME_LIMIT_SEC:
             raise RuntimeError("the screen has had no framebuffer for a second")
-        # Behind time, frames come one after another until it is caught up: the
-        # rate stays constant, as fps=<fps> keeps it on the ffmpeg path.
-        encoder.encode(lambda target: converter.draw(source, target, (width, height)))
-        frame += 1
+        # Behind time, this picture is for all the frames due: the rate stays
+        # constant, as fps=<fps> keeps it on the ffmpeg path.
+        behind = max(0, int((now - started) * args.fps) - frame)
+        encoder.encode(lambda target: converter.draw(source, target, (width, height)), 1 + behind)
+        frame += 1 + behind
         progress.frame(frame, now)
     encoder.finish()
-    print(f"frame={frame}\nprogress=end", file=sys.stderr, flush=True)
+    say(f"frame={frame}\nprogress=end")
 
 
 def frame_size(text):
@@ -1645,9 +2319,98 @@ def frame_size(text):
     return width, height
 
 
+def no_sound():
+    """"" when sound.py can record here, else why not (zerocopy.check has passed)."""
+    try:
+        import sound
+        return sound.check(AV())
+    except Exception as error:  # the video is recorded whatever is wrong with it
+        return f"{type(error).__name__}: {error}"
+
+
+class Sounds:
+    """The sounds that args ask for, recorded until stop(), into replay if there is one."""
+
+    TRACKS = {"sound": "audio", "mic": "mic"}  # as STARTS_FILE names them
+
+    def __init__(self, args, replay=None):
+        self.args, self.replay, self.recorders = args, replay, {}
+        self.lock, self.stopped, self.libraries = threading.Lock(), False, None
+        for name, wanted in (("sound", args.sound), ("mic", args.mic)):
+            if wanted:
+                self.record(name, *wanted)
+
+    def record(self, name, device, path):
+        args, mic = self.args, name == "mic"
+        try:
+            if self.libraries is None:
+                import sound
+                self.libraries = sound, AV(), sound.open_pulse()
+            sound, av, pulse = self.libraries
+            output = self.replay.into(self.TRACKS[name], path) if self.replay else path
+            self.recorders[name] = sound.Recorder(av, pulse, device, output, args.audio_codec, args.audio_kbps,
+                                                  mic and args.mic_mono, "microphone" if mic else "sound",
+                                                  functools.partial(self.told, name), after=self.recorders.get("sound"))
+        except Exception as error:  # goes on without, as when one fails later
+            log("error", f"{name}: {type(error).__name__}: {error}")
+
+    def microphone(self, wanted):
+        """[DEVICE, PATH] turns it on, None off. Its file goes on in the PATH it began in."""
+        with self.lock:
+            recorder = self.recorders.get("mic")
+            if self.stopped:
+                return
+            if self.replay:
+                self.replay.turned(self.TRACKS["mic"], bool(wanted))
+            if wanted and recorder is None:
+                self.record("mic", *wanted)
+            elif wanted:
+                recorder.resume(wanted[0])
+            elif recorder is not None:
+                recorder.pause()
+
+    def told(self, name, recorder):
+        if recorder.error:
+            log("error", f"{name}: {recorder.error}")
+        else:
+            if self.replay:
+                self.replay.tracks[self.TRACKS[name]].start = recorder.start
+            log("info", f"{name}: start: {recorder.start:.6f}")
+
+    def stop(self):
+        """End them all, in SOUND_STOP_SEC. A file not ended by then is readable all the same."""
+        with self.lock:
+            self.stopped = True
+        deadline = time.monotonic() + SOUND_STOP_SEC
+        for recorder in self.recorders.values():
+            recorder.stop(0)
+        for name, recorder in self.recorders.items():
+            if not recorder.stop(max(0, deadline - time.monotonic())):
+                log("warning", f"{name}: did not end in {SOUND_STOP_SEC} s")
+
+
+def listen(sounds, replay):
+    """Do what is asked for on stdin, in a thread."""
+    def read():
+        signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+        # Not sys.stdin: a thread waiting in it crashes Python as it exits.
+        with open(0, "rb", buffering=0, closefd=False) as asked:
+            for line in asked:
+                try:
+                    command = json.loads(line)
+                    if "mic" in command:
+                        sounds.microphone(command["mic"])
+                    else:
+                        replay.asked(command)
+                except (ValueError, TypeError, KeyError, AttributeError, OSError) as error:
+                    log("warning", f"zerocopy: not done: {type(error).__name__}: {error}")
+    threading.Thread(target=read, daemon=True, name="commands").start()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--output", metavar="PATH", help="the Matroska file")
     parser.add_argument("--socket-fd", type=int)
     parser.add_argument("--planes", metavar="CARD")
     parser.add_argument("--pipewire", type=frame_size, metavar="WxH")
@@ -1660,20 +2423,48 @@ def main():
     parser.add_argument("--kbps", type=int, default=12000)
     parser.add_argument("--fps", type=int, default=60)
     parser.add_argument("--render-node", default=RENDER_NODE)
+    parser.add_argument("--sound", nargs=2, metavar=("DEVICE", "PATH"), help="a PulseAudio source, and its file")
+    parser.add_argument("--mic", nargs=2, metavar=("DEVICE", "PATH"))
+    parser.add_argument("--mic-mono", action="store_true")
+    parser.add_argument("--audio-codec", choices=("aac", "opus"), default="aac")
+    parser.add_argument("--audio-kbps", type=int, default=160)
+    parser.add_argument("--replay", nargs=3, metavar=("SECONDS", "BYTES", "DIR"),
+                        help="keep the last SECONDS in DIR, and write them when asked to on stdin")
     args = parser.parse_args()
     reason = check()
     if reason:
         log("error", f"zerocopy: {reason}")
         sys.exit(EXIT_UNSUPPORTED)
     if args.check:
+        reason = no_sound()
+        if reason:
+            log("warning", f"{NO_SOUND}{reason}")
         return
     if args.socket_fd is None and args.pipewire is None:
         parser.error("--socket-fd or --pipewire is needed")
+    if args.output is None:
+        parser.error("--output is needed")
+    replay = None
+    if args.replay:
+        seconds, limit, folder = args.replay
+        try:
+            replay = Replay(float(seconds), int(limit), folder)
+        except OSError as error:
+            log("error", f"zerocopy: keeping the replay: {error.strerror}")
+            sys.exit(1)
+        args.output = replay.into("video", args.output)
+    sounds = Sounds(args, replay)
+    listen(sounds, replay)
     try:
         (run_pipewire if args.pipewire else run_planes if args.planes else run)(args)
     except (RuntimeError, OSError) as error:
         log("error", f"zerocopy: {error}")
         sys.exit(1)
+    finally:
+        # After the video's file is ended: that one matters more, should it take long.
+        sounds.stop()
+        if replay:
+            replay.close()
 
 
 if __name__ == "__main__":

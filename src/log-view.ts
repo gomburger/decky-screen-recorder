@@ -24,12 +24,13 @@ function reasonLines(reason: any): string[] {
 export function describe(entry: any, running = false) {
     const card = (state: string, color: string, lines: string[] = []) => ({ state: t(`log.${state}`), color, lines, problem: color !== GOOD_COLOR });
     if (entry.kind === "start") return card("start", ERROR_COLOR, [...(entry.code === "start_failed" ? [] : [t(`err.${entry.code}`)]), ...reasonLines(entry.reason)]);
+    if (entry.kind === "replay") return card("saved", GOOD_COLOR);
     if (entry.kind === "recovered") return card("recovered", GOOD_COLOR, [t("log.recovered.note")]);
     if (entry.kind === "recover_failed") return card("recover_failed", ERROR_COLOR, [t("log.recover_failed.note")]);
     if (entry.kind === "transfer") return card("problem", ERROR_COLOR, [t("log.transfer_failed")]);
     if (entry.kind === "problem") {
         return card("problem", ERROR_COLOR, entry.code === "mount_failed" ? [t("drive.mount_failed")]
-            : entry.code ? [t(`err.${entry.code}`)] : [t("log.unknown"), t("log.detail", { detail: entry.detail })]);
+            : entry.code ? [t(`err.${entry.code}`), ...reasonLines(entry.reason)] : [t("log.unknown"), t("log.detail", { detail: entry.detail })]);
     }
     const { fallback, problems } = entry;
     const lines = problems.flatMap((problem: any) => [t(`err.${problem.code}`), ...reasonLines(problem.reason)]);

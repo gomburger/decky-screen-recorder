@@ -57,6 +57,23 @@ test("PipeWire leaves Steam's menu alone, also within a comparison", () => {
     assert.equal(store.m_bForceSuppressBlur, true);
 });
 
+test("held while the replay keeps what KMS captures, unless the screen is to be left as it is", () => {
+    const kept = (replay, changes = {}) => {
+        watch.stateTold({ status: "idle", compare_step: "", method: "kms", original_colors: "auto", replay, finished: 0, error: "", error_count: 0, last_file: "", ...changes });
+        return store.m_bForceSuppressBlur;
+    };
+    assert.deepEqual(["starting", "on", "waiting", "on", "off"].map((state) => kept(state)), [true, true, false, true, false]);
+    assert.equal(kept("on", { original_colors: "always" }), true);
+    assert.equal(kept("on", { original_colors: "off" }), false);
+    assert.equal(kept("on", { method: "pw" }), false);
+    // An answer, with the choices among its prefs.
+    assert.equal(kept({ state: "on" }, { method: undefined, original_colors: undefined, prefs: { method: "kms", original_colors: "auto" } }), true);
+    assert.equal(kept({ state: "on" }, { method: undefined, original_colors: undefined, prefs: { method: "kms", original_colors: "off" } }), false);
+    // A recording holds it whatever the choice.
+    assert.equal(kept("paused", { status: "recording", original_colors: "off" }), true);
+    watch.stopWatching();
+});
+
 test("what Steam asks for meanwhile is its own again afterwards", () => {
     holdMenuBlur(true);
     store.SetForceSuppressBlur(true);   // an external display connected

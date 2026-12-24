@@ -3,9 +3,9 @@
 import { toaster } from "@decky/api";
 import { Focusable, Navigation } from "@decky/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { eventsHeard, getState, stopRecording } from "./backend";
+import { eventsHeard, getState, saveReplay, stopRecording } from "./backend";
 import { basename } from "./pure";
-import { DOT, LineIcon, h, shutter, t } from "./shared";
+import { DOT, LineIcon, REPLAY_ICON, h, shutter, t } from "./shared";
 import { holdMenuBlur, holdSystemButtons, playRecordingSound, takeSteamFocus } from "./steam-internals";
 
 const WATCH_MS = 2000;
@@ -21,48 +21,56 @@ export function rememberState(state: any) {
     cachedState = state;
 }
 
-// Steam's header shows an icon while recording (HeaderIcon). Each time the header
-// appears it asks for the state, and the panel and the recording watcher tell it
-// right away when the state changes.
-const capturingListeners = new Set<(capturing: boolean) => void>();
+// Of the instant replay: an answer has it in one (replay_view), an event by itself.
+const replayState = (s: any): string => s?.replay?.state ?? s?.replay ?? "off";
+const replaySaving = (s: any): boolean => !!(s?.replay_saving ?? s?.replay?.saving);
+
+// Steam's header shows an icon while recording, or while the instant replay keeps what
+// is played (HeaderIcon): "recording", "replay", or "" for none.
+// Each time the header appears it asks for the state, and the panel and the recording
+// watcher tell it right away when the state changes.
+type Header = "" | "recording" | "replay";
+const headerOf = (s: any): Header => (s?.capturing ? "recording" : replayState(s) === "on" ? "replay" : "");
+const headerListeners = new Set<(header: Header) => void>();
 
 // The newest state the icon has shown, and the newest the watch has read: an
 // answer that comes after a newer event must not undo it.
 let iconSeq = 0;
-let iconCapturing: boolean | null = null;
+let iconHeader: Header | null = null;
 let watchSeq = 0;
 
-export function notifyCapturing(state: any) {
+export function notifyHeader(state: any) {
     if (state?.seq < iconSeq) return;
     iconSeq = state?.seq ?? iconSeq;
-    const capturing = !!(state && state.capturing);
-    iconCapturing = capturing;
-    capturingListeners.forEach((listener) => listener(capturing));
+    const header = headerOf(state);
+    iconHeader = header;
+    headerListeners.forEach((listener) => listener(header));
 }
 
-function useCapturing() {
-    const [capturing, setCapturing] = useState(!!cachedState?.capturing);
+function useHeader() {
+    const [header, setHeader] = useState<Header>(headerOf(cachedState));
     useEffect(() => {
-        capturingListeners.add(setCapturing);
+        headerListeners.add(setHeader);
         // Newer than the panel's last state, where an event came since.
-        if (iconCapturing !== null) setCapturing(iconCapturing);
-        getState().then(notifyCapturing).catch(() => {});
-        return () => { capturingListeners.delete(setCapturing); };
+        if (iconHeader !== null) setHeader(iconHeader);
+        getState().then(notifyHeader).catch(() => {});
+        return () => { headerListeners.delete(setHeader); };
     }, []);
-    return capturing;
+    return header;
 }
 
-// In Steam's header while recording (addHeaderIcon): as Steam's own it can be focused,
-// turns white then, and stops the recording when pressed. Its dot blinks as Steam's
-// does each time the header comes up: out and back three times, then it stays.
+// In Steam's header (addHeaderIcon): as Steam's own it can be focused, turns white then,
+// and stops the recording when pressed, or saves the replay. The recording's dot blinks
+// as Steam's does each time the header comes up: out and back three times, then it
+// stays. The replay's, there for hours, does not.
 const HEADER_ICON_STYLE = `
-.sr-header-icon { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.sr-header-icon { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; cursor: pointer; color: #fff; }
 .sr-header-icon:hover { background: #ffffff4d; }
-.sr-header-icon.gpfocus { background: #fff; }
+.sr-header-icon.gpfocus { background: #fff; color: #0e141b; }
 .sr-header-dot { animation: sr-header-blink 1.5s cubic-bezier(0.5, 0, 1, 1) 6 alternate; }
 @keyframes sr-header-blink { from { opacity: 1; } to { opacity: 0; } }`;
 
-function HeaderStopButton() {
+function HeaderButton({ label, onPress, children }: any) {
     const element = useRef<HTMLElement | null>(null);
     useLayoutEffect(() => () => {
         // Gone while focused, as after a press: the battery next to it takes the
@@ -75,16 +83,21 @@ function HeaderStopButton() {
         className: "sr-header-icon",
         noFocusRing: true,
         role: "button",
-        "aria-label": t("action.stop"),
-        onOKActionDescription: t("action.stop"),
-        onActivate: () => { stopRecording().catch(() => {}); },
-    },
-        h("style", null, HEADER_ICON_STYLE),
-        h("div", { className: "sr-header-dot", style: { ...DOT, background: "#d94126", border: "0.5px solid #000", boxShadow: "0 0 4px 4px #ff000040" } }));
+        "aria-label": label,
+        onOKActionDescription: label,
+        onActivate: onPress,
+    }, h("style", null, HEADER_ICON_STYLE), children);
 }
 
 export function HeaderIcon() {
-    return useCapturing() ? h(HeaderStopButton, null) : null;
+    const header = useHeader();
+    if (!header) return null;
+    if (header === "recording") {
+        return h(HeaderButton, { key: "stop", label: t("action.stop"), onPress: () => { stopRecording().catch(() => {}); } },
+            h("div", { className: "sr-header-dot", style: { ...DOT, background: "#d94126", border: "0.5px solid #000", boxShadow: "0 0 4px 4px #ff000040" } }));
+    }
+    return h(HeaderButton, { key: "replay", label: t("replay.save.clip"), onPress: () => { askReplay(); } },
+        h(LineIcon, { shapes: REPLAY_ICON }));
 }
 
 // The same while recording: Steam's header, above the list, tells that.
@@ -115,12 +128,21 @@ let compareError = "";
 
 let seenEnded: number | null = null;
 let seenShortcutStarts: number | null = null;
+let seenReplayRequests: number | null = null;
+let seenReplaysSaved: number | null = null;
 
-const busy = (s: any) => s.status !== "idle" || !!s.compare_step;
+// The replay goes on for hours, and tells of itself with events: it is asked about only
+// while a clip is saved, or where there are no events.
+export const busy = (s: any) => s.status !== "idle" || !!s.compare_step || replaySaving(s)
+    || (["starting", "on"].includes(replayState(s)) && !(eventsHeard() && backendSends));
 // From before the first frame. A comparison goes through the methods one by one.
 // An answer has the method among its prefs, an event by itself (watch_state).
 const recordsKms = (s: any) => ["starting", "recording"].includes(s.status)
     && (s.compare_step || s.method || s.prefs?.method) === "kms";
+// Not with the original colors off, which leaves the screen as it is: for as long as the
+// replay goes on, that is Steam's blur too.
+const keepsKms = (s: any) => ["starting", "on"].includes(replayState(s)) && (s.method || s.prefs?.method) === "kms"
+    && (s.original_colors || s.prefs?.original_colors) !== "off";
 
 // One state, asked for or told: raises the toasts for what changed since the last
 // one. They are totals, so a state seen twice, or one missed, changes nothing but
@@ -128,19 +150,31 @@ const recordsKms = (s: any) => ["starting", "recording"].includes(s.status)
 function observe(s: any, quiet: boolean) {
     if (s.seq < watchSeq) return;
     watchSeq = s.seq ?? watchSeq;
-    holdMenuBlur(recordsKms(s));
+    holdMenuBlur(recordsKms(s) || keepsKms(s));
     holdSystemButtons(!!s.shortcut_held);
-    const sounds = !!(s.sounds ?? s.prefs?.sounds);
-    if (!quiet && sounds && seenEnded !== null && s.ended > seenEnded) playRecordingSound("stop");
+    const sounds = s.sounds ?? s.prefs?.sounds ?? {};
+    if (!quiet && sounds.stop && seenEnded !== null && s.ended > seenEnded) playRecordingSound("stop");
     seenEnded = s.ended;
     // The shortcut started one: what the record button does here, done here.
     if (!quiet && seenShortcutStarts !== null && s.shortcut_starts > seenShortcutStarts) {
-        if (sounds) playRecordingSound("start");
+        if (sounds.start) playRecordingSound("start");
         if (s.close_on_start ?? s.prefs?.close_on_start) Navigation?.CloseSideMenus?.();
     }
     seenShortcutStarts = s.shortcut_starts;
-    const saved = seenFinished !== null ? Math.max(s.finished - seenFinished, 0) : 0;
-    const failed = seenErrorCount !== null && s.error && s.error_count > seenErrorCount;
+    // The replay goes on without a watch, so what comes of it is told without one too:
+    // the sound as a clip is asked for, by whatever button, and a toast once it is saved.
+    if (sounds.replay && seenReplayRequests !== null && s.replay_requests > seenReplayRequests) playRecordingSound("highlight");
+    seenReplayRequests = s.replay_requests;
+    const clips = seenReplaysSaved !== null ? Math.max(s.replays_saved - seenReplaysSaved, 0) || 0 : 0;
+    seenReplaysSaved = s.replays_saved;
+    // Only one saved as asked can go untold.
+    const told = (s.saved_toast ?? s.prefs?.saved_toast) !== false;
+    if (clips && told) toast(t("toast.replay"), basename(s.last_file), sounds.replay);
+    const saved = seenFinished !== null ? Math.max(s.finished - seenFinished - clips, 0) : 0;
+    const newError = seenErrorCount !== null && s.error && s.error_count > seenErrorCount;
+    const replayFailed = newError && s.error.startsWith("replay_");
+    if (replayFailed) toast(t("toast.replay.failed"), t(`err.${s.error}`));
+    const failed = newError && !replayFailed;
     if (s.compare_step || comparing) {
         compareSaved += saved;
         if (failed) compareError = s.error;
@@ -157,12 +191,10 @@ function observe(s: any, quiet: boolean) {
         // The stop sound has just said it.
         // A sleep's recording is saved as any other, with why it ended instead of its name.
         const slept = failed && s.error === "slept";
-        // Only one saved as asked can go untold.
-        const told = (s.saved_toast ?? s.prefs?.saved_toast) !== false;
-        if (saved && (slept || told)) toast(t("toast.saved"), slept ? t("err.slept") : basename(s.last_file), sounds);
+        if (saved && (slept || told)) toast(t("toast.saved"), slept ? t("err.slept") : basename(s.last_file), sounds.stop);
         if (failed && !(slept && saved)) toast(t("toast.failed"), t(`err.${s.error}`));
     }
-    notifyCapturing(s);
+    notifyHeader(s);
     seenFinished = s.finished;
     seenErrorCount = s.error_count;
     if (busy(s)) {
@@ -182,6 +214,15 @@ export function checkRecording() {
         observe(s, false);
         setWatchPeriod();
         return s;
+    }).catch(() => null);
+}
+
+// Save what the replay keeps: the header's icon and the panel's button. Its answer is
+// observed as an event would be, for where there are none.
+export function askReplay() {
+    return saveReplay().then(({ state }: any) => {
+        stateTold(state);
+        return state;
     }).catch(() => null);
 }
 

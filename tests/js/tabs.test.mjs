@@ -24,21 +24,26 @@ globalThis.DFL = { findSP: () => null };
 const stored = {};
 globalThis.localStorage = { getItem: (key) => stored[key] ?? null, setItem: (key, value) => { stored[key] = value; } };
 
-const { ButtonGlyph } = await import("../../src/shared.ts");
+const { ButtonGlyph, DottedIcon, LineIcon } = await import("../../src/shared.ts");
 const focus = await import("../../src/focus.ts");
 const { App } = await import("../../src/panel.ts");
+const { ReplaySaveButton, StoreNote, StoreSlider, storeAdvice } = await import("../../src/replay.ts");
 const { openRemoveDrive } = await import("../../src/player.ts");
-const { TAB_FOLD_PX, TAB_GAP_FOLD_PX, TABS, TabPage, TabRow, foldTabs, shownTabs, useTab } = await import("../../src/tabs.ts");
+const { TAB_FOLD_PX, TAB_GAP_FOLD_PX, TABS, TabPage, TabRow, foldTabs, useTab } = await import("../../src/tabs.ts");
 const { rememberState } = await import("../../src/watch.ts");
 
 const all = (node) => (Array.isArray(node) ? node.flatMap(all)
     : node && typeof node === "object" ? [node, ...all(node.children ?? []), ...all(node.props.children ?? [])] : []);
 const state = (changes = {}, prefs = {}) => ({
     status: "idle", capturing: false, elapsed: 0, error: "", compare_step: "", original_color: "pale", planes_usable: true,
-    hdr_settings: true, buttons: ["steam", "menu"], preview_kbps: { 800: 1, 1080: 1 }, max_heights: [0, 720], audio_codecs: ["aac", "opus"], audio_kbps_choices: [128, 160], output_dir: "/v",
+    hdr_settings: true, buttons: ["steam", "menu"], preview_kbps: { 800: 1, 1080: 1 }, max_heights: [0, 720], audio_codecs: ["aac", "opus"], audio_kbps_choices: [160, 128], output_dir: "/v",
     output_dir_custom: true, free_gb: 1, latest_file: "/v/a.mp4", recordings: 512, recordings_bytes: 10.9 * 1024 ** 3, transfer: null,
+    replay: { state: "off", saving: false, seconds: [30, 60, 90, 120, 150, 180, 210, 240, 270, 300], size: [1280, 800], bytes: 46 * 1024 ** 2,
+        suits: { memory: "good", ssd: "possible", auto: "good" }, auto_place: "memory", memory_seconds: 30, ssd_room: 2.9 * 1024 ** 3, ssd_hour: 5.5 * 1024 ** 3 },
+    defaults: { method: "kms", original_colors: "auto", quality: "preset_default", max_height: 0, fps: 60, audio_codec: "aac", audio_kbps: 160 },
     prefs: { method: "kms", original_colors: "auto", quality: "custom", custom_mbps: 10, max_height: 0, fps: 60, hdr_paper_white: 203,
-        audio_codec: "aac", audio_kbps: 160, mic: false, mic_mode: "mix", shortcut: true, shortcut_buttons: ["steam", "menu"], tools: true, ...prefs },
+        audio_codec: "aac", audio_kbps: 160, mic: false, mic_mode: "mix", shortcut: true, shortcut_buttons: ["steam", "menu"], tools: true, sounds: { start: true, stop: true, replay: true },
+        replay: false, replay_seconds: 30, replay_store: "auto", replay_shortcut: false, replay_shortcut_buttons: ["steam", "r5"], ...prefs },
     ...changes });
 // The status card, which is the record button, drawn.
 const recordCard = (nodes) => {
@@ -59,32 +64,172 @@ beforeEach(() => { cells = []; at = 0; effects = []; layoutEffects = []; });
 test("each tab has its own controls, in order", () => {
     assert.deepEqual(slots("display", state()).ids, ["method", "original", "quality", "customMbps", "maxHeight", "fps", "hdrPeak", "hdrPaperWhite"]);
     assert.deepEqual(slots("audio", state()).ids, ["audioCodec", "audioKbps", "mic", "micMono", "micMode"]);
-    assert.deepEqual(slots("options", state()).ids, ["closeOnStart", "sounds", "savedToast", "shortcut", "shortcutButtons", "tools"]);
-    const buttons = slots("tools", state()).nodes.filter((node) => node.type === "ButtonItem");
-    assert.deepEqual(buttons.map((node) => node.children[0].children?.[0] ?? node.children[0]), ["Show Color Test Pattern", "Compare PipeWire and KMS", "View Log"]);
+    assert.deepEqual(slots("options", state()).ids, ["closeOnStart", "sounds", "savedToast", "shortcut", "shortcutButtons", "tools", "log"]);
+    assert.deepEqual(slots("replay", state()).ids, ["replay", "replaySeconds", "replayShortcut", "replayButtons", "replayStore"]);
+    const buttons = slots("options", state()).nodes.filter((node) => node.type === "ButtonItem");
+    assert.deepEqual(buttons.slice(2).map((node) => node.children[0].children?.[0] ?? node.children[0]), ["View Log", "Show Color Test Pattern", "Compare PipeWire and KMS"]);
     assert.deepEqual(slots("saved", state()).ids, ["last", "recordings", "change"]);
     // The first where none, or one no longer there, is kept.
     assert.equal(slots("gone", state()).ids[0], "method");
 });
 
-test("the tools are there only when asked for", () => {
-    const row = ({ nodes }) => nodes.find((node) => node.type === TabRow).props;
-    const on = row(slots("tools", state()));
-    assert.deepEqual([on.tabs, on.tab], [TABS, "tools"]);
-    const off = slots("tools", state({}, { tools: false }));
-    assert.deepEqual(row(off).tabs, ["display", "audio", "options", "saved"]);
-    assert.equal(row(off).tab, "display");
-    assert.equal(off.ids[0], "method");
+test("each recording sound is turned on and off by itself", () => {
+    const told = [];
+    answers.set_sound = (...given) => { told.push(given); return new Promise(() => {}); };
+    const row = slots("options", state({}, { sounds: { start: false, stop: true, replay: true } })).named.find((node) => node.props.id === "sounds").children[0];
+    const shown = all(row.type(row.props)).filter((node) => node.props.role === "switch");
+    assert.deepEqual(shown.map((node) => [node.children.at(-1), node.props["aria-checked"]]), [["Start", false], ["Stop", true], ["Replay", true]]);
+    for (const { props } of shown) props.onActivate();
+    assert.deepEqual(told, [["start", true], ["stop", false], ["replay", false]]);
+    // The Field around them would keep a touched one's focus on the last that had it.
+    for (const { props } of shown) {
+        let stopped = 0;
+        props.onMouseDown?.({ stopPropagation: () => stopped++ });
+        assert.equal(stopped, 1);
+    }
+    delete answers.set_sound;
 });
 
-test("L1 and R1 are shown at the ends while the tools are not", () => {
-    const row = (tools) => {
-        cells = []; at = 0;
-        return all(TabRow({ tabs: shownTabs(tools), tab: "display", onTab() {} }))
-            .filter((node) => node.props.role === "tab" || node.type === ButtonGlyph).map((node) => node.props.name ?? node.props.key);
+test("while recording only what it is made with cannot be changed", () => {
+    for (const status of ["starting", "recording", "saving"]) {
+        const off = (tab) => slots(tab, state({ status, capturing: status === "recording", size: [1, 1] })).named.slice(1)
+            .filter((node) => node.children[0].props.disabled).map((node) => node.props.id);
+        assert.deepEqual(off("display"), slots("display", state()).ids);
+        assert.deepEqual(off("audio"), slots("audio", state()).ids);
+        assert.deepEqual(off("options"), []);
+        assert.deepEqual(off("replay"), []);
+    }
+    // The microphone goes on and off where the backend says it can; how it is saved stays.
+    const audio = slots("audio", state({ status: "recording", capturing: true, size: [1, 1], mic_switchable: true }, { mic: true })).named.slice(1);
+    assert.deepEqual(audio.filter((node) => !node.children[0].props.disabled).map((node) => node.props.id), ["mic"]);
+});
+
+test("while the replay holds a game's last moments, only the microphone can be changed, and the tabs say why", () => {
+    const look = (tab, replay, changes = {}) => {
+        const { nodes, named } = slots(tab, state({ replay: { ...state().replay, state: replay }, ...changes }, { mic: true }));
+        return {
+            free: named.slice(1).filter((node) => !node.children[0].props.disabled).map((node) => node.props.id),
+            told: nodes.flatMap((node) => node.children ?? []).filter((child) => / (while recording|during a replay)$/.test(child)),
+        };
     };
-    assert.deepEqual(row(false), ["l1", "display", "audio", "options", "saved", "r1"]);
-    assert.deepEqual(row(true), TABS);
+    for (const replay of ["on", "starting"]) {
+        assert.deepEqual(look("display", replay), { free: [], told: ["Cannot be changed during a replay"] });
+        assert.deepEqual(look("audio", replay, { mic_switchable: replay === "on" }),
+            { free: replay === "on" ? ["mic"] : [], told: ["Only the mic can change during a replay"] });
+        assert.deepEqual(look("replay", replay).free, slots("replay", state()).ids);
+    }
+    // As much room over it, with the 4 px under the tabs, as under it.
+    const note = slots("audio", state({ status: "recording", capturing: true, size: [1, 1] })).nodes.find((node) => node.props?.first);
+    const { paddingTop, paddingBottom } = note.type({ ...note.props, children: note.children }).props.style;
+    assert.equal(parseInt(paddingTop) + 4, parseInt(paddingBottom));
+    // A lock before it, so that it is not taken for an option's own note.
+    const [lock, words] = note.children[0].children;
+    assert.deepEqual([lock.props.size, lock.props.shapes.map(([shape]) => shape), words], [13, ["rect", "path"], "Cannot be changed while recording"]);
+    // Nothing is lost by a change: no game runs, or it is off.
+    for (const replay of ["off", "waiting"]) {
+        for (const tab of ["display", "audio"]) assert.deepEqual(look(tab, replay), { free: slots(tab, state()).ids, told: [] });
+    }
+    // A recording says so too: the microphone only where it can be.
+    const every = "Cannot be changed while recording", mic = "Only the mic can change while recording";
+    for (const [changes, told] of [[{ status: "starting" }, mic], [{ status: "recording", mic_switchable: true }, mic],
+        [{ status: "recording" }, every], [{ status: "starting", compare_step: "pw" }, every], [{ status: "saving" }, every]]) {
+        const recording = { capturing: changes.status === "recording", size: [1, 1], ...changes };
+        assert.deepEqual(look("display", "paused", recording).told, [every]);
+        assert.deepEqual(look("audio", "off", recording).told, [told]);
+        assert.deepEqual(look("options", "off", recording).told, []);
+    }
+});
+
+test("the record card shows the microphone at the end of what is recorded", () => {
+    // The lines, the one with the microphone's sign marked.
+    const lines = (changes, prefs) => all(recordCard(slots("saved", state(changes, prefs)).nodes)).find((node) => node.props?.className === "sr-record-notes")
+        .children[0].children.filter(Boolean).map((note) => {
+            const [line] = note.children;
+            if (typeof line === "string") return line;
+            assert.equal(line.children[1].props["aria-label"], "Record Microphone");
+            return `${line.children[0]} (mic)`;
+        });
+    assert.deepEqual(lines({}, { mic: true }), ["Ready · KMS · 60 FPS (mic)"]);
+    assert.deepEqual(lines({}, { mic: false }), ["Ready · KMS · 60 FPS"]);
+    const recording = { status: "recording", capturing: true, size: [1280, 800], kbps: 12000, fps: 60, hdr: "" };
+    assert.deepEqual(lines({ ...recording, mic_recorded: true }, { mic: true }), ["1280x800 · 12 Mbps", "60 FPS SDR (mic)"]);
+    assert.deepEqual(lines({ ...recording, hdr: "external", mic_recorded: true }, { mic: true }), ["1280x800 · 12 Mbps", "60 FPS HDR → SDR", "HDR10 display (mic)"]);
+    // Folded, the lines gone, beside the title or the timer, as far as it is folded.
+    const folded = (changes, prefs) => {
+        const nodes = all(recordCard(slots("saved", state(changes, prefs)).nodes));
+        const title = nodes.find((node) => node.props?.className === "sr-record-title");
+        assert.equal(title.props.style.whiteSpace, "nowrap");
+        assert.match(nodes.find((node) => node.type === "style").children[0], /\.sr-record-mic \{ [^}]*opacity: var\(--sr-card-fold, 0\); \}/);
+        return title.children.map((child) => child?.props?.className ?? child).filter(Boolean);
+    };
+    assert.deepEqual(folded({}, { mic: true }), ["Start Recording", "sr-record-mic"]);
+    assert.deepEqual(folded({}, { mic: false }), ["Start Recording"]);
+    assert.equal(folded({ ...recording, mic_recorded: true }, { mic: true })[1], "sr-record-mic");
+    for (const changes of [{ ...recording, mic_recorded: false }, { status: "saving" }, { compare_step: "pw" }]) {
+        assert.equal(folded(changes, { mic: true }).length, 1);
+    }
+    // On, but it has no device or failed.
+    assert.deepEqual(lines({ ...recording, mic_recorded: false }, { mic: true }), ["1280x800 · 12 Mbps", "60 FPS SDR"]);
+});
+
+test("the tools unfold under a button at the end of the settings", async () => {
+    const shown = (tools, changes) => {
+        const { ids, nodes, named } = slots("options", state(changes, { tools }));
+        const button = named.find((node) => node.props.id === "tools").children[0];
+        return { ids, open: button.children[0].props.open, button, patterns: nodes.filter((node) => node.children?.[0] === "Show Color Test Pattern").length };
+    };
+    const folded = shown(false);
+    assert.deepEqual([folded.ids.at(-1), folded.open, folded.patterns], ["tools", false, 0]);
+    const open = shown(true);
+    assert.deepEqual([open.ids.at(-1), open.open, open.patterns], ["log", true, 1]);
+    // Also while recording.
+    const told = [];
+    answers.set_tools = (value) => { told.push(value); return new Promise(() => {}); };
+    const recording = { status: "recording", capturing: true, size: [1, 1] };
+    for (const { button } of [folded, open, shown(false, recording)]) {
+        assert.equal(!!button.props.disabled, false);
+        button.props.onClick();
+    }
+    assert.deepEqual(told, [true, false, true]);
+    delete answers.set_tools;
+    // The mark turns over as they unfold.
+    const mark = (props) => all(props.type(({ ...props.props, children: props.children }))).find((node) => node.props.style?.transform)?.props.style.transform;
+    assert.deepEqual([mark(folded.button.children[0]), mark(open.button.children[0])], ["none", "rotate(180deg)"]);
+    // The tab they had is the settings' now.
+    assert.equal(slots("tools", state()).ids[0], "closeOnStart");
+});
+
+test("the tabs are as wide as each other, with nothing beside them", () => {
+    cells = []; at = 0;
+    const row = all(TabRow({ tab: "display", onTab() {} })).find((node) => node.props.className === "sr-tabs");
+    assert.deepEqual(row.children.flat().map((node) => node.props.key), TABS);
+    assert.deepEqual(TABS, ["display", "audio", "replay", "options", "saved"]);
+});
+
+test("a recording made by a fallback has a dot on the way to the log view", () => {
+    // On the settings' tab, on the tools' button while they are folded, then on the log's.
+    const dots = (changes, tools) => {
+        const { nodes } = slots("options", state(changes, { tools }));
+        const row = nodes.find((node) => node.type === TabRow);
+        const found = { tab: all(row.type(row.props)).filter((node) => node.props.role === "tab" && all(node).some((child) => child.type === DottedIcon)).map((node) => node.props.key) };
+        for (const icon of ["tools", "log"]) {
+            const label = nodes.find((node) => node.props.icon === icon);
+            const drawn = label ? all(label.type({ ...label.props, children: label.children })) : [];
+            found[icon] = drawn.filter((node) => node.type === DottedIcon).length;
+            // The plain icon is there where the dotted one is not.
+            assert.equal(drawn.filter((node) => [LineIcon, DottedIcon].includes(node.type)).length, label ? 1 : 0);
+        }
+        return found;
+    };
+    assert.deepEqual(dots({}, true), { tab: [], tools: 0, log: 0 });
+    assert.deepEqual(dots({ fallback_unseen: true }, false), { tab: ["options"], tools: 1, log: 0 });
+    assert.deepEqual(dots({ fallback_unseen: true }, true), { tab: ["options"], tools: 0, log: 1 });
+    // Told in words too.
+    const row = slots("display", state({ fallback_unseen: true })).nodes.find((node) => node.type === TabRow);
+    const dotted = all(row.type(row.props)).find((node) => node.type === DottedIcon);
+    const icon = all(DottedIcon(dotted.props));
+    assert.equal(icon.find((node) => node.props.role === "img").props["aria-label"], "Fallback method");
+    assert.deepEqual(icon.find((node) => node.type === LineIcon).props.shapes, dotted.props.shapes);
 });
 
 test("the last recording, the list and the save folder are buttons that tell what they are", () => {
@@ -93,7 +238,7 @@ test("the last recording, the list and the save folder are buttons that tell wha
         const told = nodes.filter((node) => node.props.name && "side" in node.props || ["last", "recordings"].includes(node.props.icon));
         return { ids, named, told: told.map((node) => [node.props.name, node.props.side, node.children[0], node.props.icon]) };
     };
-    const last = ["Last Recording", undefined, "2026-12-15 01:42:23 · KMS", "last"];
+    const last = ["Last Recording", undefined, "2026-12-15 01:42 · KMS", "last"];
     const list = ["Recordings", undefined, "512 saved · 10.9 GB", "recordings"];
     const changes = { latest_file: "/v/Recording_20261215-014223_kms.mp4" };
     const idle = saved(changes);
@@ -121,14 +266,15 @@ test("the last recording, the list and the save folder are buttons that tell wha
 });
 
 test("the shortcut's buttons can be chosen while it is off", () => {
-    const { ids, named } = slots("options", state({}, { shortcut: false }));
+    const { ids, named } = slots("options", state({}, { shortcut: false, tools: false }));
     assert.equal(ids.at(-2), "shortcutButtons");
     assert.equal(!!named.at(-2).children[0].props.disabled, false);
     // Its note shows STEAM and ⋯ as their pictures.
     const note = all(named.at(-3).children[0].props.description).filter((node) => node.type === ButtonGlyph);
     assert.deepEqual(note.map((node) => [node.props.name, node.props.inline]), [["steam", true], ["qam", true]]);
     // Not where they cannot be read.
-    assert.deepEqual(slots("options", state({ buttons: [] })).ids, ["closeOnStart", "sounds", "savedToast", "tools"]);
+    assert.deepEqual(slots("options", state({ buttons: [] }, { tools: false })).ids, ["closeOnStart", "sounds", "savedToast", "tools"]);
+    assert.deepEqual(slots("replay", state({ buttons: [] })).ids, ["replay", "replaySeconds", "replayStore"]);
 });
 
 test("the microphone's options are there without it, but off", () => {
@@ -264,12 +410,42 @@ test("the record card folds to one line as the pinned panel scrolls, and the roo
     assert.equal(focus.pinnedTopStyle(50).boxShadow, undefined);
 });
 
+test("a page shorter than the panel gets all of its room at once", async () => {
+    const { givePageRoom } = await import("../../src/panel.ts");
+    // As a browser tells it: scrollHeight is never less than clientHeight.
+    const scroller = (content) => {
+        const set = [];
+        return {
+            clientHeight: 752, set, room: 0,
+            get scrollHeight() { return Math.max(content + this.room, this.clientHeight); },
+            style: { setProperty(name, value) { assert.equal(name, "--sr-page-room"); set.push(value); page.room = parseFloat(value); } },
+        };
+    };
+    let page = scroller(446);
+    // The Saved tab with the interface at 1.28: 52 to scroll, and 306 short of the panel.
+    let room = givePageRoom(page, page, 52, 0);
+    assert.deepEqual([room, page.room, page.scrollHeight - page.clientHeight], [358, 358, 52]);
+    // It stays so, with nothing set anew.
+    page.set.length = 0;
+    assert.equal(givePageRoom(page, page, 52, room), 358);
+    assert.deepEqual(page.set, []);
+    // Put in after a longer page's lesser room; and a long one gives it back.
+    page = scroller(446);
+    page.room = 143;
+    room = givePageRoom(page, page, 52, 143);
+    assert.deepEqual([room, page.room], [358, 358]);
+    page = scroller(1400);
+    page.room = 358;
+    room = givePageRoom(page, page, 52, 358);
+    assert.deepEqual([room, page.set], [0, ["0px"]]);
+});
+
 test("focus on a tab shows it, though not as the panel comes up", (context) => {
     context.mock.timers.enable({ apis: ["Date"], now: 1000000 });
     const chosen = [];
     const draw = () => {
         at = 0;
-        return all(TabRow({ tabs: TABS, tab: "display", onTab: (id) => chosen.push(id) })).filter((node) => node.props.role === "tab");
+        return all(TabRow({ tab: "display", onTab: (id) => chosen.push(id) })).filter((node) => node.props.role === "tab");
     };
     const tabs = draw();
     assert.deepEqual(tabs.map((node) => node.props.preferredFocus), [true, false, false, false, false]);
@@ -281,7 +457,7 @@ test("focus on a tab shows it, though not as the panel comes up", (context) => {
     tabs[1].props.onActivate();
     context.mock.timers.tick(400);
     draw()[2].props.onGamepadFocus();
-    assert.deepEqual(chosen, ["audio", "options"]);
+    assert.deepEqual(chosen, ["audio", "replay"]);
 });
 
 test("a drive is removed from the Saved tab, while nothing uses it", () => {
@@ -380,11 +556,11 @@ test("L1 and R1 go to the next tab, up to the ends", () => {
     focus.ScrollPanel().props.ref(panel);
     const focused = [], sounds = [];
     globalThis.SteamUIStore = { GamepadUIAudio: { PlayNavSound: (sound) => sounds.push(sound) } };
-    const refs = () => all(TabRow({ tabs: TABS, tab: "audio", onTab() {} })).filter((node) => node.props.role === "tab");
+    const refs = () => all(TabRow({ tab: "audio", onTab() {} })).filter((node) => node.props.role === "tab");
     refs().forEach((node) => node.props.ref({ focus: () => focused.push(node.props.key) }));
     cells = [];
-    let remove = () => {}, shown = TABS;
-    const draw = () => { remove(); at = 0; effects = []; const [tab] = useTab(shown); remove = effects[0](); return tab; };
+    let remove = () => {};
+    const draw = () => { remove(); at = 0; effects = []; const [tab] = useTab(); remove = effects[0](); return tab; };
     const press = (button) => {
         const event = new CustomEvent("vgp_onbuttondown", { detail: { button }, cancelable: true });
         panel.dispatchEvent(event);
@@ -394,45 +570,39 @@ test("L1 and R1 go to the next tab, up to the ends", () => {
     assert.deepEqual(press(5), ["display", true]);
     assert.deepEqual(press(5), ["display", true]);
     assert.deepEqual(press(1), ["display", false]);
-    for (const tab of ["audio", "options", "tools", "saved", "saved"]) assert.deepEqual(press(6), [tab, true]);
-    assert.deepEqual(focused, ["display", "audio", "options", "tools", "saved"]);
+    for (const tab of ["audio", "replay", "options", "saved", "saved"]) assert.deepEqual(press(6), [tab, true]);
+    assert.deepEqual(focused, ["display", "audio", "replay", "options", "saved"]);
     assert.equal(stored["screen-recorder.tab"], "saved");
     assert.deepEqual(sounds, [20, 25, 20, 20, 20, 20, 25]);
     delete globalThis.SteamUIStore;
-    assert.deepEqual(press(5), ["tools", true]);
-    // Off, the tools are passed by, and not shown either.
-    shown = shownTabs(false);
-    assert.equal(draw(), "display");
-    for (const tab of ["audio", "options", "saved", "saved"]) assert.deepEqual(press(6), [tab, true]);
+    assert.deepEqual(press(5), ["options", true]);
     remove();
-    assert.deepEqual(press(5)[0], "saved");
+    assert.deepEqual(press(5)[0], "options");
     focus.ScrollPanel().props.ref(null);
 });
 
-test("the focus goes with a tab that went", () => {
-    stored["screen-recorder.tab"] = "tools";
-    const focused = [];
-    let focus_there = false;
-    const panel = new EventTarget();
-    panel.ownerDocument = { querySelector: (name) => (name === ".gpfocus" && focus_there ? {} : null) };
-    focus.ScrollPanel().props.ref(panel);
-    all(TabRow({ tabs: TABS, tab: "tools", onTab() {} })).filter((node) => node.props.role === "tab")
-        .forEach((node) => node.props.ref({ focus: () => focused.push(node.props.key) }));
-    const draw = (tools) => { at = 0; effects = []; const [tab] = useTab(shownTabs(tools)); effects[1](); return tab; };
-    // Steam has yet to place it as the panel comes up.
-    cells = [];
-    assert.equal(draw(false), "display");
-    assert.deepEqual(focused, []);
-    cells = [];
-    assert.equal(draw(true), "tools");
-    assert.equal(draw(false), "display");
-    assert.deepEqual(focused, ["display"]);
-    // Left alone where it is somewhere.
-    cells = [];
-    draw(true);
-    focus_there = true;
-    draw(false);
-    assert.deepEqual(focused, ["display"]);
+test("the focus goes to the record card as the replay's button goes", () => {
+    const kept = (replay) => state({ replay: { ...state().replay, state: replay } });
+    for (const [focused, moved] of [[null, ["toggle"]], [{}, []]]) {
+        const taken = [];
+        cells = [];
+        focus.ScrollPanel().props.ref(Object.assign(new EventTarget(), { ownerDocument: { querySelector: () => focused } }));
+        const draw = (given) => {
+            at = 0; effects = [];
+            rememberState(given);
+            if (cells.length) cells[0] = given;
+            all(App()).filter((node) => node.type === focus.Slot).forEach((node) =>
+                focus.Slot(node.props).props.ref({ focus: () => taken.push(node.props.id) }));
+            return effects.find((run) => /couldSave/.test(run));
+        };
+        // Steam has yet to place it as the panel comes up.
+        draw(kept("waiting"))();
+        draw(kept("on"))();
+        draw(kept("starting"))();
+        assert.deepEqual(taken, []);
+        draw(kept("waiting"))();
+        assert.deepEqual(taken, moved);
+    }
     focus.ScrollPanel().props.ref(null);
 });
 
@@ -596,7 +766,7 @@ test("the audio tab's codec and bit rate are off only while recording", () => {
     const [codec, kbps] = slots("audio", state({}, { audio_codec: "opus" })).named.slice(1, 3).map((node) => node.children[0].props);
     assert.deepEqual(codec.rgOptions.map((option) => option.data), ["aac", "opus"]);
     assert.equal(codec.selectedOption, "opus");
-    assert.deepEqual(kbps.rgOptions.map((option) => option.label), ["128 kbps", "160 kbps"]);
+    assert.deepEqual(kbps.rgOptions.map((option) => option.label), ["160 kbps", "128 kbps"]);
     assert.equal(kbps.selectedOption, 160);
 });
 
@@ -626,7 +796,7 @@ test("the codec's note is under the codec, and the error's buttons have no lines
 });
 
 test("the tabs stay under the record card as the panel scrolls, covering the room above them once there", () => {
-    const outer = (props) => TabRow({ tabs: TABS, tab: "display", onTab() {}, ...props });
+    const outer = (props) => TabRow({ tab: "display", onTab() {}, ...props });
     const covers = (node) => all(node).some((child) => child.props.className === "sr-tabs-cover");
     // Until the panel has measured where they stay, they rest.
     assert.equal(outer({}).props.style.position, undefined);
@@ -650,7 +820,7 @@ test("the tabs stay under the record card as the panel scrolls, covering the roo
 });
 
 test("folding the pinned tabs' names keeps the row's place, so nothing under it jumps", () => {
-    const row = TabRow({ tabs: TABS, tab: "display", onTab() {}, stickAt: 50 });
+    const row = TabRow({ tab: "display", onTab() {}, stickAt: 50 });
     assert.equal(row.props.style.marginBottom, `calc(4px + ${TAB_FOLD_PX}px * var(--sr-fold, 0))`);
     // None of it is the tabs' own, which would collapse into the row's and not add up.
     assert.match(all(row).find((node) => node.type === "style").children[0], /\.sr-tabs \{[^}]*margin: -12px 16px 0;/);
@@ -666,7 +836,7 @@ test("folding the pinned tabs' names keeps the row's place, so nothing under it 
 });
 
 test("focus on pinned tabs scrolls them up to where they stay, not to the panel's top", () => {
-    const handler = (props) => all(TabRow({ tabs: TABS, tab: "display", onTab() {}, ...props }))
+    const handler = (props) => all(TabRow({ tab: "display", onTab() {}, ...props }))
         .find((node) => node.props.fnScrollIntoViewHandler).props.fnScrollIntoViewHandler;
     let pinned = 0;
     assert.equal(handler({ stickAt: 50, pin: () => pinned++ })(), true);
@@ -674,6 +844,27 @@ test("focus on pinned tabs scrolls them up to where they stay, not to the panel'
     // Before the panel has measured where they stay, they go with the record button, to the top.
     handler({ pin: () => pinned++ })();
     assert.equal(pinned, 1);
+});
+
+test("the default is marked in each list that opens, and not on the button", () => {
+    const menus = (given) => ["display", "audio"].flatMap((tab) => slots(tab, given).named.filter((node) => node.props.menu))
+        .map((slot) => { const item = slot.children[0]; return [item.props, item.type(item.props).props]; });
+    const marked = (label) => typeof label === "string" && /\u00a0\(Default/.test(label);
+    const drawn = menus(state({}, { original_colors: "always", quality: "preset_ultra", fps: 30, audio_kbps: 128 }));
+    assert.deepEqual(drawn.map(([, props]) => props.rgOptions.filter((option) => marked(option.label)).map((option) => option.label)),
+        [["KMS\u00a0(Default,\u00a0Recommended)"], ["Auto\u00a0(Default)"], ["High\u00a0(Default)"], ["No Limit\u00a0(Default)"], ["60 FPS\u00a0(Default)"],
+            ["AAC\u00a0(Default)"], ["160 kbps\u00a0(Default)"]]);
+    // The button draws the chosen one's own name, default or not.
+    assert.deepEqual(drawn.map(([, props]) => props.renderButtonValue("x").children[0]),
+        ["KMS", "Always", "Ultra", "No Limit", "30 FPS", "AAC", "128 kbps"]);
+    // PipeWire chosen, KMS is still the one recommended.
+    assert.deepEqual(menus(state({}, { method: "pw" }))[0][1].rgOptions.map((option) => option.label), ["KMS\u00a0(Default,\u00a0Recommended)", "PipeWire"]);
+    for (const [given, props] of drawn) assert.equal(given.rgOptions.length, props.rgOptions.length);
+    // Highest first, as the other lists.
+    assert.deepEqual(drawn.at(-1)[1].rgOptions.map((option) => option.data), [160, 128]);
+    // Nothing marked when the defaults are not told.
+    const unknown = menus(state({ defaults: undefined }));
+    assert.equal(unknown.some(([, props]) => props.rgOptions.some((option) => marked(option.label))), false);
 });
 
 test("the dropdowns are lower than Steam's and marked like the lists of buttons", async () => {
@@ -689,7 +880,7 @@ test("the dropdowns are lower than Steam's and marked like the lists of buttons"
         assert.equal(drawn.type, "DropdownItem");
         assert.equal(drawn.props.label, item.props.label);
         const value = drawn.props.renderButtonValue("KMS");
-        assert.equal(value.children[0], "KMS");
+        assert.equal(value.children[0], item.props.rgOptions.find((option) => option.data === item.props.selectedOption).label);
         assert.equal(value.children[1].type, Chevron);
     }
     // A control that opens no list is left as Steam draws it.
@@ -701,4 +892,103 @@ test("the dropdowns are lower than Steam's and marked like the lists of buttons"
     assert.match(MENU_STYLE, /\.sr-menu \[role="combobox"\] > div > svg \{ display: none; \}/);
     const page = slots("display", state()).nodes.find((node) => node.type === TabPage);
     assert.equal(page.children[0].children[0], MENU_STYLE);
+});
+
+test("the replay's button is beside the record card while there is something to save", (context) => {
+    context.mock.timers.enable({ apis: ["Date"], now: 2000000 });
+    const drawn = (replay, changes = {}) => {
+        const { nodes } = slots("replay", state({ replay: { ...state().replay, ...replay }, ...changes }));
+        const button = nodes.find((node) => node.type === ReplaySaveButton);
+        const note = all(recordCard(nodes)).filter((node) => node.type !== "style").flatMap((node) => node.children).filter((child) => typeof child === "string");
+        return { button: button && button.type(button.props), note: note[1] };
+    };
+    const text = (button) => all(button).flatMap((node) => node.children).filter((child) => typeof child === "string").join();
+    for (const [replay, changes] of [["off"], ["waiting"], ["paused", { status: "recording", capturing: true, size: [1, 1] }], ["on", { status: "saving" }], ["on", { compare_step: "pw" }]]) {
+        assert.equal(drawn({ state: replay }, changes).button, undefined, replay);
+    }
+    assert.equal(drawn({ state: "waiting" }).note, "Ready · KMS · 60 FPS");
+    const { button, note } = drawn({ state: "on" });
+    assert.deepEqual([text(button), note, button.props.onOKActionDescription], ["Save", "KMS · 60 FPS", "Save Replay"]);
+    // The two in one row, as the pad goes between them; the card there without the other too.
+    for (const replay of ["off", "on"]) {
+        const row = slots("replay", state({ replay: { ...state().replay, state: replay } })).nodes
+            .find((node) => node.props["flow-children"] === "row" && all(node).some((child) => child.type?.name === "RecordCard"));
+        assert.equal(row.children.filter(Boolean).length, replay === "on" ? 2 : 1);
+    }
+    // A press asks once something is kept, and not while a clip is saved.
+    const presses = (replay) => { asked.length = 0; drawn(replay).button.props.onActivate(); return [...asked]; };
+    context.mock.timers.tick(1000);
+    assert.deepEqual(presses({ state: "on" }), ["save_replay"]);
+    assert.deepEqual(presses({ state: "starting" }), []);
+    assert.deepEqual(presses({ state: "on", saving: true }), []);
+    assert.equal(text(drawn({ state: "on", saving: true }).button), "Saving");
+    // Nor an echoed press as the panel shows, as the record card's.
+    focus.notePanelShown();
+    assert.deepEqual(presses({ state: "on" }), []);
+});
+
+test("both shortcuts say what they do and how to keep the game from getting the buttons", () => {
+    for (const [tab, id, start] of [["options", "shortcut", "Starts and stops recording with two buttons. Hold "], ["replay", "replayShortcut", "Saves a replay with two buttons. Hold "]]) {
+        const { description } = slots(tab, state()).named.find((node) => node.props.id === id).children[0].props;
+        const parts = description.children;
+        assert.deepEqual([parts[0], ...parts.slice(1).map((part) => part.props?.name ?? part)],
+            [start, "steam", " or ", "qam", " first to keep the game from getting them"]);
+        assert.ok([parts[1], parts[3]].every((part) => part.type === ButtonGlyph));
+    }
+});
+
+test("the replay's settings: the length in half minutes", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    const { named } = slots("replay", state({}, { replay_seconds: 90 }));
+    const length = named.find((node) => node.props.id === "replaySeconds").children[0].props;
+    assert.deepEqual([length.min, length.max, length.step, length.value], [30, 300, 30, 90]);
+    assert.ok(all(length.label).some((node) => node.children[0] === "1 min 30 s"));
+    const told = [];
+    answers.set_replay_seconds = (value) => { told.push(value); return new Promise(() => {}); };
+    length.onChange(120);
+    length.onChange(150);
+    assert.deepEqual(told, []);
+    context.mock.timers.tick(300);
+    assert.deepEqual(told, [150]);
+    delete answers.set_replay_seconds;
+    // The switch is what was asked for; its note is what is going on.
+    const notes = ["off", "waiting", "starting", "on", "paused"].map((now) => {
+        const { label, checked, description } = slots("replay", state({ replay: { ...state().replay, state: now } }, { replay: now !== "off" })).named[1].children[0].props;
+        assert.deepEqual([label, checked], ["Instant Replay", now !== "off"]);
+        return description;
+    });
+    assert.equal(new Set(notes).size, 5);
+    assert.equal(notes[3], "Recording · Saves up to the last 30 s");
+});
+
+test("where the replay is kept is colored by how it suits, and said why", () => {
+    const { suits: _, ...rest } = state().replay;
+    const told = (store, suits, more = {}) => storeAdvice({ ...rest, suits, ...more }, store);
+    const [good, possible, caution, bad] = ["#5fd38a", "#8b929a", "#ffc83d", "#ff7a7a"];
+    const small = { memory: "good", ssd: "possible", auto: "good" };
+    assert.deepEqual(told("memory", small), { color: good, head: "Recommended", why: ["Nothing is written to the disk"] });
+    assert.deepEqual(told("ssd", small), { color: possible, head: "Possible", why: ["Memory is enough. The SSD would be written to at about 5.5 GB an hour"] });
+    assert.deepEqual(told("auto", small), { color: good, head: "Recommended: using memory now", why: [] });
+    // Little memory is free: on the SSD, though memory would hold it.
+    assert.deepEqual(told("auto", small, { auto_place: "ssd" }).why, ["Writes about 5.5 GB an hour to the SSD while recording"]);
+    const large = { memory: "bad", ssd: "good", auto: "good" };
+    assert.deepEqual(told("memory", large, { memory_seconds: 169 }), { color: bad, head: "Not suitable", why: ["Memory holds only about the last 2 min 49 s"] });
+    assert.deepEqual(told("auto", large, { auto_place: "ssd" }).head, "Recommended: using the SSD now");
+    const full = { memory: "caution", ssd: "bad", auto: "caution" };
+    assert.deepEqual(told("auto", full), { color: caution, head: "Caution: using memory now",
+        why: ["Heavy games may run short of memory", "Needs at least 2.9 GB free on the internal drive"] });
+    const none = told("auto", { memory: "bad", ssd: "bad", auto: "bad" });
+    assert.deepEqual([none.color, none.head, none.why.length], [bad, "The length is cut short: using memory now", 2]);
+    // The slider's three stretches, and its handle in the color of the one chosen.
+    const slider = StoreSlider({ suits: full, store: "ssd", onChange: (store) => chosen.push(store) });
+    const chosen = [];
+    assert.deepEqual(["--sr-suit-0", "--sr-suit-1", "--sr-suit-2", "--sr-suit"].map((name) => slider.props.style[name]), [caution, caution, bad, bad]);
+    const field = slider.children[1].props;
+    assert.deepEqual([field.value, field.notchLabels.map(({ label }) => label)], [2, ["Memory", "Auto", "SSD"]]);
+    field.onChange(0);
+    assert.deepEqual(chosen, ["memory"]);
+    // What a change does is said only while something is kept.
+    const lines = (now) => StoreNote({ replay: { ...state().replay, state: now }, prefs: state().prefs }).children.filter(Boolean).map((node) => node.children[0]);
+    assert.deepEqual(lines("waiting"), ["About 46 MB · 1280×800, 30 s", "Recommended: using memory now"]);
+    assert.equal(lines("on").length, 3);
 });

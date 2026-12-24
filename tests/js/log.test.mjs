@@ -53,6 +53,14 @@ test("what else went wrong", () => {
     assert.deepEqual(said(entry("problem", { code: "remount_failed", detail: "" }))[1], [STRINGS.en["err.remount_failed"]]);
 });
 
+test("the replay's clips, and why it was turned off", () => {
+    const entry = (kind, values) => ({ time: "2026-12-23 14:20:05", kind, ...values });
+    assert.deepEqual(said(entry("replay", { file: "a_replay.mp4" })), ["Saved", [], false]);
+    assert.deepEqual(said(entry("problem", { code: "replay_stopped", detail: "", reason: { code: "space", detail: "" } })),
+        ["Problem", [STRINGS.en["err.replay_stopped"], "Reason: There was no free space left"], true]);
+    assert.deepEqual(said(entry("problem", { code: "replay_waits", detail: "", reason: { code: "", detail: "" } }))[1], [STRINGS.en["err.replay_waits"]]);
+});
+
 test("all the backend may say has its words", () => {
     const source = readFileSync(new URL("../../main.py", import.meta.url), "utf8");
     const part = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)));

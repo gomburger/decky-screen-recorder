@@ -7,20 +7,31 @@ then writes decky-screen-recorder-<version>.zip, version from package.json, to t
 folder above the project, and checks that every file in the zip matches its
 source. `build.py DIR` writes to DIR instead.
 
-The Python tests run in full (about 7 min). `--quick` runs only those well under a
+The zip also holds the bytecode of the Python files (COMPILED), checked against
+their hashes: Decky reads main.py's but writes none, and compiling main.py from source
+leaves about 15 MiB in the plugin's process for as long as it runs. The system's
+Python reads zerocopy.py's and sound.py's (main.ZEROCOPY_START), 5 MiB less while
+recording. Python ignores bytecode of another version than its own (the file's name says which) or of
+another source, and compiles as before.
+
+The Python tests run in full (about 2 min, several at a time). `--quick` runs only those well under a
 second (SLOW_TESTS left out), unless what the slow ones test (FULL_TEST_INPUTS)
 changed since the last full run passed: then in full anyway, unless `--force`
 is given too, which runs the quick ones regardless (and records no full run). A
 release build, to the folder above the project, always runs them in full.
 """
 
+import concurrent.futures
 import hashlib
+import importlib.util
 import json
 import pathlib
+import py_compile
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 
@@ -37,6 +48,7 @@ DIST_FILES = ["dist/index.js", "dist/index.js.map"]
 FILES = [
     "main.py",
     "zerocopy.py",
+    "sound.py",
     "plugin.json",
     "package.json",
     "LICENSE",
@@ -46,6 +58,10 @@ FILES = [
     "shaders/pq_to_sdr.glsl",
     "shaders/deck_hdr_to_sdr.glsl",
 ]
+# Those of FILES whose bytecode is in the zip too, each right after its source.
+COMPILED = ("main.py", "zerocopy.py", "sound.py")
+# A pyc's flags for one checked against its source's hash (PEP 552).
+PYC_CHECKED_HASH = 0b11
 # A helper kept in the repository, not shipped: evaluates JavaScript in a Steam page.
 CEF_EVAL = ROOT / "tools" / "cef_eval.py"
 # The helper's VERSION this needs: 2 reads the expression from stdin. An older one
@@ -53,12 +69,26 @@ CEF_EVAL = ROOT / "tools" / "cef_eval.py"
 CEF_EVAL_VERSION = 2
 
 
-# Tests that take more than about half a second (measured 2026-12-14: 98 of 208, 422
-# of 429 s), mostly ones that record or draw. --quick leaves them out. A new slow test
-# belongs here, or the quick run says it took too long.
+# Tests that take more than about half a second (2026-12-24: 154 of 331), mostly ones
+# that record or draw. --quick leaves them out. A new slow test belongs here, or the
+# quick run says it took too long.
 SLOW_TESTS = {
+    "test_drawing_held_up_by_the_game_keeps_the_time", "test_saves_leave_no_more_memory_taken",
     "test_shortcut_starts_and_stops_from_the_controllers_reports",
-    "test_a_recording_is_in_the_log_view", "test_capture_on_a_drive_is_written_through", "test_capture_writes_nothing_as_root",
+    "test_replay_of_an_hdr_game", "test_little_memory_moves_it_to_the_ssd", "test_it_stands_back_for_a_recording",
+    "test_a_change_of_the_settings_begins_it_anew", "test_another_screens_size_begins_it_anew", "test_it_is_tried_again_once",
+    "test_a_comparison_goes_first", "test_a_sleep_begins_it_anew", "test_a_clip_that_cannot_be_saved",
+    "test_a_clip_waits_for_the_save_folder", "test_clips_are_saved_while_it_goes_on", "test_the_shortcut_saves_it",
+    "test_off_and_on_again_at_once", "test_the_microphone_is_turned_on_and_off_in_it",
+    "test_the_microphone_is_turned_on_and_off_as_it_keeps",
+    "test_mixed_sounds_that_start_later_are_not_early", "test_paused_its_device_is_closed_and_the_file_silent",
+    "test_the_microphone_is_turned_on_and_off_as_it_records", "test_a_lost_microphone_is_no_longer_shown",
+    "test_only_while_a_game_runs", "test_a_game_that_ends_while_recording", "test_it_waits_for_steam",
+    "test_the_plugins_end_saves_what_was_asked_for", "test_the_list_of_apps_is_read_again",
+    "test_one_that_cannot_start_is_turned_off", "test_a_save_waits_for_no_frame_that_does_not_come",
+    "test_without_ffmpegs_hdr_filters_the_sdr_path_records",
+    "test_the_cards_clock_is_made_up_for_unheard", "test_a_hole_is_filled",
+    "test_a_recording_is_in_the_log_view", "test_a_fallback_recording_is_noted_as_it_starts", "test_capture_on_a_drive_is_written_through", "test_capture_writes_nothing_as_root",
     "test_cached_hdr_start_does_not_stall", "test_comparison_records_pipewire_then_kms", "test_comparison_stops_early", "test_custom_save_folder",
     "test_deck_hdr_rolls_off_highlights", "test_deck_hdr_uses_brightness_settings",
     "test_drive_pulled_out_while_recording", "test_external_hdr_game_rolls_off_highlights",
@@ -94,7 +124,8 @@ SLOW_TESTS = {
     "test_another_screen_with_colors_to_set", "test_another_screen_is_fitted_into_the_video",
     "test_back_to_the_first_screen", "test_each_picture_gets_the_shader_for_what_it_holds",
     "test_a_game_turning_to_scrgb_is_read_on", "test_begun_with_a_menu_over_the_game",
-    "test_a_buffer_back_under_an_old_id_is_read_anew", "test_buffers_no_longer_shown_are_let_go",
+    "test_a_buffer_back_under_an_old_id_is_read_anew", "test_new_buffers_under_ids_just_in_use_are_read",
+    "test_buffers_no_longer_shown_are_let_go",
     "test_the_end_is_told_once_nothing_is_captured",
     "test_recordings_no_taller_than_set", "test_a_smaller_video_of_the_whole_screen",
     "test_a_smaller_video_of_the_composited_screen", "test_shrinking_past_half_leaves_no_pixel_out",
@@ -110,27 +141,38 @@ SLOW_TESTS = {
     "test_an_hdr_games_picture_is_made_sdr_under_the_overlays", "test_an_scrgb_games_colors_are_hdr10s",
     "test_sleep_ends_the_recording", "test_sound_after_a_sleep_is_left_out",
     "test_planes_are_blended_as_the_display_does", "test_a_smaller_game_is_scaled_to_its_place",
+    "test_the_file_is_as_ffmpeg_wrote_it", "test_a_capture_killed_leaves_what_it_wrote",
+    "test_a_drive_that_does_not_keep_up_ends_it", "test_it_starts_from_its_bytecode",
+    "test_the_file_is_as_ffmpegs", "test_times_are_real", "test_killed_it_leaves_what_it_wrote",
+    "test_a_server_gone_is_told_and_the_file_ended", "test_a_device_gone_does_not_end_it",
+    "test_sound_that_ended_early_cuts_no_video", "test_video_length", "test_a_microphone_is_opened_after_the_sound",
+    "test_sound_and_microphone_without_ffmpeg", "test_ffmpeg_records_the_sound_where_sound_py_cannot",
+    "test_a_sound_that_ends_is_told_and_the_video_goes_on", "test_a_sound_that_does_not_end_holds_up_no_video",
+    "test_saves_are_the_recordings_own_packets", "test_opus_saves_are_the_recordings_own_packets",
+    "test_a_slow_save_holds_up_no_recording", "test_saves_are_asked_for_on_stdin",
 }
 QUICK_LIMIT_SEC = 10
 # What the slow tests exercise: when any of it changed since the last full run
 # passed (its hash in FULL_TEST_STAMP, outside the repository's files), --quick
 # runs them all anyway.
-FULL_TEST_INPUTS = ["main.py", "zerocopy.py", "shaders", "tests/test_recorder.py", "tests/test_zerocopy.py"]
-TEST_MODULES = ["tests.test_recorder", "tests.test_zerocopy"]
+FULL_TEST_INPUTS = ["main.py", "zerocopy.py", "sound.py", "shaders",
+                    "tests/test_recorder.py", "tests/test_zerocopy.py", "tests/test_sound.py"]
+TEST_MODULES = ["tests.test_recorder", "tests.test_zerocopy", "tests.test_sound"]
 FULL_TEST_STAMP = ROOT / ".git" / "screen-recorder-full-tests"
-# Runs the tests whose names are not given, and names any given that no test has.
-QUICK_RUNNER = """
+# A run is split into pieces of one class's tests, with at most SLOW_IN_A_PIECE slow
+# ones, each piece in a process of its own and TEST_WORKERS at a time. They mostly
+# wait for recordings in real time (2026-12-23, 8 threads: one at a time 561 s, 4 154 s,
+# 5 125 s, 6 105 s); with 8, tests of when things happen failed.
+TEST_WORKERS = 5
+SLOW_IN_A_PIECE = 3
+# Tests of when something happens, which others beside them delay: run after the rest, one at a time.
+ALONE_TESTS = {"test_back_to_the_first_screen", "test_a_screen_back_in_the_same_mode_is_found_again"}
+LIST_TESTS = """
 import sys, unittest
-modules, slow = sys.argv[1].split(","), set(sys.argv[2:])
 def each(suite):
     for test in suite:
-        yield from each(test) if isinstance(test, unittest.TestSuite) else [test]
-tests = list(each(unittest.defaultTestLoader.loadTestsFromNames(modules)))
-unknown = slow - {test.id().rsplit(".", 1)[-1] for test in tests}
-if unknown:
-    sys.exit("SLOW_TESTS names no test: " + ", ".join(sorted(unknown)))
-result = unittest.TextTestRunner().run(unittest.TestSuite(t for t in tests if t.id().rsplit(".", 1)[-1] not in slow))
-sys.exit(not result.wasSuccessful())
+        yield from each(test) if isinstance(test, unittest.TestSuite) else [test.id()]
+print("\\n".join(each(unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:]))))
 """
 
 
@@ -142,6 +184,49 @@ def full_test_inputs_hash():
             if file.is_file():
                 digest.update(str(file.relative_to(ROOT)).encode() + b"\0" + file.read_bytes() + b"\0")
     return digest.hexdigest()
+
+
+def test_pieces(tests):
+    """The tests, by their ids, in the pieces that are run together."""
+    pieces, slow = [], 0
+    for test in tests:
+        owner, name = test.rsplit(".", 1)
+        new = not pieces or pieces[-1][0].rsplit(".", 1)[0] != owner
+        if new or (name in SLOW_TESTS and slow == SLOW_IN_A_PIECE):
+            pieces.append([])
+            slow = 0
+        pieces[-1].append(test)
+        slow += name in SLOW_TESTS
+    return pieces
+
+
+def run_piece(tests):
+    """(how many ran, what was said of them if any failed)."""
+    result = subprocess.run([sys.executable, "-B", "-m", "unittest", *tests], cwd=ROOT, capture_output=True, text=True)
+    ran = re.search(r"^Ran (\d+) tests? in", result.stderr, re.MULTILINE)
+    return int(ran[1]) if ran else 0, result.stderr if result.returncode else ""
+
+
+def run_split(quick, workers=TEST_WORKERS):
+    """Every test, or those not in SLOW_TESTS, several at a time: (how many ran, what was
+    said of the failed ones)."""
+    listed = subprocess.run([sys.executable, "-B", "-c", LIST_TESTS, *TEST_MODULES], cwd=ROOT, capture_output=True, text=True)
+    tests = listed.stdout.split()
+    if listed.returncode or not tests:
+        return 0, listed.stderr or "no tests found"
+    unknown = (SLOW_TESTS | ALONE_TESTS) - {test.rsplit(".", 1)[-1] for test in tests}
+    if unknown:
+        return 0, "SLOW_TESTS or ALONE_TESTS names no test: " + ", ".join(sorted(unknown))
+    if quick:
+        tests = [test for test in tests if test.rsplit(".", 1)[-1] not in SLOW_TESTS]
+    alone = [test for test in tests if test.rsplit(".", 1)[-1] in ALONE_TESTS]
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        results = list(pool.map(run_piece, test_pieces([test for test in tests if test not in alone])))
+    results += [run_piece([test]) for test in alone]
+    ran, failed = sum(count for count, _ in results), "\n".join(said for _, said in results if said)
+    if ran != len(tests) and not failed:
+        failed = f"{ran} of {len(tests)} tests ran"
+    return ran, failed
 
 
 def run_tests():
@@ -160,15 +245,12 @@ def run_tests():
         quick, why = False, "--quick, but " + ", ".join(FULL_TEST_INPUTS) + " changed since the last full run"
     else:
         quick, why = True, "--quick, nothing the slow tests cover changed"
-    command = ([sys.executable, "-B", "-c", QUICK_RUNNER, ",".join(TEST_MODULES), *sorted(SLOW_TESTS)] if quick
-               else [sys.executable, "-B", "-m", "unittest", *TEST_MODULES])
     started = time.monotonic()
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    ran, failed = run_split(quick)
     took = time.monotonic() - started
-    if result.returncode:
-        sys.exit(result.stderr)
-    ran = [line for line in result.stderr.splitlines() if line.startswith("Ran ")]
-    print(f"tests ({'quick' if quick else 'full'}: {why}): {ran[-1] if ran else 'no output'}, OK")
+    if failed:
+        sys.exit(failed)
+    print(f"tests ({'quick' if quick else 'full'}: {why}): {ran} ran in {took:.0f} s, OK")
     if quick and took > QUICK_LIMIT_SEC:
         print(f"tests: the quick run took {took:.0f} s; a slow test may be missing from SLOW_TESTS")
     if not quick and FULL_TEST_STAMP.parent.is_dir():
@@ -262,17 +344,47 @@ def remove_caches():
         shutil.rmtree(cache)
 
 
+def pyc(file):
+    """Where a file's bytecode goes: __pycache__/main.cpython-314.pyc for main.py and Python 3.14."""
+    return importlib.util.cache_from_source(file)
+
+
+def bytecode(file):
+    """A file compiled as Python would on reading it, to be read only while the file is the same."""
+    with tempfile.TemporaryDirectory() as folder:
+        out = pathlib.Path(folder) / "compiled.pyc"
+        # dfile: the name in the code, the same wherever this builds (Python puts in the real one).
+        py_compile.compile(str(ROOT / file), cfile=str(out), dfile=f"{NAME}/{file}", doraise=True,
+                           invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        return out.read_bytes()
+
+
 def write_zip(path):
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         for file in FILES:
             archive.write(ROOT / file, f"{NAME}/{file}")
+            if file in COMPILED:
+                archive.writestr(f"{NAME}/{pyc(file)}", bytecode(file))
+
+
+def check_pyc(file, data):
+    """The file's bytecode is for this Python, checked against the file's hash, and that hash is the file's."""
+    if data[:4] != importlib.util.MAGIC_NUMBER:
+        sys.exit(f"{pyc(file)} is not for this Python")
+    if int.from_bytes(data[4:8], "little") != PYC_CHECKED_HASH:
+        sys.exit(f"{pyc(file)} is not checked against {file}")
+    if data[8:16] != importlib.util.source_hash((ROOT / file).read_bytes()):
+        sys.exit(f"{pyc(file)} is not {file}'s")
 
 
 def check_zip(path, version):
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
-        if names != [f"{NAME}/{file}" for file in FILES]:
+        expected = [f"{NAME}/{name}" for file in FILES for name in ((file, pyc(file)) if file in COMPILED else (file,))]
+        if names != expected:
             sys.exit(f"unexpected files in {path}")
+        for file in COMPILED:
+            check_pyc(file, archive.read(f"{NAME}/{pyc(file)}"))
         for file in FILES:
             if archive.read(f"{NAME}/{file}") != (ROOT / file).read_bytes():
                 sys.exit(f"{file} in {path} differs from the source")
@@ -298,7 +410,7 @@ def main():
     write_zip(versioned)
     check_zip(versioned, version)
     print(f"{versioned}  {versioned.stat().st_size:,} bytes")
-    print(f"{len(FILES)} files, version {version}")
+    print(f"{len(FILES)} files and the bytecode of {', '.join(COMPILED)}, version {version}")
 
 
 if __name__ == "__main__":

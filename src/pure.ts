@@ -42,13 +42,31 @@ export function basename(path: string): string {
     return String(path).split("/").pop()!;
 }
 
-export function recordingLabel(item: any): string {
+// names: what a clip of the instant replay is called, before its method, and what one of
+// either kind is that was saved later (main.recover_leftovers). short: for one line of
+// the panel, without the seconds, and what a clip was made with or how.
+const LABEL_NAMES = { replay: "Replay", recovered: "Recovered", recoveredReplay: "Recovered Replay" };
+export function recordingLabel(item: any, names = LABEL_NAMES, short = false): string {
     // Recording_20261119-042029_kms.mp4 -> 2026-11-19 04:20:29 · KMS
-    const match = /^Recording_(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})_(.+)\.mp4$/.exec(item.name);
+    const match = /^Recording_(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})_(.+?)(_replay)?\.mp4$/.exec(item.name);
     if (!match) return item.name;
-    const [, y, mo, d, hh, mm, ss, kind] = match;
-    const method = { kms: "KMS", pw: "PipeWire" }[kind] ?? kind;
-    return `${y}-${mo}-${d} ${hh}:${mm}:${ss} · ${method}`;
+    const [, y, mo, d, hh, mm, ss, kind, clip] = match;
+    const method = { kms: "KMS", pw: "PipeWire", recovered: names.recovered, replay_recovered: names.recoveredReplay }[kind] ?? kind;
+    const made = short && (clip || kind === "replay_recovered") ? names.replay : clip ? `${names.replay} ${method}` : method;
+    return `${y}-${mo}-${d} ${hh}:${mm}${short ? "" : `:${ss}`} · ${made}`;
+}
+
+// A length of time as the text for it: which one, and its values.
+export function lengthText(seconds: number): { key: string, values: Record<string, number | string> } {
+    const m = Math.floor(seconds / 60);
+    const s = seconds % 60;
+    return { key: `length.${!m ? "s" : !s ? "m" : "ms"}`, values: { m, s } };
+}
+
+// About how much: "46 MB", "1.2 GB".
+export function aboutSize(bytes: number): { size: string, unit: string } {
+    const megabytes = bytes / 1024 ** 2;
+    return megabytes < 1000 ? { size: String(Math.round(megabytes)), unit: "MB" } : { size: (megabytes / 1024).toFixed(1), unit: "GB" };
 }
 
 export function sizeLabel(bytes: number): string {
@@ -200,6 +218,13 @@ export function pixelExactBox(videoWidth: number, videoHeight: number, pageWidth
         width: videoWidth / ratio,
         height: videoHeight / ratio,
     };
+}
+
+// The player's place once the recording at index is deleted and left of them are
+// remaining: the one after it (older), or before it when it was the last; -1 when
+// none is left and the player closes.
+export function indexAfterDelete(index: number, remaining: number): number {
+    return remaining > 0 ? Math.min(index, remaining - 1) : -1;
 }
 
 export function readVarint(bytes: Uint8Array, at: number): [number, number] {

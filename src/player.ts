@@ -6,9 +6,9 @@ import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cancelTransfer, deleteRecording, getState, listDrives, listenState, mountDrive, removableDrives, removeDrive, transferRecordings } from "./backend";
 import { GuardedConfirmModal, guardOpenEcho, markModalShown } from "./focus";
-import { pixelExactBox, recordingLabel, skipPast, transferLine, videoLabel } from "./pure";
+import { indexAfterDelete, pixelExactBox, skipPast, transferLine, videoLabel } from "./pure";
 import type { Skip } from "./pure";
-import { ButtonGlyph, ERROR_COLOR, FOLDER_PICKER, LineIcon, MODAL_TITLE, NOTE, WARN_COLOR, h, t } from "./shared";
+import { ButtonGlyph, ERROR_COLOR, FOLDER_PICKER, LineIcon, MODAL_TITLE, NOTE, WARN_COLOR, h, recordingName, t } from "./shared";
 import { fitFilePicker, fitPlayerDialog, narrowDialog } from "./steam-internals";
 
 // Recording list and player. The backend serves the files on 127.0.0.1 (Steam's
@@ -294,8 +294,10 @@ function PlayerKeys() {
 }
 
 // Plays items[index]; L1 and R1 step to the previous and next recording in the
-// album's order (newest first), stopping at either end.
-export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, onDelete, closeModal }: any) {
+// album's order (newest first), stopping at either end. onDelete(item, deleted)
+// asks first and calls deleted once the file is gone: the player stays open on
+// the next recording (indexAfterDelete).
+export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: shared = {}, onDelete, closeModal }: any) {
     useEffect(markModalShown, []);
     const video = useRef<any>(null);
     const holder = useRef<any>(null);
@@ -308,6 +310,7 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
     // The recording whose picture is on screen. After L1/R1 the last one stays on
     // top, paused, until the next one has its first frame, instead of black.
     const [shown, setShown] = useState<any>(null);
+    const [items, setItems] = useState<any[]>(given);
     const [index, setIndex] = useState(startIndex);
     const [failed, setFailed] = useState(false);
     // Damaged parts skipped in this recording (skipPast), and the last skip.
@@ -334,9 +337,9 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
                     setInfos((known: any) => ({ ...known, [name]: info }));
                 }).catch(() => {});
         }
-    }, [index]);
+    }, [index, items]);
     // The date in the title's size; the method goes with the size and frame rate.
-    const [date, method] = recordingLabel(item).split(" · ");
+    const [date, method] = recordingName(item).split(" · ");
     const infoText = [method, videoLabel(infos[item.name])].filter(Boolean).join(" · ");
     const step = (by: number) => {
         const next = index + by;
@@ -444,8 +447,21 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
     const screenHeight = page?.defaultView.innerHeight || 10;
     const remove = () => {
         if (!onDelete) return;
-        closeModal?.();
-        onDelete(item);
+        onDelete(item, () => {
+            const left = items.filter((other: any) => other.name !== item.name);
+            const next = indexAfterDelete(index, left.length);
+            if (next < 0) {
+                closeModal?.();
+                return;
+            }
+            setFailed(false);
+            setSkipped(false);
+            lastSkip.current = null;
+            // Nothing of the deleted one kept on top while the next one loads.
+            setShown(null);
+            setItems(left);
+            setIndex(next);
+        });
     };
     // Copy or move this recording. A move that went through closes the player,
     // as its file has left the save folder; the list behind it follows.
@@ -557,5 +573,7 @@ export function PlayerModal({ items, index: startIndex, baseUrl, infos: shared =
                 style: { ...PLAYER_BUTTON, minWidth: "64px", paddingLeft: "14px", paddingRight: "14px", visibility: full ? "hidden" : "visible" },
                 "aria-label": t("options"),
                 onClick: options,
+                // L1 and R1 step from here too, as from the video.
+                onButtonDown,
             }, h("div", { style: ICON_LABEL }, h(LineIcon, { shapes: OPTION_ICONS.options })))));
 }

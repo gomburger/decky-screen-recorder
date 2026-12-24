@@ -77,11 +77,13 @@ test("a header without a battery, or none at all, stays as it is", () => {
     DFL.findVar = findVar;
 });
 
+const press = (icon) => icon.type({ ...icon.props });
+
 test("the icon shows while capturing, and pressing it stops the recording", () => {
     rememberState({ capturing: false });
     assert.equal(HeaderIcon(), null);
     rememberState({ capturing: true });
-    const shown = HeaderIcon().type();
+    const shown = press(HeaderIcon());
     assert.equal(shown.type, "Focusable");
     // Its dot blinks as Steam's: out and back three times in 9 s, then it stays.
     const [style, dot] = shown.props.children;
@@ -99,10 +101,26 @@ test("gone while focused, it leaves the focus to what is next to it", async () =
     let focused = 0;
     const next = { focus: () => focused++ };
     for (const [classes, expected] of [["Panel", 0], ["gpfocus", 1]]) {
-        HeaderIcon().type();
+        press(HeaderIcon());
         ref.current = { classList: { contains: (name) => name === classes }, nextElementSibling: next };
         leave();
         await new Promise((done) => setTimeout(done, 5));
         assert.equal(focused, expected);
     }
+});
+
+test("while the replay keeps what is played, its icon saves it; a recording's goes first", () => {
+    const label = (state) => { rememberState(state); const icon = HeaderIcon(); return icon && press(icon).props.onOKActionDescription; };
+    // As an answer has it, and as an event does.
+    assert.equal(label({ capturing: false, replay: { state: "on" } }), "Save Replay");
+    assert.equal(label({ capturing: false, replay: "on" }), "Save Replay");
+    for (const replay of ["off", "waiting", "starting", "paused"]) assert.equal(label({ capturing: false, replay }), null);
+    assert.equal(label({ capturing: true, replay: "paused" }), "Stop and Save");
+    rememberState({ capturing: false, replay: "on" });
+    const shown = press(HeaderIcon());
+    // It does not blink.
+    assert.equal(shown.props.children[1].props.className, undefined);
+    asked.length = 0;
+    shown.props.onActivate();
+    assert.deepEqual(asked, ["save_replay"]);
 });

@@ -97,8 +97,17 @@ test("times, rates, sizes and names are written as shown", () => {
     assert.equal(pure.sizeLabel(3 * 1024 ** 2), "3.0 MB");
     assert.equal(pure.sizeLabel(1.5 * 1024 ** 3), "1.5 GB");
     assert.equal(pure.basename("/home/deck/Videos/a.mp4"), "a.mp4");
+    const names = { replay: "리플레이", recovered: "복구됨", recoveredReplay: "복구된 리플레이" };
     assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_kms.mp4" }), "2026-11-19 04:20:29 · KMS");
     assert.equal(pure.recordingLabel({ name: "other.mp4" }), "other.mp4");
+    assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_pw_replay.mp4" }), "2026-11-19 04:20:29 · Replay PipeWire");
+    assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_kms_replay.mp4" }, names), "2026-11-19 04:20:29 · 리플레이 KMS");
+    assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_kms_replay.mp4" }, names, true), "2026-11-19 04:20 · 리플레이");
+    // One saved after it had been interrupted, or had waited for its drive.
+    assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_recovered.mp4" }, names), "2026-11-19 04:20:29 · 복구됨");
+    assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_replay_recovered.mp4" }, names), "2026-11-19 04:20:29 · 복구된 리플레이");
+    assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_replay_recovered.mp4" }, names, true), "2026-11-19 04:20 · 리플레이");
+    assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_pw.mp4" }, names, true), "2026-11-19 04:20 · PipeWire");
 });
 
 test("a running copy or move reads as a line; none runs, none shows", () => {
@@ -196,4 +205,13 @@ test("the pinned record card folds pixel for pixel as the panel scrolls", () => 
         { fold: 0, height: 64 }, { fold: 0, height: 64 }, { fold: 0.5, height: 53 }, { fold: 1, height: 42 }, { fold: 1, height: 42 }]);
     // Nothing to fold: it stays as it is.
     assert.deepEqual(pure.cardFold(50, 42, 42), { fold: 0, height: 42 });
+});
+
+test("a length is in words", () => {
+    const text = (seconds) => { const { key, values } = pure.lengthText(seconds); return [key, values.m, values.s]; };
+    assert.deepEqual([30, 60, 90, 169].map((seconds) => text(seconds)), [["length.s", 0, 30], ["length.m", 1, 0], ["length.ms", 1, 30], ["length.ms", 2, 49]]);
+});
+
+test("about how much", () => {
+    assert.deepEqual([46.2 * 1024 ** 2, 999.4 * 1024 ** 2, 5.5 * 1024 ** 3].map((bytes) => Object.values(pure.aboutSize(bytes)).join(" ")), ["46 MB", "999 MB", "5.5 GB"]);
 });

@@ -46,12 +46,18 @@ const setMic = callable("set_mic");
 const setMicMode = callable("set_mic_mode");
 const setMicMono = callable("set_mic_mono");
 const setCloseOnStart = callable("set_close_on_start");
-const setSounds = callable("set_sounds");
+const setSound = callable("set_sound");
 const setSavedToast = callable("set_saved_toast");
 const setShortcut = callable("set_shortcut");
 const setShortcutButtons = callable("set_shortcut_buttons");
 const captureShortcut = callable("capture_shortcut");
 const cancelShortcutCapture = callable("cancel_shortcut_capture");
+const setReplay = callable("set_replay");
+const saveReplay = callable("save_replay");
+const setReplaySeconds = callable("set_replay_seconds");
+const setReplayStore = callable("set_replay_store");
+const setReplayShortcut = callable("set_replay_shortcut");
+const setReplayShortcutButtons = callable("set_replay_shortcut_buttons");
 const setTools = callable("set_tools");
 const getLog = callable("get_log");
 const startRecording = callable("start");
@@ -118,14 +124,30 @@ function mbps(kbps) {
 function basename(path) {
     return String(path).split("/").pop();
 }
-function recordingLabel(item) {
+// names: what a clip of the instant replay is called, before its method, and what one of
+// either kind is that was saved later (main.recover_leftovers). short: for one line of
+// the panel, without the seconds, and what a clip was made with or how.
+const LABEL_NAMES = { replay: "Replay", recovered: "Recovered", recoveredReplay: "Recovered Replay" };
+function recordingLabel(item, names = LABEL_NAMES, short = false) {
     // Recording_20261119-042029_kms.mp4 -> 2026-11-19 04:20:29 · KMS
-    const match = /^Recording_(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})_(.+)\.mp4$/.exec(item.name);
+    const match = /^Recording_(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})_(.+?)(_replay)?\.mp4$/.exec(item.name);
     if (!match)
         return item.name;
-    const [, y, mo, d, hh, mm, ss, kind] = match;
-    const method = { kms: "KMS", pw: "PipeWire" }[kind] ?? kind;
-    return `${y}-${mo}-${d} ${hh}:${mm}:${ss} · ${method}`;
+    const [, y, mo, d, hh, mm, ss, kind, clip] = match;
+    const method = { kms: "KMS", pw: "PipeWire", recovered: names.recovered, replay_recovered: names.recoveredReplay }[kind] ?? kind;
+    const made = short && (clip || kind === "replay_recovered") ? names.replay : clip ? `${names.replay} ${method}` : method;
+    return `${y}-${mo}-${d} ${hh}:${mm}${short ? "" : `:${ss}`} · ${made}`;
+}
+// A length of time as the text for it: which one, and its values.
+function lengthText(seconds) {
+    const m = Math.floor(seconds / 60);
+    const s = seconds % 60;
+    return { key: `length.${!m ? "s" : !s ? "m" : "ms"}`, values: { m, s } };
+}
+// About how much: "46 MB", "1.2 GB".
+function aboutSize(bytes) {
+    const megabytes = bytes / 1024 ** 2;
+    return megabytes < 1000 ? { size: String(Math.round(megabytes)), unit: "MB" } : { size: (megabytes / 1024).toFixed(1), unit: "GB" };
 }
 function sizeLabel(bytes) {
     return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
@@ -268,6 +290,12 @@ function pixelExactBox(videoWidth, videoHeight, pageWidth, pageHeight, ratio) {
         height: videoHeight / ratio,
     };
 }
+// The player's place once the recording at index is deleted and left of them are
+// remaining: the one after it (older), or before it when it was the last; -1 when
+// none is left and the player closes.
+function indexAfterDelete(index, remaining) {
+    return remaining > 0 ? Math.min(index, remaining - 1) : -1;
+}
 function readVarint(bytes, at) {
     let value = 0;
     let scale = 1;
@@ -395,7 +423,7 @@ function skipPast(at, duration, last) {
 // answered at once (loadRecordingSounds).
 const sounds = {};
 function loadRecordingSounds() {
-    for (const name of ["start", "stop"]) {
+    for (const name of ["start", "stop", "highlight"]) {
         sounds[name] = new Audio(`https://steamloopback.host/sounds/recording_${name}.wav`);
         sounds[name].preload = "auto";
     }
@@ -839,7 +867,10 @@ const STRINGS = {
         "action.start": "Start Recording",
         "close_on_start": "Close Menu on Start",
         "sounds": "Recording Sounds",
-        "sounds.note": "Plays a sound when recording starts and stops. The start sound may be heard in the video",
+        "sounds.note": "The start sound may be heard in the video",
+        "sounds.start": "Start",
+        "sounds.stop": "Stop",
+        "sounds.replay": "Replay",
         "saved_toast": "Saved Notification",
         "saved_toast.note": "Shows a notification when a recording is saved. Errors are always shown",
         "shortcut": "Recording Shortcut",
@@ -851,6 +882,8 @@ const STRINGS = {
         "shortcut.waiting": "Waiting…",
         "shortcut.two": "Press two buttons together, then let go",
         "shortcut.game": "Without {steam} or {qam} held first, the game gets these presses too: pick buttons it does not use",
+        "shortcut.same": "The same as the recording shortcut",
+        "shortcut.same.replay": "The same as the replay save shortcut",
         "shortcut.save": "Save",
         "shortcut.cancel": "Cancel",
         "shortcut.steam": "Overlaps with Steam: {use}",
@@ -879,7 +912,7 @@ const STRINGS = {
         "tab.display": "Display",
         "tab.audio": "Audio",
         "tab.options": "Settings",
-        "tab.tools": "Tools",
+        "tab.replay": "Replay",
         "tab.saved": "Saved",
         "method": "Capture Method",
         "method.kms": "KMS",
@@ -927,6 +960,8 @@ const STRINGS = {
         "active": "{width}x{height} · {rate} Mbps",
         "height": "Max Height",
         "height.none": "No Limit",
+        "menu.default": "{label}\u00a0(Default)",
+        "menu.default.recommended": "{label}\u00a0(Default,\u00a0Recommended)",
         "height.pixels": "{height} pixels",
         "height.note": "Width is set automatically to preserve the screen's aspect ratio. The video is never larger than the screen",
         "fps": "Frame Rate",
@@ -1024,8 +1059,50 @@ const STRINGS = {
         "compare.step": "Comparison {index}/{steps} · {method}",
         "pattern": "Show Color Test Pattern",
         "pattern.note": "Full screen over the Steam UI. Tap the screen or wait 60 seconds to close it. Not visible while a game is running",
-        "tools": "Show Tools Tab",
-        "tools.note": "Color test pattern, capture method comparison and recording log",
+        "tools": "Tools",
+        "tools.note": "Test pattern · Comparison · Log",
+        "length.s": "{s} s",
+        "length.m": "{m} min",
+        "length.ms": "{m} min {s} s",
+        "replay": "Instant Replay",
+        "replay.off": "Keeps recording while you play, holding only the latest moments, to save when you want",
+        "replay.waiting": "Recording starts when you run a game",
+        "replay.starting": "Starting…",
+        "replay.on": "Recording · Saves up to the last {length}",
+        "replay.paused": "Starts again when the recording ends",
+        "replay.length": "Replay Length",
+        "replay.shortcut": "Save Shortcut",
+        "replay.shortcut.note": "Saves a replay with two buttons. Hold {steam} or {qam} first to keep the game from getting them",
+        "replay.shortcut.title": "Replay Save Shortcut",
+        "replay.store": "Temporary Storage",
+        "replay.store.memory": "Memory",
+        "replay.store.auto": "Auto",
+        "replay.store.ssd": "SSD",
+        "replay.size": "About {size} {unit} · {width}×{height}, {length}",
+        "replay.good": "Recommended",
+        "replay.possible": "Possible",
+        "replay.caution": "Caution",
+        "replay.bad": "Not suitable",
+        "replay.auto": "{word}: using {store} now",
+        "replay.auto.bad": "The length is cut short: using memory now",
+        "replay.auto.memory": "memory",
+        "replay.auto.ssd": "the SSD",
+        "replay.memory.good": "Nothing is written to the disk",
+        "replay.memory.caution": "Heavy games may run short of memory",
+        "replay.memory.bad": "Memory holds only about the last {length}",
+        "replay.ssd.good": "Writes about {size} {unit} an hour to the SSD while recording",
+        "replay.ssd.possible": "Memory is enough. The SSD would be written to at about {size} {unit} an hour",
+        "replay.ssd.bad": "Needs at least {size} {unit} free on the internal drive",
+        "locked.recording": "Cannot be changed while recording",
+        "locked.recording.mic": "Only the mic can change while recording",
+        "locked.replay": "Cannot be changed during a replay",
+        "locked.replay.mic": "Only the mic can change during a replay",
+        "replay.anew": "Changing the length or the storage clears what is held and starts recording anew",
+        "replay.save": "Save",
+        "replay.saving": "Saving",
+        "replay.save.clip": "Save Replay",
+        "replay.clip": "Replay",
+        "replay.clip.recovered": "Recovered Replay",
         "log": "View Log",
         "log.note": "Recent recordings, how they were captured, and any problems",
         "log.empty": "Nothing has been recorded yet",
@@ -1081,10 +1158,15 @@ const STRINGS = {
         "err.audio_stopped": "Game audio recording stopped. The video continues without it.",
         "err.mic_stopped": "Microphone recording stopped. The video continues without it.",
         "err.mic_missing": "No microphone was found. Recording without it.",
+        "err.replay_stopped": "Instant replay was turned off because of a problem. Try turning it on again",
+        "err.replay_waits": "The save folder's drive was not found. Connect it again to save the replay",
+        "err.replay_not_saved": "Could not save the replay",
         "dismiss": "Dismiss",
         "remount": "Mount Again",
         "toast.saved": "Recording saved",
         "toast.failed": "Recording problem",
+        "toast.replay": "Replay saved",
+        "toast.replay.failed": "Replay problem",
         "toast.compared": "Comparison saved",
         "toast.compared.body": "{count} recordings saved",
     },
@@ -1096,7 +1178,10 @@ const STRINGS = {
         "action.start": "녹화 시작",
         "close_on_start": "녹화 시작 시 메뉴 닫기",
         "sounds": "녹화 효과음",
-        "sounds.note": "녹화를 시작하고 끝낼 때 소리를 냅니다. 시작 소리는 영상에 담길 수 있습니다",
+        "sounds.note": "시작 소리는 영상에 담길 수 있습니다",
+        "sounds.start": "시작",
+        "sounds.stop": "종료",
+        "sounds.replay": "리플레이",
         "saved_toast": "저장 완료 알림",
         "saved_toast.note": "녹화가 저장되면 알림을 띄웁니다. 오류 알림은 항상 표시됩니다",
         "shortcut": "녹화 단축키",
@@ -1108,6 +1193,8 @@ const STRINGS = {
         "shortcut.waiting": "입력 대기 중…",
         "shortcut.two": "버튼 두 개를 함께 눌렀다 떼세요",
         "shortcut.game": "{steam}이나 {qam} 없이 고른 조합은 게임에도 눌리니, 게임에서 쓰지 않는 버튼을 고르세요",
+        "shortcut.same": "녹화 단축키와 같은 조합입니다",
+        "shortcut.same.replay": "리플레이 저장 단축키와 같은 조합입니다",
         "shortcut.save": "저장",
         "shortcut.cancel": "취소",
         "shortcut.steam": "Steam 단축키와 중복됩니다: {use}",
@@ -1136,7 +1223,7 @@ const STRINGS = {
         "tab.display": "화면",
         "tab.audio": "오디오",
         "tab.options": "설정",
-        "tab.tools": "도구",
+        "tab.replay": "리플레이",
         "tab.saved": "저장",
         "method": "캡처 방식",
         "method.kms": "KMS",
@@ -1184,6 +1271,8 @@ const STRINGS = {
         "active": "{width}x{height} · {rate} Mbps",
         "height": "최대 세로 길이",
         "height.none": "제한 없음",
+        "menu.default": "{label}\u00a0(기본값)",
+        "menu.default.recommended": "{label}\u00a0(기본값,\u00a0추천)",
         "height.pixels": "{height}픽셀",
         "height.note": "가로 길이는 화면 비율에 맞게 자동으로 정해집니다. 화면보다 크게 녹화하지 않습니다",
         "fps": "프레임 레이트",
@@ -1281,8 +1370,50 @@ const STRINGS = {
         "compare.step": "비교 녹화 {index}/{steps} · {method}",
         "pattern": "색상 테스트 패턴 표시",
         "pattern.note": "Steam 화면 위에 전체 화면으로 표시합니다. 화면을 탭하거나 60초가 지나면 닫힙니다. 게임 실행 중에는 보이지 않습니다",
-        "tools": "도구 탭 표시",
-        "tools.note": "색상 테스트 패턴, 비교 녹화, 로그 보기를 사용할 수 있습니다",
+        "tools": "도구",
+        "tools.note": "테스트 패턴 · 비교 녹화 · 로그",
+        "length.s": "{s}초",
+        "length.m": "{m}분",
+        "length.ms": "{m}분 {s}초",
+        "replay": "인스턴트 리플레이",
+        "replay.off": "게임 중에 계속 녹화하면서 최근 장면만 남겨 두고, 원할 때 저장합니다",
+        "replay.waiting": "게임을 실행하면 녹화를 시작합니다",
+        "replay.starting": "시작하는 중…",
+        "replay.on": "녹화 중 · 최대 {length}까지 저장",
+        "replay.paused": "일반 녹화가 끝나면 다시 시작합니다",
+        "replay.length": "리플레이 길이",
+        "replay.shortcut": "저장 단축키",
+        "replay.shortcut.note": "버튼 두 개로 리플레이를 저장합니다. {steam}이나 {qam}를 먼저 누르면 게임에 전달되지 않습니다",
+        "replay.shortcut.title": "리플레이 저장 단축키",
+        "replay.store": "임시 저장 위치",
+        "replay.store.memory": "메모리",
+        "replay.store.auto": "자동",
+        "replay.store.ssd": "SSD",
+        "replay.size": "예상 약 {size}{unit} · {width}×{height}, {length}",
+        "replay.good": "추천",
+        "replay.possible": "가능",
+        "replay.caution": "주의",
+        "replay.bad": "맞지 않음",
+        "replay.auto": "{word}: 지금은 {store} 사용합니다",
+        "replay.auto.bad": "길이가 줄어듭니다: 지금은 메모리를 사용합니다",
+        "replay.auto.memory": "메모리를",
+        "replay.auto.ssd": "SSD를",
+        "replay.memory.good": "디스크에 쓰지 않습니다",
+        "replay.memory.caution": "무거운 게임에서는 메모리가 모자랄 수 있습니다",
+        "replay.memory.bad": "메모리에는 최근 약 {length}만 담깁니다",
+        "replay.ssd.good": "녹화하는 동안 SSD에 한 시간에 약 {size}{unit}를 씁니다",
+        "replay.ssd.possible": "메모리로 충분합니다. SSD에 두면 한 시간에 약 {size}{unit}를 씁니다",
+        "replay.ssd.bad": "내장 저장소에 빈 공간이 {size}{unit} 이상 필요합니다",
+        "locked.recording": "녹화 중에는 바꿀 수 없습니다",
+        "locked.recording.mic": "녹화 중에는 마이크만 바꿀 수 있습니다",
+        "locked.replay": "리플레이 녹화 중에는 바꿀 수 없습니다",
+        "locked.replay.mic": "리플레이 녹화 중에는 마이크만 바꿀 수 있습니다",
+        "replay.anew": "길이나 위치를 바꾸면 임시 저장된 장면을 지우고 새로 녹화합니다",
+        "replay.save": "저장",
+        "replay.saving": "저장 중",
+        "replay.save.clip": "리플레이 저장",
+        "replay.clip": "리플레이",
+        "replay.clip.recovered": "복구된 리플레이",
         "log": "로그 보기",
         "log.note": "최근 녹화의 방식과 결과, 문제를 확인합니다",
         "log.empty": "아직 녹화 기록이 없습니다",
@@ -1338,10 +1469,15 @@ const STRINGS = {
         "err.audio_stopped": "게임 소리 녹음이 중단되었습니다. 영상은 계속 녹화합니다.",
         "err.mic_stopped": "마이크 녹음이 중단되었습니다. 영상은 계속 녹화합니다.",
         "err.mic_missing": "마이크를 찾지 못했습니다. 마이크 없이 녹화합니다.",
+        "err.replay_stopped": "문제가 생겨 인스턴트 리플레이가 꺼졌습니다. 다시 켜 보세요",
+        "err.replay_waits": "저장 위치 드라이브를 찾을 수 없습니다. 다시 연결하면 최근 장면을 저장합니다",
+        "err.replay_not_saved": "최근 장면을 저장하지 못했습니다",
         "dismiss": "닫기",
         "remount": "다시 마운트",
         "toast.saved": "녹화 저장 완료",
         "toast.failed": "녹화 문제 발생",
+        "toast.replay": "최근 장면 저장 완료",
+        "toast.replay.failed": "리플레이 문제 발생",
         "toast.compared": "비교 녹화 저장 완료",
         "toast.compared.body": "녹화 {count}개 저장",
     },
@@ -1373,6 +1509,15 @@ const LANG = pickLang(steamLocale());
 function t(key, values) {
     return translate(STRINGS, LANG, key, values);
 }
+// A length of the instant replay, in words.
+function replayLength(seconds) {
+    const { key, values } = lengthText(seconds);
+    return t(key, values);
+}
+// A recording's date and how it was made (recordingLabel), in words.
+function recordingName(item, short = false) {
+    return recordingLabel(item, { replay: t("replay.clip"), recovered: t("log.recovered"), recoveredReplay: t("replay.clip.recovered") }, short);
+}
 // The Quick Access title class casts a dark 12 px shadow (for the panel header);
 // in a modal it darkened whatever sat under the title.
 const MODAL_TITLE = { marginBottom: "12px", boxShadow: "none" };
@@ -1380,9 +1525,21 @@ const MODAL_TITLE = { marginBottom: "12px", boxShadow: "none" };
 // a red dot.
 const SOLID = { fill: "currentColor", stroke: "none" };
 const shutter = (dot = "currentColor") => [["circle", { cx: 12, cy: 12, r: 9.5 }], ["circle", { cx: 12, cy: 12, r: 5.6, ...SOLID, fill: dot }]];
+// The instant replay's: an arrow winding back around what is recorded.
+const REPLAY_ICON = [["path", { d: "M3.4 11.4A8.6 8.6 0 1 1 5.61 17.75", strokeWidth: 2.2 }],
+    ["path", { d: "M0.2 11.2h6.4L3.4 15.4z", fill: "currentColor", strokeWidth: 0.8 }], ["circle", { cx: 12, cy: 12, r: 2.6, ...SOLID }]];
 // An icon drawn in lines in the text's color, on a 24 px square, from [tag, props] pairs.
 function LineIcon({ shapes, size = 20 }) {
-    return h("svg", { viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none" } }, shapes.map(([shape, props], key) => h(shape, { key, ...props })));
+    return h("svg", { viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", overflow: "visible" } }, shapes.map(([shape, props], key) => h(shape, { key, ...props })));
+}
+// LineIcon with something new to see behind it, which label names: a dot over its corner.
+// Its lines are cut away 2 px around the dot, whatever is behind them: a tab, a button,
+// or either in focus.
+const DOT_CUT = "radial-gradient(circle 5px at 19.5px 3px, transparent 95%, #000)";
+function DottedIcon({ shapes, label }) {
+    return h("div", { style: { position: "relative", display: "flex", flex: "none" } }, h("div", { style: { display: "flex", maskImage: DOT_CUT, WebkitMaskImage: DOT_CUT } }, h(LineIcon, { shapes })), h("div", { role: "img", "aria-label": label, style: {
+            position: "absolute", left: "16.5px", top: 0, width: "6px", height: "6px", borderRadius: "50%", background: "#ffc107",
+        } }));
 }
 // The mark on a button that opens a list.
 function Chevron() {
@@ -1693,6 +1850,8 @@ function describe(entry, running = false) {
     const card = (state, color, lines = []) => ({ state: t(`log.${state}`), color, lines, problem: color !== GOOD_COLOR });
     if (entry.kind === "start")
         return card("start", ERROR_COLOR, [...(entry.code === "start_failed" ? [] : [t(`err.${entry.code}`)]), ...reasonLines(entry.reason)]);
+    if (entry.kind === "replay")
+        return card("saved", GOOD_COLOR);
     if (entry.kind === "recovered")
         return card("recovered", GOOD_COLOR, [t("log.recovered.note")]);
     if (entry.kind === "recover_failed")
@@ -1701,7 +1860,7 @@ function describe(entry, running = false) {
         return card("problem", ERROR_COLOR, [t("log.transfer_failed")]);
     if (entry.kind === "problem") {
         return card("problem", ERROR_COLOR, entry.code === "mount_failed" ? [t("drive.mount_failed")]
-            : entry.code ? [t(`err.${entry.code}`)] : [t("log.unknown"), t("log.detail", { detail: entry.detail })]);
+            : entry.code ? [t(`err.${entry.code}`), ...reasonLines(entry.reason)] : [t("log.unknown"), t("log.detail", { detail: entry.detail })]);
     }
     const { fallback, problems } = entry;
     const lines = problems.flatMap((problem) => [t(`err.${problem.code}`), ...reasonLines(problem.reason)]);
@@ -1990,8 +2149,10 @@ function PlayerKeys() {
     return h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: "14px", rowGap: "2px" } }, ...PLAYER_KEYS.map(([names, key]) => h("span", { key, style: { display: "inline-flex", alignItems: "center", gap: "4px", whiteSpace: "nowrap" } }, ...names.map((name) => h(ButtonGlyph, { key: name, name, height: 18 })), h("span", null, t(key)))));
 }
 // Plays items[index]; L1 and R1 step to the previous and next recording in the
-// album's order (newest first), stopping at either end.
-function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, onDelete, closeModal }) {
+// album's order (newest first), stopping at either end. onDelete(item, deleted)
+// asks first and calls deleted once the file is gone: the player stays open on
+// the next recording (indexAfterDelete).
+function PlayerModal({ items: given, index: startIndex, baseUrl, infos: shared = {}, onDelete, closeModal }) {
     SP_REACT.useEffect(markModalShown, []);
     const video = SP_REACT.useRef(null);
     const holder = SP_REACT.useRef(null);
@@ -2004,6 +2165,7 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
     // The recording whose picture is on screen. After L1/R1 the last one stays on
     // top, paused, until the next one has its first frame, instead of black.
     const [shown, setShown] = SP_REACT.useState(null);
+    const [items, setItems] = SP_REACT.useState(given);
     const [index, setIndex] = SP_REACT.useState(startIndex);
     const [failed, setFailed] = SP_REACT.useState(false);
     // Damaged parts skipped in this recording (skipPast), and the last skip.
@@ -2031,9 +2193,9 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
                 setInfos((known) => ({ ...known, [name]: info }));
             }).catch(() => { });
         }
-    }, [index]);
+    }, [index, items]);
     // The date in the title's size; the method goes with the size and frame rate.
-    const [date, method] = recordingLabel(item).split(" · ");
+    const [date, method] = recordingName(item).split(" · ");
     const infoText = [method, videoLabel(infos[item.name])].filter(Boolean).join(" · ");
     const step = (by) => {
         const next = index + by;
@@ -2154,8 +2316,21 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
     const remove = () => {
         if (!onDelete)
             return;
-        closeModal?.();
-        onDelete(item);
+        onDelete(item, () => {
+            const left = items.filter((other) => other.name !== item.name);
+            const next = indexAfterDelete(index, left.length);
+            if (next < 0) {
+                closeModal?.();
+                return;
+            }
+            setFailed(false);
+            setSkipped(false);
+            lastSkip.current = null;
+            // Nothing of the deleted one kept on top while the next one loads.
+            setShown(null);
+            setItems(left);
+            setIndex(next);
+        });
     };
     // Copy or move this recording. A move that went through closes the player,
     // as its file has left the save folder; the list behind it follows.
@@ -2265,6 +2440,8 @@ function PlayerModal({ items, index: startIndex, baseUrl, infos: shared = {}, on
         style: { ...PLAYER_BUTTON, minWidth: "64px", paddingLeft: "14px", paddingRight: "14px", visibility: full ? "hidden" : "visible" },
         "aria-label": t("options"),
         onClick: options,
+        // L1 and R1 step from here too, as from the video.
+        onButtonDown,
     }, h("div", { style: ICON_LABEL }, h(LineIcon, { shapes: OPTION_ICONS.options })))));
 }
 
@@ -2297,7 +2474,7 @@ function openLastRecording(path) {
         }
         DFL.showModal(h(PlayerModal, {
             items, baseUrl: data.base_url ?? "", index,
-            onDelete: (item) => confirmDelete(item, () => { }),
+            onDelete: (item, deleted) => confirmDelete(item, () => deleted()),
         }));
     }).catch(() => { });
 }
@@ -2338,7 +2515,7 @@ function AlbumCard({ item, baseUrl, columns, infos, selecting, selected, onOpen,
     // player, which shows them with the title.
     const onLoad = () => fetch(`${baseUrl}meta/${name}`).then((r) => r.json())
         .then((known) => { infos[item.name] = known; setInfo(known); }).catch(() => { });
-    const [date, method] = recordingLabel(item).split(" · ");
+    const [date, method] = recordingName(item).split(" · ");
     return h(DFL.Focusable, {
         className: selected ? "sr-card sr-selected" : "sr-card",
         // The cards and the gaps between them fill the row exactly, so it stays
@@ -2360,7 +2537,7 @@ function AlbumCard({ item, baseUrl, columns, infos, selecting, selected, onOpen,
 // shown first, being saved, waiting for the recording now to end, or failed.
 // Nothing to play or pick; only a failed one can be deleted, with X.
 function RecoveringCard({ item, columns, onCancel, onButtonDown, onDelete }) {
-    const [date] = recordingLabel(item).split(" · ");
+    const [date] = recordingName(item).split(" · ");
     const failed = item.status === "failed";
     const label = t(failed ? "recovering.failed" : item.status === "waiting" ? "recovering.waiting" : "recovering");
     return h(DFL.Focusable, {
@@ -2388,7 +2565,11 @@ function RecordingsModal({ data, closeModal }) {
     const state = useTransferState();
     const transfer = state?.transfer;
     const line = transferLine(transfer);
-    const remove = (item) => confirmDelete(item, (left) => setItems(left ?? items.filter((i) => i.name !== item.name)));
+    // From a card, or from the player, which goes on to the next one (deleted).
+    const remove = (item, deleted) => confirmDelete(item, (left) => {
+        setItems(left ?? items.filter((i) => i.name !== item.name));
+        deleted?.();
+    });
     const play = (item) => {
         guardOpenEcho();
         DFL.showModal(h(PlayerModal, { items, baseUrl, infos, index: items.indexOf(item), onDelete: remove }));
@@ -2540,7 +2721,94 @@ function RecordingsModal({ data, closeModal }) {
     }, h(DFL.DialogButton, { style: ACTION_BUTTON, disabled: current === 0, onClick: () => turnPage(-1) }, t("page.prev")), h("div", { style: { ...NOTE, fontVariantNumeric: "tabular-nums" } }, t("page.count", { page: current + 1, pages })), h(DFL.DialogButton, { style: ACTION_BUTTON, disabled: current === pages - 1, onClick: () => turnPage(1) }, t("page.next"))) : null);
 }
 
-// Layer 6: choosing the recording shortcut, two of the Deck's buttons.
+// Layer 6: the instant replay in the panel: the button beside the record card that saves
+// it, where it is kept, and what main.py says of that (replay_view).
+
+const REPLAY_STORES = ["memory", "auto", "ssd"];
+// How each place suits what is to be kept, in main.py's words (replay_places).
+const SUIT_COLORS = { good: "#5fd38a", caution: WARN_COLOR, bad: ERROR_COLOR, possible: "#8b929a" };
+// Steam's slider with three notches, each stretch of its track in the color of the
+// notch it is around, 4 px apart. Its own class names change, but for the few it gives
+// themes; the notches are found by where they are.
+const NOTCHES = '.sr-replay-store [role="slider"] > .SliderControl + *';
+const notchStyle = (at) => `${NOTCHES} > :nth-child(${at + 1}) > :last-child { color: var(--sr-suit-${at}); }
+${NOTCHES} > :nth-child(${at + 1}) > :first-child { background: var(--sr-suit-${at}) !important; }`;
+const STORE_STYLE = `.sr-replay-store [role="slider"] .SliderTrack { background: linear-gradient(90deg, var(--sr-suit-0) 0 calc(25% - 2px), transparent 0 calc(25% + 2px), var(--sr-suit-1) 0 calc(75% - 2px), transparent 0 calc(75% + 2px), var(--sr-suit-2) 0) !important; }
+.sr-replay-store [role="slider"] .SliderTrack::before { display: none !important; }
+.sr-replay-store [role="slider"] .SliderHandle { background: var(--sr-suit) !important; box-shadow: inset 0 0 0 5px #fff, 0 0 5px rgba(0, 0, 0, 0.35) !important; }
+${NOTCHES} > * > :last-child { font-size: 12px; line-height: 14px; white-space: nowrap; letter-spacing: 0; text-transform: none; }
+${NOTCHES} > :first-child > :last-child { transform: translateX(5px); }
+${REPLAY_STORES.map((_, at) => notchStyle(at)).join("\n")}`;
+function StoreSlider({ suits, store, onChange }) {
+    const colors = REPLAY_STORES.map((name) => SUIT_COLORS[suits[name]]);
+    const at = Math.max(REPLAY_STORES.indexOf(store), 0);
+    return h("div", { className: "sr-replay-store", style: { ...Object.fromEntries(colors.map((color, i) => [`--sr-suit-${i}`, color])), "--sr-suit": colors[at] } }, h("style", null, STORE_STYLE), h(DFL.SliderField, {
+        label: t("replay.store"),
+        bottomSeparator: "none",
+        value: at,
+        min: 0,
+        max: REPLAY_STORES.length - 1,
+        step: 1,
+        notchCount: REPLAY_STORES.length,
+        notchTicksVisible: true,
+        notchLabels: REPLAY_STORES.map((name, i) => ({ notchIndex: i, label: t(`replay.store.${name}`), value: i })),
+        onChange: (value) => onChange(REPLAY_STORES[value]),
+    }));
+}
+// What the choice comes to: how it suits, in its color, and why.
+function storeAdvice(replay, store) {
+    const { suits, auto_place: place } = replay;
+    const why = {
+        memory: () => t(`replay.memory.${suits.memory}`, { length: replayLength(replay.memory_seconds) }),
+        ssd: () => t(`replay.ssd.${suits.ssd}`, aboutSize(suits.ssd === "bad" ? replay.ssd_room : replay.ssd_hour)),
+    };
+    const color = SUIT_COLORS[suits[store]];
+    if (store !== "auto")
+        return { color, head: t(`replay.${suits[store]}`), why: [why[store]()] };
+    // All of it fits nowhere: why not, for both.
+    if (suits.auto === "bad")
+        return { color, head: t("replay.auto.bad"), why: [why.memory(), why.ssd()] };
+    return {
+        color,
+        head: t("replay.auto", { word: t(`replay.${suits.auto}`), store: t(`replay.auto.${place}`) }),
+        // On the SSD though memory would hold it, as little of that is free: not that memory would do.
+        why: suits.auto === "good" ? (place === "ssd" ? [t("replay.ssd.good", aboutSize(replay.ssd_hour))] : []) : [why.memory(), ...(suits.ssd === "bad" ? [why.ssd()] : [])],
+    };
+}
+function StoreNote({ replay, prefs }) {
+    const { color, head, why } = storeAdvice(replay, prefs.replay_store);
+    const [width, height] = replay.size;
+    return h("div", { style: NOTE }, h("div", null, t("replay.size", { ...aboutSize(replay.bytes), width, height, length: replayLength(prefs.replay_seconds) })), h("div", { style: { color, fontWeight: "bold" } }, head), ...why.map((line) => h("div", { key: line }, line)), ["on", "starting"].includes(replay.state) ? h("div", { key: "anew" }, t("replay.anew")) : null);
+}
+// The button beside the record card, as tall as the card and folding with it, to its
+// icon alone (the panel's --sr-card-fold). It has the card's edge in focus too. Faint
+// while a press does nothing: before anything is kept, and while a clip is saved. It
+// says no length: less than the one chosen is kept just after a clip or a start.
+function ReplaySaveButton({ ready, saving, onPress }) {
+    const press = () => { if (ready && !saving)
+        onPress(); };
+    return h(DFL.Focusable, {
+        className: "sr-record-card sr-replay-save",
+        role: "button",
+        "aria-label": t("replay.save.clip"),
+        "aria-disabled": !ready || saving,
+        noFocusRing: true,
+        focusable: true,
+        onOKActionDescription: ready && !saving ? t("replay.save.clip") : undefined,
+        onActivate: press,
+        onClick: press,
+        style: {
+            display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", boxSizing: "border-box",
+            width: "68px", height: "100%", borderRadius: "8px", color: "#ffffff",
+            background: "rgba(26, 159, 255, 0.32)", "--sr-edge": "#66c0f4", "--sr-edge-faint": "rgba(102, 192, 244, 0.3)",
+        },
+    }, h("div", { style: { display: "flex", opacity: ready && !saving ? 1 : 0.4 } }, h(LineIcon, { shapes: REPLAY_ICON, size: 24 })), h("div", { style: {
+            fontSize: "12px", lineHeight: "16px", fontWeight: "bold", whiteSpace: "nowrap", overflow: "hidden",
+            height: "calc(16px * (1 - var(--sr-card-fold, 0)))", marginTop: "calc(3px * (1 - var(--sr-card-fold, 0)))", opacity: "calc(1 - var(--sr-card-fold, 0))",
+        } }, saving ? t("replay.saving") : t("replay.save")));
+}
+
+// Layer 6: choosing a shortcut, the recording's or the replay's: two of the Deck's buttons.
 
 const shortcutLabel = (buttons) => buttons.map(buttonLabel).join(" + ");
 const shortcutGlyphs = (buttons) => h("span", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" } }, h(ButtonGlyph, { key: buttons[0], name: buttons[0] }), "+", h(ButtonGlyph, { key: buttons[1], name: buttons[1] }));
@@ -2558,7 +2826,15 @@ const PRESS_BUTTON = { flex: "0 0 112px", minWidth: 0, padding: "10px 0", whiteS
 const ROW = { display: "flex", gap: "8px" };
 // After the buttons are let go the page still hears of it for a moment.
 const RELEASE_ECHO_MS = 300;
-function ShortcutModal({ buttons, chosen, onSaved, closeModal }) {
+// What each shortcut's popup is called, what stores it, and what its buttons being the
+// other shortcut's is told as: main.py keeps the two apart.
+const KINDS = {
+    record: { title: "shortcut.title", store: setShortcutButtons, same: "shortcut.same.replay" },
+    replay: { title: "replay.shortcut.title", store: setReplayShortcutButtons, same: "shortcut.same" },
+};
+// taken: the other shortcut's buttons.
+function ShortcutModal({ kind = "record", buttons, chosen, taken = [], onSaved, closeModal }) {
+    const { title, store, same } = KINDS[kind];
     SP_REACT.useEffect(markModalShown, []);
     const [pair, setPair] = SP_REACT.useState(chosen);
     const [pressing, setPressing] = SP_REACT.useState(false);
@@ -2591,12 +2867,13 @@ function ShortcutModal({ buttons, chosen, onSaved, closeModal }) {
                 setPressing(false);
         });
     };
-    const save = () => setShortcutButtons(pair).then((state) => {
+    const isTaken = pair.every((name) => taken.includes(name));
+    const save = () => store(pair).then((state) => {
         onSaved(state);
         closeModal?.();
     }).catch(() => { });
     const confirm = () => {
-        if (pressing)
+        if (pressing || isTaken)
             return;
         if (steamUse(pair) !== "record" || steamRecordingOff()) {
             save();
@@ -2622,20 +2899,20 @@ function ShortcutModal({ buttons, chosen, onSaved, closeModal }) {
     }));
     const use = steamUse(pair);
     const button = (label, onClick, style = { flex: 1, minWidth: 0 }) => h(DFL.DialogButton, { style, onClick }, label);
-    return h(DFL.ModalRoot, { closeModal }, h("div", { ref: element, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("shortcut.title")), h(DFL.Focusable, { "flow-children": "row", style: { ...ROW, alignItems: "center" } }, list(0, "shortcut.first"), "+", list(1, "shortcut.second"), button(t(pressing ? "shortcut.waiting" : "shortcut.press"), press, PRESS_BUTTON)), 
+    return h(DFL.ModalRoot, { closeModal }, h("div", { ref: element, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t(title)), h(DFL.Focusable, { "flow-children": "row", style: { ...ROW, alignItems: "center" } }, list(0, "shortcut.first"), "+", list(1, "shortcut.second"), button(t(pressing ? "shortcut.waiting" : "shortcut.press"), press, PRESS_BUTTON)), 
     // Without anything else to say, that the game may get the buttons too.
-    h("div", { style: { ...NOTE, minHeight: "32px", margin: "12px 0", color: !pressing && (notice || use) ? WARN_COLOR : NOTE.color } }, pressing ? t("shortcut.two") : notice || (use ? t("shortcut.steam", { use: t(`shortcut.steam.${use}`) }) : glyphText(t("shortcut.game")))), h(DFL.Focusable, { "flow-children": "row", style: ROW }, button(t("shortcut.save"), confirm), button(t("shortcut.cancel"), () => closeModal?.())));
+    h("div", { style: { ...NOTE, minHeight: "32px", margin: "12px 0", color: !pressing && (notice || isTaken || use) ? WARN_COLOR : NOTE.color } }, pressing ? t("shortcut.two") : notice || (isTaken ? t(same) : use ? t("shortcut.steam", { use: t(`shortcut.steam.${use}`) }) : glyphText(t("shortcut.game")))), h(DFL.Focusable, { "flow-children": "row", style: ROW }, button(t("shortcut.save"), confirm), button(t("shortcut.cancel"), () => closeModal?.())));
 }
-function openShortcut(s, onSaved) {
+function openShortcut(kind, s, onSaved) {
+    const { shortcut_buttons: record, replay_shortcut_buttons: replay } = s.prefs;
+    const [chosen, taken] = kind === "replay" ? [replay, record] : [record, replay];
     guardOpenEcho();
-    DFL.showModal(h(ShortcutModal, { buttons: s.buttons, chosen: s.prefs.shortcut_buttons, onSaved }));
+    DFL.showModal(h(ShortcutModal, { kind, buttons: s.buttons, chosen, taken, onSaved }));
 }
 
 // Layer 6: the panel's tabs, under the record button.
 
-const TABS = ["display", "audio", "options", "tools", "saved"];
-// The tools only where they are asked for.
-const shownTabs = (tools) => TABS.filter((id) => id !== "tools" || tools);
+const TABS = ["display", "audio", "replay", "options", "saved"];
 // Six teeth, the same from every side: at 10.3 from the middle, with 7.4 between them.
 const GEAR = "M9.47 5.05L9.68 1.96L14.32 1.96L14.53 5.05A7.4 7.4 0 0 1 16.76 6.33L19.53 4.98L21.85 8.99L19.29 10.72A7.4 7.4 0 0 1 19.29 13.28L21.85 15.01L19.53 19.02L16.76 17.67"
     + "A7.4 7.4 0 0 1 14.53 18.95L14.32 22.04L9.68 22.04L9.47 18.95A7.4 7.4 0 0 1 7.24 17.67L4.47 19.02L2.15 15.01L4.71 13.28A7.4 7.4 0 0 1 4.71 10.72L2.15 8.99L4.47 4.98L7.24 6.33A7.4 7.4 0 0 1 9.47 5.05z";
@@ -2643,8 +2920,8 @@ const GEAR = "M9.47 5.05L9.68 1.96L14.32 1.96L14.53 5.05A7.4 7.4 0 0 1 16.76 6.3
 const ICONS = {
     display: [["rect", { x: 2.5, y: 4, width: 19, height: 13, rx: 2 }], ["path", { d: "M8 21h8M12 17v4" }]],
     audio: [["path", { d: "M3.5 9.5h3.5L11.5 5.5v13l-4.5-4H3.5z" }], ["path", { d: "M15.5 9a4.2 4.2 0 0 1 0 6" }], ["path", { d: "M18.5 6a8.5 8.5 0 0 1 0 12" }]],
+    replay: REPLAY_ICON,
     options: [["path", { d: GEAR }], ["circle", { cx: 12, cy: 12, r: 3 }]],
-    tools: [["path", { d: "M20.5 7.5a5.2 5.2 0 0 1-6.8 5.9L7 20.1a2.2 2.2 0 0 1-3.1-3.1l6.7-6.7a5.2 5.2 0 0 1 5.9-6.8l-2.9 2.9.6 3.4 3.4.6z" }]],
     saved: [["path", { d: "M21.5 18a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4.6l2.2 3h8.2a2 2 0 0 1 2 2z" }]],
 };
 // No rounded corners: at Deck's 1.5 scale some of their half-clear pixels stayed on
@@ -2654,7 +2931,6 @@ const STYLE = `
 .sr-tab { flex: 1 1 0; min-width: 0; box-sizing: border-box; padding: 7px 0 5px; display: flex; flex-direction: column; align-items: center;
     gap: calc(4px * (1 - var(--sr-fold, 0)));
     color: #8b929a; border-bottom: 2px solid transparent; cursor: pointer; }
-.sr-tab-side { flex: 0 0 20px; align-self: center; color: #8b929a; }
 .sr-tab-label { max-width: 100%; font-size: 12px; font-weight: bold; line-height: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     flex: none; height: calc(14px * (1 - var(--sr-fold, 0))); opacity: calc(1 - var(--sr-fold, 0)); }
 .sr-tab.sr-tab-on { color: #fff; border-bottom-color: #1a9fff; }
@@ -2670,8 +2946,9 @@ const SLIDE = { duration: 320, easing: "cubic-bezier(0, 0, 0.1, 1)" };
 const TAB_KEY = "screen-recorder.tab";
 function loadTab() {
     try {
-        // The audio tab was the microphone's before it had the sound's codec too.
-        const saved = (localStorage.getItem(TAB_KEY) ?? "").replace(/^mic$/, "audio");
+        // The audio tab was the microphone's before it had the sound's codec too, and
+        // the tools had a tab before they went under the settings.
+        const saved = (localStorage.getItem(TAB_KEY) ?? "").replace(/^mic$/, "audio").replace(/^tools$/, "options");
         return TABS.includes(saved) ? saved : TABS[0];
     }
     catch {
@@ -2682,10 +2959,8 @@ function loadTab() {
 // opened a menu or modal has it back: that is no choice of a tab.
 const FOCUS_GUARD_MS = 300;
 const elements = {};
-// tabs: those that are shown (shownTabs). The first where the one last shown is not.
-function useTab(tabs) {
-    const [last, setTab] = SP_REACT.useState(loadTab);
-    const tab = tabs.includes(last) ? last : tabs[0];
+function useTab() {
+    const [tab, setTab] = SP_REACT.useState(loadTab);
     const show = (next) => {
         setTab(next);
         try {
@@ -2708,24 +2983,16 @@ function useTab(tabs) {
                 return;
             event.stopPropagation();
             event.preventDefault();
-            const next = tabs[tabs.indexOf(tab) + step];
+            const next = TABS[TABS.indexOf(tab) + step];
             playTabSound(!!next);
             if (!next || !elements[next])
                 return;
-            // First, as the row focused now may go with its tab.
+            // First, as the row focused now goes with its tab.
             takeSteamFocus(elements[next]);
             show(next);
         };
         panel.addEventListener("vgp_onbuttondown", onButton);
         return () => panel.removeEventListener("vgp_onbuttondown", onButton);
-    }, [tab, tabs.length]);
-    // The tab shown went (the tools, turned off), and the focus with it. Not as the
-    // panel comes up, where Steam has yet to put it somewhere.
-    const drawn = SP_REACT.useRef(false);
-    SP_REACT.useEffect(() => {
-        if (drawn.current && tab !== last && !panelTop?.ownerDocument?.querySelector(".gpfocus"))
-            takeSteamFocus(elements[tab]);
-        drawn.current = true;
     }, [tab]);
     return [tab, show];
 }
@@ -2768,14 +3035,13 @@ function foldTabs(row, fold) {
 // (cover, the room between it and the card, less what has folded), where what
 // scrolls up would show.
 // pin: scrolls them up to where they stay, for focus on them while pinned.
-function TabRow({ tabs, tab, onTab, stickAt = null, stuck = false, cover = 0, rowRef, pin }) {
+// news: what is new behind a tab, by the tab: it has a dot.
+function TabRow({ tab, onTab, news = {}, stickAt = null, stuck = false, cover = 0, rowRef, pin }) {
     const [drawnAt] = SP_REACT.useState(Date.now);
     const onFocus = (id) => {
         if (id !== tab && Date.now() - Math.max(drawnAt, panelShownAt) >= FOCUS_GUARD_MS)
             onTab(id);
     };
-    // L1 and R1 at the ends, where the tools leave them room: with five tabs the names need it.
-    const side = (name) => (tabs.length < TABS.length ? h("div", { key: name, className: "sr-tab-side", "aria-hidden": true }, h(ButtonGlyph, { name })) : null);
     // In a group as the record button's: the panel's top shows with the tabs.
     const style = stickAt === null ? { marginBottom: "4px" } : {
         position: "sticky", top: `calc(${stickAt}px - ${TAB_GAP_FOLD_PX}px * var(--sr-fold, 0))`, zIndex: 3, background: PANEL_BACKGROUND, ...(stuck ? { boxShadow: PINNED_SHADOW } : {}),
@@ -2787,7 +3053,7 @@ function TabRow({ tabs, tab, onTab, stickAt = null, stuck = false, cover = 0, ro
         "flow-children": "row",
         // From above and below to the tab that is shown, not to the nearest.
         navEntryPreferPosition: DFL.NavEntryPositionPreferences.PREFERRED_CHILD,
-    }, side("l1"), tabs.map((id) => h(DFL.Focusable, {
+    }, TABS.map((id) => h(DFL.Focusable, {
         key: id,
         ref: (element) => { elements[id] = element; },
         className: id === tab ? "sr-tab sr-tab-on" : "sr-tab",
@@ -2798,7 +3064,7 @@ function TabRow({ tabs, tab, onTab, stickAt = null, stuck = false, cover = 0, ro
         onGamepadFocus: () => onFocus(id),
         onActivate: () => onTab(id),
         onClick: () => onTab(id),
-    }, h(LineIcon, { shapes: ICONS[id] }), h("div", { className: "sr-tab-label" }, t(`tab.${id}`)))), side("r1"))));
+    }, news[id] ? h(DottedIcon, { shapes: ICONS[id], label: news[id] }) : h(LineIcon, { shapes: ICONS[id] }), h("div", { className: "sr-tab-label" }, t(`tab.${id}`)))))));
 }
 
 // Layer 6: the color test pattern.
@@ -2877,45 +3143,47 @@ let cachedState = null;
 function rememberState(state) {
     cachedState = state;
 }
-// Steam's header shows an icon while recording (HeaderIcon). Each time the header
-// appears it asks for the state, and the panel and the recording watcher tell it
-// right away when the state changes.
-const capturingListeners = new Set();
+// Of the instant replay: an answer has it in one (replay_view), an event by itself.
+const replayState = (s) => s?.replay?.state ?? s?.replay ?? "off";
+const replaySaving = (s) => !!(s?.replay_saving ?? s?.replay?.saving);
+const headerOf = (s) => (s?.capturing ? "recording" : replayState(s) === "on" ? "replay" : "");
+const headerListeners = new Set();
 // The newest state the icon has shown, and the newest the watch has read: an
 // answer that comes after a newer event must not undo it.
 let iconSeq = 0;
-let iconCapturing = null;
+let iconHeader = null;
 let watchSeq = 0;
-function notifyCapturing(state) {
+function notifyHeader(state) {
     if (state?.seq < iconSeq)
         return;
     iconSeq = state?.seq ?? iconSeq;
-    const capturing = !!(state && state.capturing);
-    iconCapturing = capturing;
-    capturingListeners.forEach((listener) => listener(capturing));
+    const header = headerOf(state);
+    iconHeader = header;
+    headerListeners.forEach((listener) => listener(header));
 }
-function useCapturing() {
-    const [capturing, setCapturing] = SP_REACT.useState(!!cachedState?.capturing);
+function useHeader() {
+    const [header, setHeader] = SP_REACT.useState(headerOf(cachedState));
     SP_REACT.useEffect(() => {
-        capturingListeners.add(setCapturing);
+        headerListeners.add(setHeader);
         // Newer than the panel's last state, where an event came since.
-        if (iconCapturing !== null)
-            setCapturing(iconCapturing);
-        getState().then(notifyCapturing).catch(() => { });
-        return () => { capturingListeners.delete(setCapturing); };
+        if (iconHeader !== null)
+            setHeader(iconHeader);
+        getState().then(notifyHeader).catch(() => { });
+        return () => { headerListeners.delete(setHeader); };
     }, []);
-    return capturing;
+    return header;
 }
-// In Steam's header while recording (addHeaderIcon): as Steam's own it can be focused,
-// turns white then, and stops the recording when pressed. Its dot blinks as Steam's
-// does each time the header comes up: out and back three times, then it stays.
+// In Steam's header (addHeaderIcon): as Steam's own it can be focused, turns white then,
+// and stops the recording when pressed, or saves the replay. The recording's dot blinks
+// as Steam's does each time the header comes up: out and back three times, then it
+// stays. The replay's, there for hours, does not.
 const HEADER_ICON_STYLE = `
-.sr-header-icon { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.sr-header-icon { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; cursor: pointer; color: #fff; }
 .sr-header-icon:hover { background: #ffffff4d; }
-.sr-header-icon.gpfocus { background: #fff; }
+.sr-header-icon.gpfocus { background: #fff; color: #0e141b; }
 .sr-header-dot { animation: sr-header-blink 1.5s cubic-bezier(0.5, 0, 1, 1) 6 alternate; }
 @keyframes sr-header-blink { from { opacity: 1; } to { opacity: 0; } }`;
-function HeaderStopButton() {
+function HeaderButton({ label, onPress, children }) {
     const element = SP_REACT.useRef(null);
     SP_REACT.useLayoutEffect(() => () => {
         // Gone while focused, as after a press: the battery next to it takes the
@@ -2929,13 +3197,19 @@ function HeaderStopButton() {
         className: "sr-header-icon",
         noFocusRing: true,
         role: "button",
-        "aria-label": t("action.stop"),
-        onOKActionDescription: t("action.stop"),
-        onActivate: () => { stopRecording().catch(() => { }); },
-    }, h("style", null, HEADER_ICON_STYLE), h("div", { className: "sr-header-dot", style: { ...DOT, background: "#d94126", border: "0.5px solid #000", boxShadow: "0 0 4px 4px #ff000040" } }));
+        "aria-label": label,
+        onOKActionDescription: label,
+        onActivate: onPress,
+    }, h("style", null, HEADER_ICON_STYLE), children);
 }
 function HeaderIcon() {
-    return useCapturing() ? h(HeaderStopButton, null) : null;
+    const header = useHeader();
+    if (!header)
+        return null;
+    if (header === "recording") {
+        return h(HeaderButton, { key: "stop", label: t("action.stop"), onPress: () => { stopRecording().catch(() => { }); } }, h("div", { className: "sr-header-dot", style: { ...DOT, background: "#d94126", border: "0.5px solid #000", boxShadow: "0 0 4px 4px #ff000040" } }));
+    }
+    return h(HeaderButton, { key: "replay", label: t("replay.save.clip"), onPress: () => { askReplay(); } }, h(LineIcon, { shapes: REPLAY_ICON }));
 }
 // The same while recording: Steam's header, above the list, tells that.
 function PluginListIcon() {
@@ -2962,11 +3236,20 @@ let compareSaved = 0;
 let compareError = "";
 let seenEnded = null;
 let seenShortcutStarts = null;
-const busy = (s) => s.status !== "idle" || !!s.compare_step;
+let seenReplayRequests = null;
+let seenReplaysSaved = null;
+// The replay goes on for hours, and tells of itself with events: it is asked about only
+// while a clip is saved, or where there are no events.
+const busy = (s) => s.status !== "idle" || !!s.compare_step || replaySaving(s)
+    || (["starting", "on"].includes(replayState(s)) && !(eventsHeard() && backendSends));
 // From before the first frame. A comparison goes through the methods one by one.
 // An answer has the method among its prefs, an event by itself (watch_state).
 const recordsKms = (s) => ["starting", "recording"].includes(s.status)
     && (s.compare_step || s.method || s.prefs?.method) === "kms";
+// Not with the original colors off, which leaves the screen as it is: for as long as the
+// replay goes on, that is Steam's blur too.
+const keepsKms = (s) => ["starting", "on"].includes(replayState(s)) && (s.method || s.prefs?.method) === "kms"
+    && (s.original_colors || s.prefs?.original_colors) !== "off";
 // One state, asked for or told: raises the toasts for what changed since the last
 // one. They are totals, so a state seen twice, or one missed, changes nothing but
 // when. Quiet outside a watch: only what was seen is brought up to date.
@@ -2974,22 +3257,37 @@ function observe(s, quiet) {
     if (s.seq < watchSeq)
         return;
     watchSeq = s.seq ?? watchSeq;
-    holdMenuBlur(recordsKms(s));
+    holdMenuBlur(recordsKms(s) || keepsKms(s));
     holdSystemButtons(!!s.shortcut_held);
-    const sounds = !!(s.sounds ?? s.prefs?.sounds);
-    if (!quiet && sounds && seenEnded !== null && s.ended > seenEnded)
+    const sounds = s.sounds ?? s.prefs?.sounds ?? {};
+    if (!quiet && sounds.stop && seenEnded !== null && s.ended > seenEnded)
         playRecordingSound("stop");
     seenEnded = s.ended;
     // The shortcut started one: what the record button does here, done here.
     if (!quiet && seenShortcutStarts !== null && s.shortcut_starts > seenShortcutStarts) {
-        if (sounds)
+        if (sounds.start)
             playRecordingSound("start");
         if (s.close_on_start ?? s.prefs?.close_on_start)
             DFL.Navigation?.CloseSideMenus?.();
     }
     seenShortcutStarts = s.shortcut_starts;
-    const saved = seenFinished !== null ? Math.max(s.finished - seenFinished, 0) : 0;
-    const failed = seenErrorCount !== null && s.error && s.error_count > seenErrorCount;
+    // The replay goes on without a watch, so what comes of it is told without one too:
+    // the sound as a clip is asked for, by whatever button, and a toast once it is saved.
+    if (sounds.replay && seenReplayRequests !== null && s.replay_requests > seenReplayRequests)
+        playRecordingSound("highlight");
+    seenReplayRequests = s.replay_requests;
+    const clips = seenReplaysSaved !== null ? Math.max(s.replays_saved - seenReplaysSaved, 0) || 0 : 0;
+    seenReplaysSaved = s.replays_saved;
+    // Only one saved as asked can go untold.
+    const told = (s.saved_toast ?? s.prefs?.saved_toast) !== false;
+    if (clips && told)
+        toast(t("toast.replay"), basename(s.last_file), sounds.replay);
+    const saved = seenFinished !== null ? Math.max(s.finished - seenFinished - clips, 0) : 0;
+    const newError = seenErrorCount !== null && s.error && s.error_count > seenErrorCount;
+    const replayFailed = newError && s.error.startsWith("replay_");
+    if (replayFailed)
+        toast(t("toast.replay.failed"), t(`err.${s.error}`));
+    const failed = newError && !replayFailed;
     if (s.compare_step || comparing) {
         compareSaved += saved;
         if (failed)
@@ -3009,14 +3307,12 @@ function observe(s, quiet) {
         // The stop sound has just said it.
         // A sleep's recording is saved as any other, with why it ended instead of its name.
         const slept = failed && s.error === "slept";
-        // Only one saved as asked can go untold.
-        const told = (s.saved_toast ?? s.prefs?.saved_toast) !== false;
         if (saved && (slept || told))
-            toast(t("toast.saved"), slept ? t("err.slept") : basename(s.last_file), sounds);
+            toast(t("toast.saved"), slept ? t("err.slept") : basename(s.last_file), sounds.stop);
         if (failed && !(slept && saved))
             toast(t("toast.failed"), t(`err.${s.error}`));
     }
-    notifyCapturing(s);
+    notifyHeader(s);
     seenFinished = s.finished;
     seenErrorCount = s.error_count;
     if (busy(s)) {
@@ -3036,6 +3332,14 @@ function checkRecording() {
         observe(s, false);
         setWatchPeriod();
         return s;
+    }).catch(() => null);
+}
+// Save what the replay keeps: the header's icon and the panel's button. Its answer is
+// observed as an event would be, for where there are none.
+function askReplay() {
+    return saveReplay().then(({ state }) => {
+        stateTold(state);
+        return state;
     }).catch(() => null);
 }
 // A state the backend sent. One that shows work starts the watch, as an answer
@@ -3099,10 +3403,12 @@ const DISABLED_NOTE_COLOR = "rgb(103, 112, 123)";
 // Errors of a save folder whose drive is gone, under which Mount Again shows
 // when the folder is on a card or USB drive (the state's output_removable).
 const DRIVE_ERRORS = ["drive_removed", "output_missing", "remount_failed"];
-function OptionNote({ divider, disabled, children }) {
+// first: at the top of a tab, as far from the tabs, 4 px over the page, as from its line.
+function OptionNote({ divider, disabled, first, children }) {
     return h("div", { style: {
             ...NOTE,
             ...(disabled ? { color: DISABLED_NOTE_COLOR } : {}),
+            ...(first ? { paddingTop: "8px" } : {}),
             ...(divider ? { paddingBottom: "12px", borderBottom: "1px solid rgba(255, 255, 255, 0.12)" } : {}),
         } }, children);
 }
@@ -3117,10 +3423,15 @@ const BUTTON_ICONS = {
     folder: [["path", { d: "M21.5 10V9a2 2 0 0 0-2-2h-8.2L9.1 4H4.5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2H10" }],
         ["path", { d: "M13.2 21l.7-3.1 5.6-5.6a1.7 1.7 0 0 1 2.4 2.4l-5.6 5.6z" }]],
     eject: [["path", { d: "M12 4.5l7.5 9h-15z" }], ["path", { d: "M4.5 18.5h15" }]],
+    tools: [["path", { d: "M20.5 7.5a5.2 5.2 0 0 1-6.8 5.9L7 20.1a2.2 2.2 0 0 1-3.1-3.1l6.7-6.7a5.2 5.2 0 0 1 5.9-6.8l-2.9 2.9.6 3.4 3.4.6z" }]],
+    mic: [["rect", { x: 8.5, y: 2.5, width: 7, height: 12, rx: 3.5 }], ["path", { d: "M5 11.5a7 7 0 0 0 14 0M12 18.5v3M8.5 21.5h7" }]],
+    lock: [["rect", { x: 4.5, y: 10.5, width: 15, height: 11, rx: 2 }], ["path", { d: "M8 10.5V7a4 4 0 0 1 8 0v3.5" }]],
     log: [["path", { d: "M14 2.5H6.5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V8z" }], ["path", { d: "M14 2.5V8h5.5M8.5 12.5h7M8.5 16.5h5" }]],
 };
-function IconLabel({ icon, children }) {
-    return h("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "9px" } }, icon ? h(LineIcon, { shapes: BUTTON_ICONS[icon] }) : null, h("span", null, children));
+// news: what is new behind the button, which has a dot then.
+const buttonIcon = (icon, news = "") => (news ? h(DottedIcon, { shapes: BUTTON_ICONS[icon], label: news }) : h(LineIcon, { shapes: BUTTON_ICONS[icon] }));
+function IconLabel({ icon, news = "", children }) {
+    return h("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "9px" } }, icon ? buttonIcon(icon, news) : null, h("span", null, children));
 }
 // The status card is the record button too: the shutter while ready, the stop sign
 // while recording. While starting, a press does nothing and the sign is faint: the
@@ -3145,7 +3456,8 @@ const RECORD_CARD_STYLE = `.sr-record-card { border: 2px solid transparent; }
 .sr-record-card.gpfocus { border-color: var(--sr-edge); animation: sr-record-card-breathe 1.8s ease-in-out infinite; }
 @keyframes sr-record-card-breathe { 50% { border-color: var(--sr-edge-faint); } }
 .sr-record-icon svg { width: calc(30px - 10px * var(--sr-card-fold, 0)); height: calc(30px - 10px * var(--sr-card-fold, 0)); }
-.sr-record-notes { overflow: hidden; height: var(--sr-notes-height, auto); opacity: calc(1 - var(--sr-card-fold, 0)); }`;
+.sr-record-notes { overflow: hidden; height: var(--sr-notes-height, auto); opacity: calc(1 - var(--sr-card-fold, 0)); }
+.sr-record-mic { display: flex; color: ${NOTE.color}; opacity: var(--sr-card-fold, 0); }`;
 // Steam's blue, faint, while a press would start and while starting; red while
 // recording and saving, so starting or stopping changes the color once; grey while
 // loading. Focus edges in the same tones, at full strength and at 30% between breaths.
@@ -3154,7 +3466,14 @@ const RECORD_CARD_TONES = {
     capturing: { background: "rgba(255, 107, 107, 0.15)", edge: "#ff8a8a", faint: "rgba(255, 138, 138, 0.3)" },
     other: { background: "rgba(255, 255, 255, 0.06)", edge: "#c7d5e0", faint: "rgba(199, 213, 224, 0.3)" },
 };
-function RecordCard({ action = "", icon = action, title, notes = [], timer = null, capturing = false, toneOf = "", onPress }) {
+// The title or the timer, with the microphone's sign after it, which comes as the notes
+// go with theirs (withMic). Never on a second line: beside the replay's button there is
+// just room for "Start Recording" and it, folded; before that it is not seen.
+const TITLE_LINE = { display: "flex", alignItems: "center", gap: "5px", whiteSpace: "nowrap" };
+const micSign = () => h(LineIcon, { shapes: BUTTON_ICONS.mic, size: 13 });
+// narrow: the replay's button is beside it. mic: the microphone is recorded too.
+function RecordCard({ action = "", icon = action, title, notes = [], timer = null, capturing = false, toneOf = "", narrow = false, mic = false, onPress }) {
+    const foldedMic = mic ? h("div", { className: "sr-record-mic", "aria-hidden": true }, micSign()) : null;
     const tone = RECORD_CARD_TONES[(toneOf || (capturing ? "capturing" : action === "start" ? "start" : "other"))];
     return h(DFL.Focusable, {
         className: "sr-record-card",
@@ -3172,8 +3491,8 @@ function RecordCard({ action = "", icon = action, title, notes = [], timer = nul
         onClick: () => { if (action)
             onPress(); },
         style: {
-            ...CARD, justifyContent: "flex-start", gap: "12px",
-            padding: "calc(10px - 4px * var(--sr-card-fold, 0)) 14px",
+            ...CARD, justifyContent: "flex-start", gap: narrow ? "9px" : "12px",
+            padding: `calc(10px - 4px * var(--sr-card-fold, 0)) ${narrow ? "8px" : "14px"} calc(10px - 4px * var(--sr-card-fold, 0)) ${narrow ? "12px" : "14px"}`,
             minHeight: `calc(${RECORD_CARD_HEIGHT}px - ${RECORD_CARD_HEIGHT - RECORD_CARD_FOLDED}px * var(--sr-card-fold, 0))`,
             height: "var(--sr-card-height, auto)",
             background: tone.background, "--sr-edge": tone.edge, "--sr-edge-faint": tone.faint,
@@ -3182,11 +3501,15 @@ function RecordCard({ action = "", icon = action, title, notes = [], timer = nul
     // While recording the timer stands for the title, the card's color and sign
     // telling what it is: beside the notes it left them too narrow for 1920x1080.
     h("div", { style: { flex: 1, minWidth: 0 } }, timer === null
-        ? h("div", { className: "sr-record-title", style: { fontWeight: "bold", lineHeight: "24px", ...(action === "start" ? { fontSize: "16px" } : {}), color: action || capturing ? "#ffffff" : "#d6dade" } }, title)
-        : h("div", { className: "sr-record-title", style: { fontSize: "22px", lineHeight: "26px", fontWeight: "bold", fontVariantNumeric: "tabular-nums", color: RECORDING_COLOR } }, timer), 
+        ? h("div", { className: "sr-record-title", style: { ...TITLE_LINE, fontWeight: "bold", lineHeight: "24px", ...(action === "start" ? { fontSize: "16px" } : {}), color: action || capturing ? "#ffffff" : "#d6dade" } }, title, foldedMic)
+        : h("div", { className: "sr-record-title", style: { ...TITLE_LINE, fontSize: "22px", lineHeight: "26px", fontWeight: "bold", fontVariantNumeric: "tabular-nums", color: RECORDING_COLOR } }, timer, foldedMic), 
     // Measured inside: the box's own height would stay on as its notes changed.
     h("div", { className: "sr-record-notes" }, h("div", null, ...notes))));
 }
+// The end of the card's lines on what is recorded: the microphone's sign where it is too.
+const withMic = (mic, line) => (mic
+    ? h("div", { style: { display: "flex", alignItems: "center", gap: "5px" } }, line, h("div", { role: "img", "aria-label": t("mic"), style: { display: "flex" } }, micSign()))
+    : line);
 // Folds the pinned record card (in block) for the panel scrolled to scrollTop; the
 // values go on the panel, for the card and the room under it.
 function foldRecordCard(block, scrollTop) {
@@ -3206,12 +3529,27 @@ function foldRecordCard(block, scrollTop) {
     style.setProperty("--sr-card-cut", `${full - height}px`);
     style.setProperty("--sr-notes-height", `${notes * (1 - fold)}px`);
 }
+// Gives the page the room it needs to scroll as far as `needed` (pageRoom), in place of
+// the room it has; what that is now. A page shorter than the scroller, as with a small
+// interface scale, does not show in scrollHeight, which is no less than clientHeight:
+// it is measured with room to spare, which is gone again before anything is drawn.
+function givePageRoom(panel, scroller, needed, room) {
+    const give = (px) => { panel?.style.setProperty("--sr-page-room", `${px}px`); };
+    let given = room;
+    if (scroller.scrollHeight <= scroller.clientHeight)
+        give(given += scroller.clientHeight);
+    const now = pageRoom(needed, scroller.scrollHeight, scroller.clientHeight, given);
+    if (now !== given)
+        give(now);
+    return now;
+}
 // A button that also tells what it is about, under its name. Fainter by opacity: a
 // focused button is light, its text dark. Into the button's wide sides, for long paths;
 // without an icon it stands by itself, not on a button.
 const DETAIL = { fontSize: "12px", lineHeight: "16px", opacity: 0.7 };
-function DetailLabel({ icon, name, side, children }) {
-    return h("div", { style: { display: "flex", alignItems: "center", gap: "10px", margin: icon ? "0 -10px" : 0, textAlign: "left" } }, icon ? h(LineIcon, { shapes: BUTTON_ICONS[icon] }) : null, h("div", { style: { flex: 1, minWidth: 0 } }, h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "14px", lineHeight: "20px" } }, h("span", null, name), side ? h("span", { style: DETAIL }, side) : null), h("div", { style: { ...DETAIL, overflowWrap: "anywhere" } }, children)));
+// open: for a button that unfolds what is under it, whether it has.
+function DetailLabel({ icon, news = "", name, side, open, children }) {
+    return h("div", { style: { display: "flex", alignItems: "center", gap: "10px", margin: icon ? "0 -10px" : 0, textAlign: "left" } }, icon ? buttonIcon(icon, news) : null, h("div", { style: { flex: 1, minWidth: 0 } }, h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "14px", lineHeight: "20px" } }, h("span", null, name), side ? h("span", { style: DETAIL }, side) : null), h("div", { style: { ...DETAIL, overflowWrap: "anywhere" } }, children)), open === undefined ? null : h("div", { style: { display: "flex", transform: open ? "rotate(180deg)" : "none", transition: "transform 0.2s" } }, h(Chevron)));
 }
 // A dropdown lower than Steam's (a 40 px button in a 60 px row), with the mark the
 // lists of buttons have in place of Steam's triangle, which the style hides. Steam's
@@ -3223,8 +3561,40 @@ const MENU_STYLE = `.${MENU_SLOT} > div { padding-top: ${MENU_ROW_PADDING}px !im
 .${MENU_SLOT} [role="combobox"] { padding: ${(MENU_BUTTON_HEIGHT - 20) / 2}px 12px !important; }
 .${MENU_SLOT} [role="combobox"] > div > svg { display: none; }`;
 const menuValue = (value) => h("span", { style: { display: "flex", alignItems: "center", gap: "6px" } }, value, h(Chevron));
-function MenuItem(props) {
-    return h(DFL.DropdownItem, { ...props, renderButtonValue: menuValue });
+// The default choice is marked in the list that opens, and not on the button,
+// which draws the chosen one's own name. The mark's space does not break
+// (menu.default): the list's items are flex boxes, which dropped a plain one.
+// defaultLabel: what marks it, where that says more than the default (menu.default.*).
+function MenuItem({ defaultOption, defaultLabel = "menu.default", ...props }) {
+    const options = props.rgOptions.map((option) => option.data === defaultOption
+        ? { ...option, label: t(defaultLabel, { label: option.label }) } : option);
+    const chosen = props.rgOptions.find((option) => option.data === props.selectedOption);
+    return h(DFL.DropdownItem, {
+        ...props,
+        rgOptions: options,
+        renderButtonValue: (value) => menuValue(chosen ? chosen.label : value),
+    });
+}
+const SOUNDS = ["start", "stop", "replay"];
+const SPEAKER = ["path", { d: "M3.5 9.5h3.5L11.5 5.5v13l-4.5-4H3.5z" }];
+const SOUND_ON = [SPEAKER, ["path", { d: "M15.5 9a4.2 4.2 0 0 1 0 6M18.5 6a8.5 8.5 0 0 1 0 12" }]];
+const SOUND_OFF = [SPEAKER, ["path", { d: "M16 9.5l5 5M21 9.5l-5 5" }]];
+const SOUND_STYLE = `.sr-sound { flex: 1 1 0; min-width: 0; height: ${MENU_BUTTON_HEIGHT}px; display: flex; align-items: center; justify-content: center; gap: 5px; font-size: 14px; white-space: nowrap; border-radius: 2px; background: rgba(255, 255, 255, 0.06); color: #8b929a; }
+.sr-sound[aria-checked="true"] { background: rgba(26, 159, 255, 0.28); color: #ffffff; }
+.sr-sound.gpfocus { background: #ffffff; color: #0e141b; }`;
+// A button for each of Steam's recording sounds, on or off, side by side.
+function SoundButtons({ sounds, onChange }) {
+    return h(DFL.Field, { label: t("sounds"), description: t("sounds.note"), childrenLayout: "below", childrenContainerWidth: "max", bottomSeparator: "standard" }, h("style", null, SOUND_STYLE), h(DFL.Focusable, { "flow-children": "row", style: { display: "flex", gap: "6px" } }, SOUNDS.map((sound) => {
+        const on = !!sounds[sound];
+        const press = () => onChange(sound, !on);
+        return h(DFL.Focusable, {
+            key: sound, className: "sr-sound", role: "switch", "aria-checked": on,
+            noFocusRing: true, focusable: true, onActivate: press, onClick: press,
+            // Pressed anywhere, a Field gives the focus to the one in it that had it
+            // last, and keeps the browser from giving it to the one touched.
+            onMouseDown: (event) => event.stopPropagation(),
+        }, h(LineIcon, { shapes: on ? SOUND_ON : SOUND_OFF, size: 15 }), t(`sounds.${sound}`));
+    })));
 }
 function Row(child) {
     return h(DFL.PanelSectionRow, null, child);
@@ -3248,7 +3618,7 @@ function App() {
         // When the backend measured elapsed, so the timer can run on between polls.
         next.received_at = Date.now();
         rememberState(next);
-        notifyCapturing(next);
+        notifyHeader(next);
         setState(next);
     }, []);
     const [now, setNow] = SP_REACT.useState(Date.now());
@@ -3276,8 +3646,7 @@ function App() {
     // Kept as the padding is first set (check), not as the scrolling is watched: that
     // runs after the panel has drawn, and so after the padding was set.
     const paddingBefore = SP_REACT.useRef(null);
-    const shown = shownTabs(!!s?.prefs.tools);
-    const [tab, setTab] = useTab(shown);
+    const [tab, setTab] = useTab();
     // Mount Again is running; the button stays off until it answers.
     const [remounting, setRemounting] = SP_REACT.useState(false);
     const remount = () => {
@@ -3326,11 +3695,7 @@ function App() {
         if (paddingBefore.current === null)
             paddingBefore.current = scroller.style.scrollPaddingTop;
         scroller.style.scrollPaddingTop = `${tabsAt - TAB_GAP_FOLD_PX * fold + tabRow.current.offsetHeight}px`;
-        const room = pageRoom(tabsPinnedAt(scroller) + TAB_FOLD_PX + TAB_GAP_FOLD_PX, scroller.scrollHeight, scroller.clientHeight, pageRoomNow.current);
-        if (room !== pageRoomNow.current) {
-            pageRoomNow.current = room;
-            pinnedTop.current.parentElement?.style.setProperty("--sr-page-room", `${room}px`);
-        }
+        pageRoomNow.current = givePageRoom(pinnedTop.current.parentElement, scroller, tabsPinnedAt(scroller) + TAB_FOLD_PX + TAB_GAP_FOLD_PX, pageRoomNow.current);
     };
     SP_REACT.useEffect(() => {
         const scroller = findScroller(pinnedTop.current, true);
@@ -3396,7 +3761,7 @@ function App() {
             pinTabs();
     }, [tab]);
     const refresh = SP_REACT.useCallback(() => getState().then((next) => {
-        if (next.status !== "idle")
+        if (busy(next))
             watchRecording();
         setS(next);
     }).catch(() => { }), [setS]);
@@ -3443,6 +3808,14 @@ function App() {
         }
         hadDrives.current = drivesMounted;
     }, [drivesMounted]);
+    // So for the replay's button, as the game ends or a recording starts: to the record card.
+    const savesReplay = ["on", "starting"].includes(s?.replay?.state) && s.status === "idle" && !s.compare_step;
+    const couldSave = SP_REACT.useRef(false);
+    SP_REACT.useEffect(() => {
+        if (couldSave.current && !savesReplay && !panelTop?.ownerDocument?.querySelector(".gpfocus"))
+            takeSteamFocus(slotElements.toggle);
+        couldSave.current = savesReplay;
+    }, [savesReplay]);
     const choose = (call, value) => call(value).then(setS).catch(() => { });
     if (!s) {
         return ScrollPanel(h(DFL.PanelSection, null, TopGroup(Row(h(RecordCard, { title: t("status.loading") })))));
@@ -3478,6 +3851,7 @@ function App() {
         : { auto: "always", off: "off.composited" }[s.prefs.original_colors] || s.prefs.original_colors;
     // How the screen looks meanwhile (original_color_note), "plain" for no change.
     const screen = String(s.original_color).replace(".srgb", "").replace(/^hdr(?=$|\.)/, "pale");
+    const hdrDisplay = capturing && ["external", "external_sdr"].includes(s.hdr);
     const originalNote = t(`original.note.${original}`)
         + (original === "always" && !["plain", "pale.plain"].includes(screen) ? `. ${t(`original.screen.${screen}`)}` : "");
     const changeHdrPeak = (value) => saveSlider("hdr_peak", setHdrPeak, value, s, setS);
@@ -3485,7 +3859,7 @@ function App() {
         if (Date.now() - panelShownAt < RECORD_GUARD_MS)
             return undefined;
         // Before anything else: it answers the press.
-        if (!recording && s.prefs.sounds)
+        if (!recording && s.prefs.sounds.start)
             playRecordingSound("start");
         watchRecording();
         // The menu goes first, so the recording does not show it closing.
@@ -3500,22 +3874,65 @@ function App() {
     const [size, unit] = sizeLabel(s.recordings_bytes).split(" ");
     const recordings = away ? t("folder.unmounted") : s.recordings ? t("recordings.all", { count: s.recordings, size, unit }) : t("recordings.none");
     const folderFree = idle && !s.compare_step;
+    // A recording was not made the usual way, and the log view, which says why, not opened since.
+    const fallback = s.fallback_unseen ? t("log.fallback") : "";
+    const replay = s.replay;
+    // As the backend's settings_open: a change would clear what the replay holds.
+    const replayLocks = idle && ["on", "starting"].includes(replay?.state);
+    const locked = !idle || replayLocks;
+    // Why, first in the tab, in one line. Without the microphone where it cannot be
+    // changed either: ffmpeg records it, or it has failed.
+    const micFree = replayLocks || s.mic_switchable || (s.status === "starting" && !s.compare_step);
+    const lockNote = (mic) => (locked
+        ? Row(h(OptionNote, { divider: true, first: true }, h("div", { style: { display: "flex", alignItems: "center", gap: "5px" } }, h(LineIcon, { shapes: BUTTON_ICONS.lock, size: 13 }), t(`locked.${replayLocks ? "replay" : "recording"}${mic ? ".mic" : ""}`)))) : null);
+    const kept = s.prefs.replay_seconds;
+    // Beside the record card, while there is a game whose last seconds it can save.
+    const canSave = savesReplay;
+    const saveClip = () => {
+        if (Date.now() - panelShownAt < RECORD_GUARD_MS)
+            return;
+        askReplay().then((next) => { if (next)
+            setS(next); });
+    };
+    // Under the settings, where the button there unfolds them.
+    const tools = () => [
+        Row(h(Slot, { id: "log", menu: true }, h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: openLog }, h(IconLabel, { icon: "log", news: fallback }, t("log"))))),
+        Row(h(OptionNote, { divider: true }, t("log.note"))),
+        Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: showTestPattern }, t("pattern"))),
+        Row(h(OptionNote, { divider: true }, t("pattern.note"))),
+        Row(h(DFL.ButtonItem, {
+            layout: "below",
+            bottomSeparator: "none",
+            disabled: !idle || !!s.compare_step,
+            onClick: () => {
+                watchRecording();
+                // The menu goes first, as with the start button's option.
+                DFL.Navigation?.CloseSideMenus?.();
+                startComparison().then(setS).catch(() => { });
+            },
+        }, t("compare"))),
+        Row(h(OptionNote, { disabled: !idle || !!s.compare_step }, t("compare.note"))),
+    ];
     const tabs = {
         display: () => [
+            lockNote(false),
             Row(h(Slot, { id: "method", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.method,
+                defaultLabel: "menu.default.recommended",
                 label: t("method"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: ["kms", "pw"].map((data) => ({ data, label: t(`method.${data}`) })),
                 selectedOption: method,
                 onChange: (option) => choose(setMethod, option.data),
             }))),
-            Row(h(OptionNote, { divider: true, disabled: !idle }, t(`method.${method}.note`))),
+            Row(h(OptionNote, { divider: true, disabled: locked }, t(`method.${method}.note`))),
             // Hidden where the backend has nothing to change (unknown vibrancy range).
             method === "kms" && s.original_color ? Row(h(Slot, { id: "original", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.original_colors,
                 label: t("original.label"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: ["auto", "always", "off"].map((data) => ({ data, label: t(`original.${data}`) })),
                 selectedOption: s.prefs.original_colors,
                 onChange: (option) => choose(setOriginalColors, option.data),
@@ -3523,16 +3940,17 @@ function App() {
             // An HDR output gamescope treats as narrow gamut: no setting gives the
             // original colors, so the warning comes first.
             hdrNarrow || hdrNarrowGame ? Row(h(Note, { color: hdrNarrow ? WARN_COLOR : undefined }, t(hdrNarrow ? "original.warn.hdr_narrow" : "original.warn.hdr_narrow.game"))) : null,
-            method === "kms" && s.original_color ? Row(h(OptionNote, { divider: !hdrNarrow, disabled: !idle }, originalNote)) : null,
+            method === "kms" && s.original_color ? Row(h(OptionNote, { divider: !hdrNarrow, disabled: locked }, originalNote)) : null,
             hdrNarrow ? Row(h(Slot, { id: "openHdr" }, h(DFL.ButtonItem, {
                 layout: "below",
                 disabled: !idle,
                 onClick: openHdrSettings,
             }, t("original.warn.open")))) : null,
             Row(h(Slot, { id: "quality", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.quality,
                 label: t("quality"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: qualityOptions,
                 selectedOption: s.prefs.quality,
                 onChange: (option) => choose(setQuality, option.data),
@@ -3540,7 +3958,7 @@ function App() {
             custom ? Row(h(Slot, { id: "customMbps" }, h(DFL.SliderField, {
                 label: t("bitrate.custom"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 value: s.prefs.custom_mbps,
                 min: minMbps,
                 max: maxMbps,
@@ -3549,33 +3967,35 @@ function App() {
                 valueSuffix: " Mbps",
                 onChange: changeCustomMbps,
             }))) : null,
-            Row(h(OptionNote, { divider: true, disabled: !idle }, custom
+            Row(h(OptionNote, { divider: true, disabled: locked }, custom
                 ? t("bitrate.custom.note", { rate: s.prefs.custom_mbps })
                 : t("bitrate", { rate: mbps(s.preview_kbps["800"]), rate1080: mbps(s.preview_kbps["1080"]) }))),
             // As in Steam's own recording settings: the choices and what they are called.
             Row(h(Slot, { id: "maxHeight", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.max_height,
                 label: t("height"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: s.max_heights.map((data) => ({ data, label: data ? t("height.pixels", { height: data }) : t("height.none") })),
                 selectedOption: s.prefs.max_height,
                 onChange: (option) => choose(setMaxHeight, option.data),
             }))),
-            Row(h(OptionNote, { divider: true, disabled: !idle }, t("height.note"))),
+            Row(h(OptionNote, { divider: true, disabled: locked }, t("height.note"))),
             Row(h(Slot, { id: "fps", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.fps,
                 label: t("fps"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: [60, 30].map((data) => ({ data, label: `${data} FPS` })),
                 selectedOption: s.prefs.fps,
                 onChange: (option) => choose(setFps, option.data),
             }))),
             // No line at the end of the tab, where the HDR options are not.
-            Row(h(OptionNote, { divider: showHdr, disabled: !idle }, t("fps.note"))),
+            Row(h(OptionNote, { divider: showHdr, disabled: locked }, t("fps.note"))),
             showHdr ? Row(h(Slot, { id: "hdrPeak" }, h(DFL.SliderField, {
                 label: t("hdr.peak"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 value: peakValue,
                 min: minPeak,
                 max: maxPeak,
@@ -3584,31 +4004,34 @@ function App() {
                 valueSuffix: " nits",
                 onChange: changeHdrPeak,
             }))) : null,
-            showHdr ? Row(h(OptionNote, { divider: true, disabled: !idle }, t("hdr.note"))) : null,
+            showHdr ? Row(h(OptionNote, { divider: true, disabled: locked }, t("hdr.note"))) : null,
             showHdr ? Row(h(Slot, { id: "hdrPaperWhite" }, h(DFL.ToggleField, {
                 label: t("hdr.white"),
                 description: t(keepHighlights ? "hdr.white.300.note" : "hdr.white.203.note"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 checked: keepHighlights,
                 onChange: (enabled) => choose(setHdrPaperWhite, enabled ? paperWhiteOn : paperWhiteOff),
             }))) : null,
         ],
         audio: () => [
+            lockNote(micFree),
             // Game sound and microphone alike.
             Row(h(Slot, { id: "audioCodec", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.audio_codec,
                 label: t("audio.codec"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: s.audio_codecs.map((data) => ({ data, label: t(`audio.codec.${data}`) })),
                 selectedOption: s.prefs.audio_codec,
                 onChange: (option) => choose(setAudioCodec, option.data),
             }))),
-            Row(h(OptionNote, { divider: true, disabled: !idle }, t(`audio.note.${s.prefs.audio_codec}`))),
+            Row(h(OptionNote, { divider: true, disabled: locked }, t(`audio.note.${s.prefs.audio_codec}`))),
             Row(h(Slot, { id: "audioKbps", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.audio_kbps,
                 label: t("audio.kbps"),
                 bottomSeparator: "standard",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: s.audio_kbps_choices.map((data) => ({ data, label: `${data} kbps` })),
                 selectedOption: s.prefs.audio_kbps,
                 onChange: (option) => choose(setAudioKbps, option.data),
@@ -3616,7 +4039,7 @@ function App() {
             Row(h(Slot, { id: "mic" }, h(DFL.ToggleField, {
                 label: t("mic"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked && !s.mic_switchable,
                 checked: s.prefs.mic,
                 onChange: (enabled) => setMic(enabled).then(setS),
             }))),
@@ -3625,40 +4048,72 @@ function App() {
                 label: t("mic.mono"),
                 description: t("mic.mono.note"),
                 bottomSeparator: "none",
-                disabled: !idle || !s.prefs.mic,
+                disabled: locked || !s.prefs.mic,
                 checked: s.prefs.mic_mono,
                 onChange: (enabled) => setMicMono(enabled).then(setS),
             }))),
             Row(h(Slot, { id: "micMode" }, h(DFL.ToggleField, {
                 label: t("mic.separate"),
                 bottomSeparator: "none",
-                disabled: !idle || !s.prefs.mic,
+                disabled: locked || !s.prefs.mic,
                 checked: s.prefs.mic_mode === "separate",
                 onChange: (enabled) => setMicMode(enabled ? "separate" : "mix").then(setS),
             }))),
-            Row(h(OptionNote, { disabled: !idle || !s.prefs.mic }, t(`mic.note.${s.prefs.mic_mode}`))),
+            Row(h(OptionNote, { disabled: locked || !s.prefs.mic }, t(`mic.note.${s.prefs.mic_mode}`))),
         ],
+        // All of it shows with the replay off too, to be set first.
+        replay: () => (!replay ? [] : [
+            Row(h(Slot, { id: "replay" }, h(DFL.ToggleField, {
+                label: t("replay"),
+                description: t(`replay.${replay.state}`, { length: replayLength(kept) }),
+                bottomSeparator: "standard",
+                checked: !!s.prefs.replay,
+                onChange: (enabled) => setReplay(enabled).then(setS).catch(() => { }),
+            }))),
+            Row(h(Slot, { id: "replaySeconds" }, h(DFL.SliderField, {
+                // Steam's own value is a bare number with a suffix.
+                label: h("div", { style: { flex: 1, display: "flex", justifyContent: "space-between" } }, h("span", null, t("replay.length")), h("span", null, replayLength(kept))),
+                bottomSeparator: "standard",
+                value: kept,
+                min: replay.seconds[0],
+                max: replay.seconds.at(-1),
+                step: replay.seconds[1] - replay.seconds[0],
+                onChange: (value) => saveSlider("replay_seconds", setReplaySeconds, value, s, setS),
+            }))),
+            !s.buttons?.length ? null : Row(h(Slot, { id: "replayShortcut" }, h(DFL.ToggleField, {
+                label: t("replay.shortcut"),
+                description: glyphText(t("replay.shortcut.note")),
+                bottomSeparator: "none",
+                checked: !!s.prefs.replay_shortcut,
+                onChange: (enabled) => setReplayShortcut(enabled).then(setS).catch(() => { }),
+            }))),
+            !s.buttons?.length ? null : Row(h(Slot, { id: "replayButtons", menu: true }, h(DFL.ButtonItem, {
+                layout: "below",
+                bottomSeparator: "standard",
+                onClick: () => openShortcut("replay", s, setS),
+            }, shortcutGlyphs(s.prefs.replay_shortcut_buttons)))),
+            Row(h(Slot, { id: "replayStore" }, h(StoreSlider, {
+                suits: replay.suits,
+                store: s.prefs.replay_store,
+                onChange: (store) => saveSlider("replay_store", setReplayStore, store, s, setS),
+            }))),
+            Row(h(StoreNote, { replay, prefs: s.prefs })),
+        ]),
         options: () => [
             Row(h(Slot, { id: "closeOnStart" }, h(DFL.ToggleField, {
                 label: t("close_on_start"),
                 bottomSeparator: "standard",
-                disabled: !idle,
                 checked: !!s.prefs.close_on_start,
                 onChange: (enabled) => setCloseOnStart(enabled).then(setS),
             }))),
-            Row(h(Slot, { id: "sounds" }, h(DFL.ToggleField, {
-                label: t("sounds"),
-                description: t("sounds.note"),
-                bottomSeparator: "standard",
-                disabled: !idle,
-                checked: !!s.prefs.sounds,
-                onChange: (enabled) => setSounds(enabled).then(setS),
+            Row(h(Slot, { id: "sounds" }, h(SoundButtons, {
+                sounds: s.prefs.sounds,
+                onChange: (sound, enabled) => setSound(sound, enabled).then(setS).catch(() => { }),
             }))),
             Row(h(Slot, { id: "savedToast" }, h(DFL.ToggleField, {
                 label: t("saved_toast"),
                 description: t("saved_toast.note"),
                 bottomSeparator: "standard",
-                disabled: !idle,
                 checked: s.prefs.saved_toast !== false,
                 onChange: (enabled) => setSavedToast(enabled).then(setS),
             }))),
@@ -3667,7 +4122,6 @@ function App() {
                 label: t("shortcut"),
                 description: glyphText(t("shortcut.note")),
                 bottomSeparator: "none",
-                disabled: !idle,
                 checked: !!s.prefs.shortcut,
                 onChange: (enabled) => setShortcut(enabled).then(setS),
             }))),
@@ -3675,35 +4129,15 @@ function App() {
             !s.buttons?.length ? null : Row(h(Slot, { id: "shortcutButtons", menu: true }, h(DFL.ButtonItem, {
                 layout: "below",
                 bottomSeparator: "standard",
-                disabled: !idle,
-                onClick: () => openShortcut(s, setS),
+                onClick: () => openShortcut("record", s, setS),
             }, shortcutGlyphs(s.prefs.shortcut_buttons)))),
-            Row(h(Slot, { id: "tools" }, h(DFL.ToggleField, {
-                label: t("tools"),
-                description: t("tools.note"),
-                bottomSeparator: "none",
-                disabled: !idle,
-                checked: !!s.prefs.tools,
-                onChange: (enabled) => setTools(enabled).then(setS),
-            }))),
-        ],
-        tools: () => [
-            Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: showTestPattern }, t("pattern"))),
-            Row(h(OptionNote, { divider: true }, t("pattern.note"))),
-            Row(h(DFL.ButtonItem, {
+            // Always works: what it unfolds is turned off by itself while it cannot be used.
+            Row(h(Slot, { id: "tools" }, h(DFL.ButtonItem, {
                 layout: "below",
                 bottomSeparator: "none",
-                disabled: !idle || !!s.compare_step,
-                onClick: () => {
-                    watchRecording();
-                    // The menu goes first, as with the start button's option.
-                    DFL.Navigation?.CloseSideMenus?.();
-                    startComparison().then(setS).catch(() => { });
-                },
-            }, t("compare"))),
-            Row(h(OptionNote, { divider: true, disabled: !idle || !!s.compare_step }, t("compare.note"))),
-            Row(h(Slot, { id: "log", menu: true }, h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: openLog }, h(IconLabel, { icon: "log" }, t("log"))))),
-            Row(h(OptionNote, null, t("log.note"))),
+                onClick: () => setTools(!s.prefs.tools).then(setS).catch(() => { }),
+            }, h(DetailLabel, { icon: "tools", news: s.prefs.tools ? "" : fallback, name: t("tools"), open: !!s.prefs.tools }, t("tools.note"))))),
+            ...(s.prefs.tools ? tools() : []),
         ],
         saved: () => [
             // The newest recording in the save folder, also after a restart; opens the player on it.
@@ -3711,7 +4145,7 @@ function App() {
                 layout: "below",
                 bottomSeparator: "none",
                 onClick: () => openLastRecording(s.latest_file),
-            }, h(DetailLabel, { icon: "last", name: t("last") }, recordingLabel({ name: basename(s.latest_file) }))))) : null,
+            }, h(DetailLabel, { icon: "last", name: t("last") }, recordingName({ name: basename(s.latest_file) }, true))))) : null,
             // A modal hides the menu and the panel is built anew; as a "menu" slot
             // the button gets focus back afterwards, like the dropdowns.
             Row(h(Slot, { key: "recordings", id: "recordings", menu: true }, h(DFL.ButtonItem, {
@@ -3763,17 +4197,22 @@ function App() {
     // The record card stays pinned at the top of the panel, folding as the rest
     // scrolls under it. A PanelSection's padding, not one: its margin would leave
     // the pinned block, under what the panel sets for the card's fold.
-    h("div", { ref: pinnedTop, style: pinOffset !== null ? pinnedTopStyle(pinOffset) : undefined }, h("div", { style: { padding: "0 16px" } }, TopGroup(Row(h(Slot, { id: "toggle" }, h(RecordCard, {
+    h("div", { ref: pinnedTop, style: pinOffset !== null ? pinnedTopStyle(pinOffset) : undefined }, h("div", { style: { padding: "0 16px" } }, TopGroup(
+    // The card in the same place with the replay's button beside it or not, or it
+    // would be another card to Steam, and lose the focus.
+    Row(h(DFL.Focusable, { "flow-children": "row", style: { display: "flex", gap: "8px" } }, h("div", { style: { flex: 1, minWidth: 0 } }, h(Slot, { id: "toggle" }, h(RecordCard, {
+        narrow: canSave,
+        mic: capturing ? s.mic_recorded : idle && !s.compare_step && s.prefs.mic,
         action: recording ? "stop" : idle && !s.compare_step ? "start" : "",
         icon: recording || (capturing && s.status === "starting") || s.status === "saving" ? "stop" : (idle && !s.compare_step) || s.status === "starting" ? "start" : "",
         // Ready, it says what a press does, and how it would record.
         title: idle && !s.compare_step ? t("action.start") : capturing ? null : t(`status.${s.status}`),
         notes: [
-            idle && !s.compare_step ? h(Note, { key: "ready" }, `${t("status.idle")} · ${t(`method.${method}`)} · ${s.prefs.fps} FPS`) : null,
+            idle && !s.compare_step ? h(Note, { key: "ready" }, withMic(s.prefs.mic, `${canSave ? "" : `${t("status.idle")} · `}${t(`method.${method}`)} · ${s.prefs.fps} FPS`)) : null,
             capturing ? h(Note, { key: "size" }, t("active", { width: s.size[0], height: s.size[1], rate: mbps(s.kbps) })) : null,
-            capturing ? h(Note, { key: "fps" }, `${s.fps} FPS ${s.hdr && s.hdr !== "external_sdr" ? "HDR → SDR" : "SDR"}`) : null,
+            capturing ? h(Note, { key: "fps" }, withMic(s.mic_recorded && !hdrDisplay, `${s.fps} FPS ${s.hdr && s.hdr !== "external_sdr" ? "HDR → SDR" : "SDR"}`)) : null,
             // On its own line: appended above it wrapped.
-            capturing && ["external", "external_sdr"].includes(s.hdr) ? h(Note, { key: "hdr" }, t(`hdr.${s.hdr}`)) : null,
+            hdrDisplay ? h(Note, { key: "hdr" }, withMic(s.mic_recorded, t(`hdr.${s.hdr}`))) : null,
             s.compare_step ? h(Note, { key: "compare" }, t("compare.step", {
                 index: s.compare_index, steps: s.compare_steps, method: t(`method.${s.compare_step}`),
             })) : null,
@@ -3784,7 +4223,9 @@ function App() {
         capturing,
         toneOf: capturing || s.status === "saving" ? "capturing" : idle || s.status === "starting" ? "start" : "",
         onPress: toggle,
-    })))))), 
+    }))), canSave ? h("div", { key: "replay" }, h(ReplaySaveButton, {
+        ready: replay.state === "on", saving: replay.saving, onPress: saveClip,
+    })) : null))))), 
     // A PanelSection's margin under the card, and as much again as it has folded.
     h("div", { ref: cardRoom, className: "sr-card-room", style: { height: `calc(${CARD_ROOM}px + var(--sr-card-cut, 0px))` } }), 
     // Not pinned: an error with its buttons took much of the panel. Up into the room
@@ -3799,7 +4240,7 @@ function App() {
         bottomSeparator: "none",
         description: t("hdr.rgb10.retry.note"),
         onClick: () => retryRgb10().then(setS).catch(() => { }),
-    }, t("hdr.rgb10.retry")))) : null))) : null, h(TabRow, { tabs: shown, tab, onTab: setTab, stickAt: tabsPinned ? tabsAt : null, stuck: tabsStuck, cover: TABS_GAP, rowRef: tabRow, pin: () => pinTabs(true) }), 
+    }, t("hdr.rgb10.retry")))) : null))) : null, h(TabRow, { tab, onTab: setTab, news: { options: fallback }, stickAt: tabsPinned ? tabsAt : null, stuck: tabsStuck, cover: TABS_GAP, rowRef: tabRow, pin: () => pinTabs(true) }), 
     // A row touched shows the tabs pinned over its page, as a row reached from them does.
     h(TabPage, { tab, onTap: tabsPinned ? () => pinTabs() : undefined }, h("style", null, MENU_STYLE), h(DFL.PanelSection, null, ScrollGroup(...tabs[tab]()))), 
     // Empty but on short pages: the Saved tab's.
@@ -3813,7 +4254,7 @@ var index = definePlugin(() => {
     const stopListening = listenState(stateTold);
     // One look at load sets what counts as new, then watch only if something runs.
     checkRecording().then((s) => {
-        if (s && s.status !== "idle")
+        if (s && busy(s))
             watchRecording();
     });
     watchDisplaySettings();
@@ -3827,7 +4268,7 @@ var index = definePlugin(() => {
             stopListening();
             stopWatching();
             removeHeaderIcon();
-            notifyCapturing(null); // gone from the header before that is drawn again
+            notifyHeader(null); // gone from the header before that is drawn again
             holdMenuBlur(false);
             freeSystemButtons();
             unwatchDisplaySettings();

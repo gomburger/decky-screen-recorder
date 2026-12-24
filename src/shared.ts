@@ -1,7 +1,7 @@
 // Layer 4: what the parts of the UI draw with.
 
 import { createElement, useState } from "react";
-import { pickLang, translate } from "./pure";
+import { lengthText, pickLang, recordingLabel, translate } from "./pure";
 import { steamLocale } from "./steam-internals";
 import { STRINGS } from "./strings";
 
@@ -32,6 +32,17 @@ export function t(key: string, values?: Record<string, string | number>): string
     return translate(STRINGS, LANG, key, values);
 }
 
+// A length of the instant replay, in words.
+export function replayLength(seconds: number): string {
+    const { key, values } = lengthText(seconds);
+    return t(key, values);
+}
+
+// A recording's date and how it was made (recordingLabel), in words.
+export function recordingName(item: any, short = false): string {
+    return recordingLabel(item, { replay: t("replay.clip"), recovered: t("log.recovered"), recoveredReplay: t("replay.clip.recovered") }, short);
+}
+
 // The Quick Access title class casts a dark 12 px shadow (for the panel header);
 // in a modal it darkened whatever sat under the title.
 export const MODAL_TITLE = { marginBottom: "12px", boxShadow: "none" };
@@ -41,10 +52,27 @@ export const MODAL_TITLE = { marginBottom: "12px", boxShadow: "none" };
 export const SOLID = { fill: "currentColor", stroke: "none" };
 export const shutter = (dot = "currentColor") => [["circle", { cx: 12, cy: 12, r: 9.5 }], ["circle", { cx: 12, cy: 12, r: 5.6, ...SOLID, fill: dot }]];
 
+// The instant replay's: an arrow winding back around what is recorded.
+export const REPLAY_ICON = [["path", { d: "M3.4 11.4A8.6 8.6 0 1 1 5.61 17.75", strokeWidth: 2.2 }],
+    ["path", { d: "M0.2 11.2h6.4L3.4 15.4z", fill: "currentColor", strokeWidth: 0.8 }], ["circle", { cx: 12, cy: 12, r: 2.6, ...SOLID }]];
+
 // An icon drawn in lines in the text's color, on a 24 px square, from [tag, props] pairs.
 export function LineIcon({ shapes, size = 20 }: any) {
-    return h("svg", { viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none" } },
+    return h("svg", { viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", overflow: "visible" } },
         shapes.map(([shape, props]: any, key: number) => h(shape, { key, ...props })));
+}
+
+// LineIcon with something new to see behind it, which label names: a dot over its corner.
+// Its lines are cut away 2 px around the dot, whatever is behind them: a tab, a button,
+// or either in focus.
+const DOT_CUT = "radial-gradient(circle 5px at 19.5px 3px, transparent 95%, #000)";
+
+export function DottedIcon({ shapes, label }: any) {
+    return h("div", { style: { position: "relative", display: "flex", flex: "none" } },
+        h("div", { style: { display: "flex", maskImage: DOT_CUT, WebkitMaskImage: DOT_CUT } }, h(LineIcon, { shapes })),
+        h("div", { role: "img", "aria-label": label, style: {
+            position: "absolute", left: "16.5px", top: 0, width: "6px", height: "6px", borderRadius: "50%", background: "#ffc107",
+        } }));
 }
 
 // The mark on a button that opens a list.

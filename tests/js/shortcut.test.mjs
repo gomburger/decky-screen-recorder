@@ -32,18 +32,18 @@ globalThis.Audio = class {
 };
 
 const { ButtonGlyph } = await import("../../src/shared.ts");
-const { ShortcutModal, shortcutLabel, steamUse } = await import("../../src/shortcut.ts");
+const { ShortcutModal, openShortcut, shortcutLabel, steamUse } = await import("../../src/shortcut.ts");
 const { loadRecordingSounds } = await import("../../src/steam-internals.ts");
 const watch = await import("../../src/watch.ts");
 
 const turn = () => new Promise((done) => setTimeout(done));
 const all = (node) => (node && typeof node === "object" ? [node, ...(node.children ?? []).flat().flatMap(all)] : []);
 let saved, closed;
-function popup(chosen) {
+function popup(chosen, more = {}) {
     cells = []; saved = []; closed = 0;
     const draw = () => {
         at = 0;
-        const nodes = all(ShortcutModal({ buttons: ["steam", "menu", "a", "r1"], chosen, closeModal: () => closed++, onSaved: (s) => saved.push(s) }));
+        const nodes = all(ShortcutModal({ buttons: ["steam", "menu", "a", "r1"], chosen, closeModal: () => closed++, onSaved: (s) => saved.push(s), ...more }));
         const note = nodes.find((n) => n.props?.style?.minHeight === "32px");
         return { lists: nodes.filter((n) => n.type === "Dropdown"), buttons: nodes.filter((n) => n.type === "DialogButton"), text: JSON.stringify(nodes[0]),
             note: { text: JSON.stringify(note), glyphs: all(note).filter((n) => n.type === ButtonGlyph).map((n) => n.props.name) } };
@@ -119,6 +119,29 @@ test("STEAM + A warns: settings, ignore or cancel", async () => {
     assert.equal(saved.length, 1);
 });
 
+test("the replay's shortcut is another one, not the recording's again", async () => {
+    answers.set_replay_shortcut_buttons = (buttons) => Promise.resolve({ replay: buttons });
+    const draw = popup(["steam", "r1"], { kind: "replay", taken: ["steam", "menu"] });
+    assert.ok(draw().text.includes("Replay Save Shortcut"));
+    draw().lists[1].props.onChange({ data: "menu" });
+    assert.ok(draw().note.text.includes("The same as the recording shortcut"));
+    draw().buttons[1].props.onClick();
+    await turn();
+    assert.deepEqual([saved, closed, asked], [[], 0, []]);
+    draw().lists[1].props.onChange({ data: "a" });
+    globalThis.settingsStore.m_ClientSettings.gamerecording_background_mode = 0;
+    draw().buttons[1].props.onClick();
+    await turn();
+    assert.deepEqual([saved, asked], [[{ replay: ["steam", "a"] }], ["set_replay_shortcut_buttons"]]);
+    delete answers.set_replay_shortcut_buttons;
+    // Each popup starts with its own buttons, and is told the other's.
+    const prefs = { shortcut_buttons: ["steam", "menu"], replay_shortcut_buttons: ["steam", "r5"] };
+    for (const [kind, own, other] of [["record", "shortcut_buttons", "replay_shortcut_buttons"], ["replay", "replay_shortcut_buttons", "shortcut_buttons"]]) {
+        openShortcut(kind, { buttons: [], prefs }, () => {});
+        assert.deepEqual([shown.props.kind, shown.props.chosen, shown.props.taken], [kind, prefs[own], prefs[other]]);
+    }
+});
+
 test("pressing fills the lists, and saves nothing", async () => {
     const draw = popup(["steam", "menu"]);
     answers.capture_shortcut = () => Promise.resolve({ buttons: ["l4", "r4"] });
@@ -134,7 +157,7 @@ test("pressing fills the lists, and saves nothing", async () => {
 });
 
 test("a start by the shortcut sounds and closes the menu, once", () => {
-    const tell = (status, shortcut_starts, changes = {}) => watch.stateTold({ status, shortcut_starts, ended: 0, sounds: true,
+    const tell = (status, shortcut_starts, changes = {}) => watch.stateTold({ status, shortcut_starts, ended: 0, sounds: { start: true },
         close_on_start: true, compare_step: "", method: "pw", finished: 0, error: "", error_count: 0, last_file: "", ...changes });
     loadRecordingSounds();
     tell("idle", 0);
@@ -144,7 +167,7 @@ test("a start by the shortcut sounds and closes the menu, once", () => {
     tell("idle", 1);
     tell("starting", 1);  // by the record button, which has done both
     tell("idle", 1);
-    tell("starting", 2, { sounds: false, close_on_start: false });
+    tell("starting", 2, { sounds: { stop: true, replay: true }, close_on_start: false });
     assert.deepEqual([played, went], [["start.wav"], ["closed"]]);
     watch.stopWatching();
 });

@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -33,6 +34,9 @@ import main  # noqa: E402
 # prune would empty.
 _thumbs = tempfile.TemporaryDirectory(prefix="screen-recorder-thumbs-")
 main.THUMB_DIR = os.path.join(_thumbs.name, "thumbnails")
+# As is the replay's folder, whose clips a recovery would take.
+main.REPLAY_DIR = os.path.join(_thumbs.name, "replay")
+main.REPLAY_FOLDERS = {**main.REPLAY_FOLDERS, "ssd": main.REPLAY_DIR}
 
 
 # What main.py does itself (in this process, as root on the device), seen through
@@ -341,7 +345,7 @@ class Builders(unittest.TestCase):
                 for wrong in (100, True, "320"):
                     snap = asyncio.run(plugin.set_audio_kbps(wrong))
                 self.assertEqual((snap["prefs"]["audio_codec"], snap["prefs"]["audio_kbps"]), ("opus", 256))
-                self.assertEqual((snap["audio_codecs"], snap["audio_kbps_choices"]), (["aac", "opus"], [128, 160, 192, 256, 320]))
+                self.assertEqual((snap["audio_codecs"], snap["audio_kbps_choices"]), (["aac", "opus"], [320, 256, 192, 160, 128]))
                 opus = ["-c:a", "libopus", "-b:a", "256k"]
                 for command in (main.audio_cmd("sink", "a.mka"), main.mic_cmd("mic", "m.mka", True),
                                 main.mux_cmd("v.mkv", "a.mka", "o.mp4", "m.mka", "mix"),
@@ -2054,7 +2058,8 @@ gamescope.config.known_displays.g22_panel = {
             subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "sine=d=3", "-c:a", "aac", sound], check=True)
             start = asyncio.run(main.video_start(video))
             self.assertAlmostEqual(start, times[0], places=2)
-            subprocess.run(main.mux_cmd(video, sound, out, offsets=(start, 0.0)), check=True)
+            length = asyncio.run(main.video_length(video))
+            subprocess.run(main.mux_cmd(video, sound, out, offsets=(start, 0.0), length=length), check=True)
             starts = subprocess.run(
                 ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time,duration",
                  "-of", "csv=p=0", out], capture_output=True, text=True, check=True).stdout.split()
@@ -2134,6 +2139,26 @@ gamescope.config.known_displays.g22_panel = {
         finally:
             main.USER_HOME, main.THUMB_DIR, main.HDR_SHADER_CACHE = saved
             temp.cleanup()
+
+    def test_a_clip_not_saved_yet_outlives_the_plugin(self):
+        """Uninstalled while a replay's clip waits for the save folder: it is a recording."""
+        with tempfile.TemporaryDirectory() as home:
+            cache = os.path.join(home, ".cache", "decky-screen-recorder")
+            replay = os.path.join(cache, "replay")
+            clip = os.path.join(replay, ".rec-20261224-120000_replay", "video.mkv")
+            thumb = os.path.join(cache, "thumbnails", "a.jpg")
+            with unittest.mock.patch.multiple(main, USER_HOME=home, THUMB_DIR=os.path.dirname(thumb), REPLAY_DIR=replay,
+                                              HDR_SHADER_CACHE=os.path.join(home, "var", "decky-screen-recorder", "libplacebo")):
+                for path in (clip, thumb):
+                    os.makedirs(os.path.dirname(path))
+                    with open(path, "w") as file:
+                        file.write("x")
+                asyncio.run(main.Plugin()._uninstall())
+                self.assertEqual((os.path.exists(clip), os.listdir(cache)), (True, ["replay"]))
+                # Without one, all of it goes.
+                shutil.rmtree(os.path.dirname(clip))
+                asyncio.run(main.Plugin()._uninstall())
+                self.assertFalse(os.path.exists(cache))
 
     def test_cached_hdr_start_does_not_stall(self):
         """The HDR filters of kms_hdr_cmd fed like kmsgrab, twice with one shader
@@ -2274,6 +2299,33 @@ gamescope.config.known_displays.g22_panel = {
         finally:
             temp.cleanup()
 
+    def test_mixed_sounds_that_start_later_are_not_early(self):
+        """A beep 1 s into the game's sound and one into the microphone's, whichever of
+        them starts before the video's first frame and whichever after: each in its place."""
+        with tempfile.TemporaryDirectory() as folder:
+            video, out = os.path.join(folder, "v.mkv"), os.path.join(folder, "o.mp4")
+            subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "color=s=320x200:r=60:d=9", "-c:v", "libx264",
+                                                 "-preset", "ultrafast", video], check=True)
+            sounds = []
+            for name, tone, channels in (("game", 500, "2"), ("mic", 2000, "1")):
+                sounds.append(os.path.join(folder, f"{name}.mka"))
+                subprocess.run(main.ffmpeg_base() + [
+                    "-f", "lavfi", "-i", f"aevalsrc='if(between(t,1,1.05),0.4*sin(2*PI*{tone}*t),0)':s=48000:d=3",
+                    "-ac", channels] + main.audio_args() + [sounds[-1]], check=True)
+
+            def heard(path, tone):
+                told = subprocess.run(["ffmpeg", "-nostdin", "-i", path, "-map", "0:a", "-af",
+                                       f"bandpass=f={tone}:w=300,silencedetect=n=-32dB:d=0.3", "-f", "null", "-"],
+                                      capture_output=True, text=True, check=True).stderr
+                return float(re.search(r"silence_end: ([\d.]+)", told).group(1))
+            # From where the filter tells of it in the sound itself, a little late.
+            alone = [heard(path, tone) for path, tone in zip(sounds, (500, 2000))]
+            for offsets in ((0.1, 0.1), (0.1, -0.28), (0.1, -0.03), (-0.2, -0.28), (-0.2, 0.1), (0.0, -5.5)):
+                subprocess.run(main.mux_cmd(video, sounds[0], out, sounds[1], "mix", offsets=offsets, length=9), check=True)
+                for tone, offset, first in zip((500, 2000), offsets, alone):
+                    with self.subTest(offsets=offsets, tone=tone):
+                        self.assertAlmostEqual(heard(out, tone), first - offset, delta=0.005)
+
     def test_parse_dimensions(self):
         self.assertEqual(main.parse_dimensions("  dimensions:    1920x1080 pixels"), (1920, 1080))
         self.assertEqual(main.parse_dimensions("nothing"), main.FALLBACK_SIZE)
@@ -2304,8 +2356,60 @@ gamescope.config.known_displays.g22_panel = {
         self.assertNotIn("-ss", main.mux_cmd("v.mkv", "a.mka", "o.mp4"))
 
     def test_mux_without_audio(self):
-        self.assertNotIn("-shortest", main.mux_cmd("v.mkv", None, "o.mp4"))
-        self.assertIn("-shortest", main.mux_cmd("v.mkv", "a.mka", "o.mp4"))
+        self.assertNotIn("-t", main.mux_cmd("v.mkv", None, "o.mp4", length=3.0))
+        # Sound is cut to the video, never the video to the sound.
+        command = main.mux_cmd("v.mkv", "a.mka", "o.mp4", length=3.0)
+        self.assertEqual(command[command.index("a.mka") - 3:command.index("a.mka")], ["-t", "3.000", "-i"])
+        for command in (command, main.mux_cmd("v.mkv", "a.mka", "o.mp4")):
+            self.assertNotIn("-shortest", command)
+        # Sound from after the video's end is left out.
+        self.assertNotIn("m.mka", main.mux_cmd("v.mkv", "a.mka", "o.mp4", "m.mka", offsets=(0.1, -3.5), length=3.0))
+
+    def test_sound_that_ended_early_cuts_no_video(self):
+        """The sound's device or PulseAudio gone while recording: the video is saved
+        whole, and the other sound; sound that went on longer ends with the video."""
+        with tempfile.TemporaryDirectory() as folder:
+            video, early, late, out = (os.path.join(folder, name) for name in ("v.mkv", "e.mka", "l.mka", "o.mp4"))
+            base = main.ffmpeg_base()
+            subprocess.run(base + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=60:d=3", "-c:v", "mpeg4", video], check=True)
+            for path, seconds in ((early, 1), (late, 4)):
+                subprocess.run(base + ["-f", "lavfi", "-i", f"sine=f=440:d={seconds}", "-ac", "2"] + main.audio_args() + [path],
+                               check=True)
+            length = asyncio.run(main.video_length(video))
+            for audio, mic, mode, ends in ((early, None, "mix", [1]), (late, None, "mix", [3]), (early, late, "mix", [3]),
+                                           (early, late, "separate", [1, 3]), (late, early, "separate", [3, 1.1])):
+                with self.subTest(audio=os.path.basename(audio), mic=mic and os.path.basename(mic), mode=mode):
+                    subprocess.run(main.mux_cmd(video, audio, out, mic, mode, offsets=(0.0, -0.1), length=length), check=True)
+                    streams = json.loads(subprocess.run(
+                        ["ffprobe", "-v", "error", "-count_packets", "-show_entries", "stream=codec_type,nb_read_packets,start_time,duration",
+                         "-of", "json", out], capture_output=True, text=True, check=True).stdout)["streams"]
+                    self.assertEqual(int(streams[0]["nb_read_packets"]), 180)
+                    self.assertEqual(len(streams), 1 + len(ends))
+                    for stream, end in zip(streams[1:], ends):
+                        # The microphone begins 0.1 s in. Copied sound ends with a whole AAC frame (23 ms).
+                        self.assertAlmostEqual(float(stream.get("start_time", 0)) + float(stream["duration"]), end, delta=0.03)
+                        self.assertLess(float(stream["duration"]), 3.05)
+
+    def test_video_length(self):
+        """From the first frame, which may not be at 0 s; also of a capture cut short."""
+        with tempfile.TemporaryDirectory() as folder:
+            whole, cut = os.path.join(folder, "v.mkv"), os.path.join(folder, "cut.mkv")
+            subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=60:d=3", "-output_ts_offset", "0.4",
+                                                 "-c:v", "mpeg4"] + main.FLUSH_ARGS + [whole], check=True)
+            self.assertAlmostEqual(asyncio.run(main.video_length(whole)), 3.0, delta=0.02)
+            # Written as it is recorded, so without what the end fills in; then cut within a frame.
+            subprocess.run(["sh", "-c", '"$@" > "$0"', cut, *main.ffmpeg_base(), "-i", whole, "-c", "copy", "-copyts",
+                            "-f", "matroska", "pipe:1"], check=True)
+            os.truncate(cut, os.path.getsize(cut) // 2)
+            length = asyncio.run(main.video_length(cut))
+            packets = subprocess.run(["ffprobe", "-v", "quiet", "-show_entries", "packet=pts_time", "-of", "csv=p=0", cut],
+                                     capture_output=True, text=True).stdout.split()
+            self.assertAlmostEqual(length, len(packets) / 60, delta=0.03)
+            self.assertTrue(0.5 < length < 2.9, length)
+            with open(cut, "wb") as handle:
+                handle.write(b"not a video")
+            with self.assertLogs(main.log, "WARNING"):
+                self.assertIsNone(asyncio.run(main.video_length(cut)))
 
     def test_mux_full_range_retag(self):
         self.assertNotIn("-bsf:v", main.mux_cmd("v.mkv", "a.mka", "o.mp4"))
@@ -2385,6 +2489,36 @@ class LogView(unittest.TestCase):
         self.assertEqual(both, [ffmpeg, ffmpeg])
         both = [entry["fallback"] for entry in self.entries(told.format(" this time"), self.KMS, "INFO saved /v/a.mp4", self.KMS)]
         self.assertEqual(both, [ffmpeg, {"way": "ffmpeg", "reason": None}])
+
+    def test_the_replays_missing_microphone_is_not_the_next_recordings(self):
+        saved = "INFO saved /v/Recording_20261224-120031_kms.mp4"
+        replay = "INFO replay: kms 1280x800 60 fps 12000 kbps without copies from the planes, the last 30 s in memory"
+        missing, recording = self.entries(replay, "ERROR mic_missing: ", "INFO replay ended", self.USUAL, saved)
+        self.assertEqual((missing["kind"], missing["code"], recording["problems"]), ("problem", "mic_missing", []))
+        # The recording's own, told as before.
+        entry, = self.entries(replay, "INFO replay ended", "ERROR mic_missing: ", self.USUAL, saved)
+        self.assertEqual([problem["code"] for problem in entry["problems"]], ["mic_missing"])
+
+    def test_the_replay(self):
+        """Its saved clips and why it ended; the next recording's story is its own."""
+        ran = "INFO replay: kms 1280x800 60 fps 12000 kbps without copies from the planes, the last 30 s in memory"
+        entries = self.entries(
+            ran, "WARNING recording the composited screen from here: a plane of NV12", "INFO replay saved /v/a_replay.mp4",
+            "INFO replay ended", self.USUAL, "INFO saved /v/b.mp4")
+        self.assertEqual([(entry["kind"], entry["file"]) for entry in entries], [("replay", "a_replay.mp4"), ("recording", "b.mp4")])
+        self.assertIsNone(entries[1]["fallback"])
+        for detail, code in (("zerocopy: keeping the replay: No space left on device", "space"),
+                             ("zerocopy: nothing on the screen", "no_screen")):
+            entry = self.entries(ran, f"ERROR replay_stopped: {detail}")[-1]
+            self.assertEqual((entry["kind"], entry["code"], entry["reason"]["code"]), ("problem", "replay_stopped", code))
+        entry = self.entries("WARNING capture without copies unavailable: [error] zerocopy: FFmpeg is libavcodec 99, libavutil 99",
+                             "ERROR replay_stopped: capture without copies is not possible here")[-1]
+        self.assertEqual(entry["reason"]["code"], "ffmpeg")
+        # A clip that could not be saved is no problem of the recording before it.
+        entries = self.entries(self.USUAL, "INFO saved /v/b.mp4", "ERROR replay_not_saved: dd: No space left on device",
+                               "ERROR replay_waits: /run/media/deck/x")
+        self.assertEqual((entries[0]["result"], entries[0]["problems"]), ("saved", []))
+        self.assertEqual([entry["code"] for entry in entries[1:]], ["replay_not_saved", "replay_waits"])
 
     def test_older_logs_are_not_taken_for_fallbacks(self):
         self.assertIsNone(self.fallback(self.KMS, loaded=False))
@@ -2751,6 +2885,7 @@ class Lifecycle(unittest.TestCase):
         """Found by the watch, or before it: the capture ended by the sleep, or a stop by hand."""
         async def scenario(how):
             main.state = main.State()
+            began = time.monotonic()
             await main.start_recording()
             self.assertEqual(main.state.status, "recording", main.state.error_detail)
             await asyncio.sleep(2)
@@ -2770,7 +2905,8 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual((main.state.error, main.state.error_detail, main.state.status, main.state.finished),
                              ("slept", "", "idle", 1), how)
             self.assertTrue(os.path.exists(main.state.last_file))
-            self.assertTrue(1 < length[0] < 5, length)
+            # None of the 20 s asleep is in it, however long the recording took to start and end.
+            self.assertTrue(1 < length[0] < time.monotonic() - began, length)
             # The next is a recording of its own.
             await main.start_recording()
             await asyncio.sleep(1.5)
@@ -3892,7 +4028,7 @@ gamescope.config.known_displays.panel = {
         recovered = os.path.join(self.temp.name, "Recording_20261118-130000_recovered.mp4")
         self.assertTrue(os.path.exists(recovered))
         self.assertEqual(decode_errors(recovered), 0)
-        # Copied: the same packets, but for the last one or two that -shortest cuts.
+        # Copied: the same packets, but for the last one or two past the video's end.
         copied = packet_sizes(os.path.join(self.temp.name, "Recording_20261118-130500_recovered.mp4"))
         self.assertGreaterEqual(len(copied), len(clean_sizes) - 2)
         self.assertEqual(copied, clean_sizes[:len(copied)])
@@ -3908,6 +4044,64 @@ gamescope.config.known_displays.panel = {
         self.assertEqual(snap["status"], "idle")
         asyncio.run(main.Plugin()._unload())
         self.assertTrue(main.state.compare_cancel)
+
+    def test_the_panel_is_told_the_defaults(self):
+        """The settings before any is chosen, which the panel's menus mark, are the ones
+        a first load records with, each among the choices the panel lists."""
+        main.state = main.State()
+        snap = main.snapshot()
+        self.assertEqual(snap["defaults"], main.State().prefs)
+        defaults = snap["defaults"]
+        self.assertEqual({key: defaults[key] for key in ("method", "original_colors", "quality", "max_height", "fps", "audio_codec", "audio_kbps")},
+                         {"method": "kms", "original_colors": "auto", "quality": "preset_default", "max_height": 0, "fps": 60,
+                          "audio_codec": "aac", "audio_kbps": 160})
+        self.assertIn(defaults["max_height"], snap["max_heights"])
+        self.assertIn(defaults["audio_codec"], snap["audio_codecs"])
+        self.assertIn(defaults["audio_kbps"], snap["audio_kbps_choices"])
+        # Highest first, as the panel's other lists.
+        self.assertEqual(snap["audio_kbps_choices"], sorted(snap["audio_kbps_choices"], reverse=True))
+        # Each its own: one changed is not the next one's default.
+        snap["defaults"]["shortcut_buttons"].append("x")
+        self.assertNotIn("x", main.snapshot()["defaults"]["shortcut_buttons"])
+
+    def test_loading_gives_back_what_compiling_took(self):
+        """Decky compiles main.py from source when it cannot read the bytecode, and
+        what that took stays with the process unless handed back, last thing loaded."""
+        script = textwrap.dedent("""
+            import importlib.util, sys
+            sys.dont_write_bytecode = True  # as Decky's Python
+
+            def anon():
+                for line in open("/proc/self/status"):
+                    if line.startswith("RssAnon:"):
+                        return int(line.split()[1]) / 1024
+
+            before = anon()
+            spec = importlib.util.spec_from_file_location("_", sys.argv[1])  # as Decky loads it
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            loaded = anon()
+            assert module.give_back_memory()
+            assert not module.give_back_memory("libnot-here.so.0")
+            print(loaded - before, anon() - before)
+        """)
+        # A copy with no bytecode beside it: the tests' own import of main.py leaves some.
+        source = shutil.copy(main.__file__, self.temp.name)
+        out = subprocess.run([sys.executable, "-I", "-c", script, source],
+                             capture_output=True, text=True, check=True).stdout
+        took, kept = map(float, out.split())
+        self.assertLess(kept, took - 5, out)
+
+        given = []
+        saved = main.give_back_memory
+        main.give_back_memory = lambda: given.append(True)
+        try:
+            async def load():
+                await main.Plugin()._main()
+            asyncio.run(load())
+        finally:
+            main.give_back_memory = saved
+        self.assertEqual(len(given), 1)
 
     def test_unloading_goes_on_after_decky_closes_its_socket(self):
         """Decky's socket loop in the plugin's process, as in 3.3.1 and 4.0.0: at the end it
@@ -4219,7 +4413,7 @@ gamescope.config.known_displays.panel = {
             asyncio.run(scenario())
 
     def test_close_on_start_is_kept(self):
-        """Off by default; set only while idle, and read back after a restart."""
+        """Off by default, and read back after a restart."""
         prefs_file = main.PREFS_FILE
         main.PREFS_FILE = os.path.join(self.temp.name, "prefs.json")
         self.addCleanup(setattr, main, "PREFS_FILE", prefs_file)
@@ -4227,8 +4421,6 @@ gamescope.config.known_displays.panel = {
         main.state = main.State()
         self.assertFalse(main.snapshot()["prefs"]["close_on_start"])
         self.assertTrue(asyncio.run(plugin.set_close_on_start(True))["prefs"]["close_on_start"])
-        main.state.status = "recording"
-        self.assertTrue(asyncio.run(plugin.set_close_on_start(False))["prefs"]["close_on_start"])
         main.state = main.State()
         main.load_prefs()
         self.assertTrue(main.state.prefs["close_on_start"])
@@ -4244,13 +4436,23 @@ gamescope.config.known_displays.panel = {
         self.addCleanup(setattr, main, "PREFS_FILE", prefs_file)
         plugin = main.Plugin()
         main.state = main.State()
-        self.assertTrue(main.watch_state()["sounds"])
-        self.assertFalse(asyncio.run(plugin.set_sounds(False))["prefs"]["sounds"])
-        main.state.status = "recording"
-        self.assertFalse(asyncio.run(plugin.set_sounds(True))["prefs"]["sounds"])
+        every = {"start": True, "stop": True, "replay": True}
+        self.assertEqual(main.watch_state()["sounds"], every)
+        self.assertEqual(asyncio.run(plugin.set_sound("start", False))["prefs"]["sounds"], {**every, "start": False})
+        asyncio.run(plugin.set_sound("other", False))
         main.state = main.State()
         main.load_prefs()
-        self.assertFalse(main.watch_state()["sounds"])
+        self.assertEqual(main.watch_state()["sounds"], {**every, "start": False})
+        # One switch for all of them in 1.0.1; and what cannot be read is left as it was.
+        for saved, sounds in ((False, dict.fromkeys(every, False)), (True, every), ("no", every),
+                              ({"stop": False, "replay": 0, "other": True}, {**every, "stop": False})):
+            with self.subTest(saved):
+                with open(main.PREFS_FILE, "w", encoding="utf-8") as handle:
+                    json.dump({"sounds": saved}, handle)
+                main.state = main.State()
+                main.load_prefs()
+                self.assertEqual(main.state.prefs["sounds"], sounds)
+        self.assertEqual(main.default_prefs()["sounds"], every)
 
     def test_saved_toast_is_kept(self):
         prefs_file = main.PREFS_FILE
@@ -4260,11 +4462,61 @@ gamescope.config.known_displays.panel = {
         main.state = main.State()
         self.assertTrue(main.watch_state()["saved_toast"])
         self.assertFalse(asyncio.run(plugin.set_saved_toast(False))["prefs"]["saved_toast"])
-        main.state.status = "recording"
-        self.assertFalse(asyncio.run(plugin.set_saved_toast(True))["prefs"]["saved_toast"])
         main.state = main.State()
         main.load_prefs()
         self.assertFalse(main.watch_state()["saved_toast"])
+
+    def test_only_what_the_recording_is_made_with_waits_for_its_end(self):
+        """Any other setting can be changed meanwhile, and is kept."""
+        prefs_file = main.PREFS_FILE
+        main.PREFS_FILE = os.path.join(self.temp.name, "prefs.json")
+        self.addCleanup(setattr, main, "PREFS_FILE", prefs_file)
+        plugin = main.Plugin()
+        free = {"close_on_start": True, "saved_toast": False, "shortcut": True, "shortcut_buttons": ["l4", "r4"],
+                "replay_seconds": 120, "replay_store": "ssd", "replay_shortcut": True,
+                "replay_shortcut_buttons": ["qam", "l4"]}
+        fixed = {"method": "pw", "quality": "preset_ultra", "custom_mbps": 33, "fps": 30, "max_height": 720, "mic": True,
+                 "mic_mono": False, "mic_mode": "separate", "audio_kbps": 320, "hdr_paper_white": 300,
+                 "original_colors": "off"}
+        for name, value in {**free, **fixed}.items():
+            self.assertNotEqual(main.default_prefs()[name], value, name)
+
+        async def change():
+            for name, value in {**free, **fixed}.items():
+                await getattr(plugin, f"set_{name}")(value)
+            await plugin.set_sound("stop", False)
+
+        # Nor while the replay holds a game's last moments, which they would clear.
+        for status, replay in (("idle", "off"), ("idle", "waiting"), ("idle", "on"), ("idle", "starting"),
+                               ("starting", "off"), ("recording", "paused"), ("saving", "paused")):
+            with self.subTest(status, replay=replay), unittest.mock.patch.object(main, "replay_state", lambda: replay), \
+                    unittest.mock.patch.object(main, "watch_buttons_if_wanted") as watch:
+                main.state = main.State()
+                main.state.status = status
+                if replay in ("on", "starting"):
+                    main.state.keeping = {}
+                asyncio.run(change())
+                self.assertEqual(watch.call_count, 2)
+                main.state = main.State()
+                main.load_prefs()
+                expected = {**main.default_prefs(), **free, **(fixed if replay in ("off", "waiting") and status == "idle" else {}),
+                            "sounds": {"start": True, "stop": False, "replay": True}}
+                self.assertEqual({name: main.state.prefs[name] for name in expected}, expected)
+                os.remove(main.PREFS_FILE)
+
+    def test_the_microphone_is_switched_only_where_it_can_be(self):
+        def recording(**changes):
+            main.state = main.State()
+            main.state.status = "recording"
+            main.state.capture_log = main.ProcessLog({"mic": main.ProcessLog()})
+            for name, value in changes.items():
+                setattr(main.state, name, value)
+            return main.snapshot()["mic_switchable"]
+        self.assertTrue(recording())
+        # ffmpeg records it, it failed, a comparison, and not recording yet or any more.
+        for changes in ({"capture_log": main.ProcessLog()}, {"capture_log": None}, {"mic_lost": True},
+                        {"compare_step": "pw"}, {"status": "starting"}, {"status": "saving"}, {"status": "idle"}):
+            self.assertFalse(recording(**changes), changes)
 
     def test_tools_are_kept(self):
         prefs_file = main.PREFS_FILE
@@ -4275,9 +4527,107 @@ gamescope.config.known_displays.panel = {
         self.assertFalse(asyncio.run(plugin.get_state())["prefs"]["tools"])
         self.assertTrue(asyncio.run(plugin.set_tools(True))["prefs"]["tools"])
         self.assertTrue(asyncio.run(plugin.set_tools("no"))["prefs"]["tools"])
+        # They fold away and unfold while recording too.
+        main.state.status = "recording"
+        self.assertFalse(asyncio.run(plugin.set_tools(False))["prefs"]["tools"])
+        self.assertTrue(asyncio.run(plugin.set_tools(True))["prefs"]["tools"])
         main.state = main.State()
         main.load_prefs()
         self.assertTrue(main.state.prefs["tools"])
+
+    def test_a_fallback_points_to_the_log_view_once(self):
+        """A dot, for each new cause, until the log view is opened or a
+        recording ends that was made the usual way."""
+        ffmpeg = "WARNING capture without copies unavailable: [error] zerocopy: FFmpeg is libavcodec 99, libavutil 99"
+        kms, deck = ("INFO recording: kms 1280x800 60 fps 12000 kbps" + rest for rest in ("", " deck"))
+        usual = kms + " without copies from the planes"
+        switch = "WARNING recording the composited screen from here: the screen is in a format this does not read"
+        gst = "INFO recording: pw 1280x800 60 fps 12000 kbps"
+        logs = tempfile.mkdtemp(dir=self.temp.name)
+        for name, value in (("PREFS_FILE", os.path.join(self.temp.name, "prefs.json")), ("LOG_DIR", logs)):
+            patched = unittest.mock.patch.object(main, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+        plugin = main.Plugin()
+        main.state = main.State()
+
+        def record(*lines, zerocopy=False, method="kms", composited=False):
+            """The log's lines so far, and what is shown as such a recording starts, then ends."""
+            with open(os.path.join(logs, "2026-12-15 14.20.00.log"), "w", encoding="utf-8") as handle:
+                handle.write(log_lines("INFO loaded: 1.1.0", *lines))
+            state, shown = main.state, []
+            state.reset_capture()
+            state.method, state.zerocopy, state.planes = method, zerocopy, zerocopy and method == "kms"
+            state.capture_log = main.ProcessLog()
+            state.capture_log.composited = composited
+            for ended in (False, True):
+                asyncio.run(main.note_fallback(ended))
+                shown.append(main.snapshot()["fallback_unseen"])
+            return shown
+
+        self.assertEqual(record(usual, zerocopy=True), [False] * 2)
+        self.assertEqual(record(ffmpeg, kms), [True] * 2)
+        # Kept through a restart.
+        main.state = main.State()
+        main.load_prefs()
+        self.assertTrue(main.snapshot()["fallback_unseen"])
+        # Seen: not told again for the same cause, HDR or not.
+        self.assertEqual(asyncio.run(plugin.get_log())["entries"][0]["fallback"]["way"], "ffmpeg")
+        self.assertFalse(main.snapshot()["fallback_unseen"])
+        self.assertFalse(main.state.prefs["tools"])  # the tools stay folded
+        main.state = main.State()
+        main.load_prefs()
+        self.assertFalse(main.snapshot()["fallback_unseen"])
+        self.assertEqual(record(ffmpeg, kms), [False] * 2)
+        self.assertEqual(record(ffmpeg, deck), [False] * 2)
+        # Another method's, and another cause.
+        self.assertEqual(record(ffmpeg, gst, method="pw"), [True] * 2)
+        asyncio.run(plugin.get_log())
+        # It goes over as it runs. That it starts the usual way does not forget the cause.
+        self.assertEqual(record(usual, switch, zerocopy=True, composited=True), [True] * 2)
+        asyncio.run(plugin.get_log())
+        self.assertEqual(record(usual, switch, zerocopy=True, composited=True), [False] * 2)
+        # One made the usual way ends: told anew after it, or no longer told.
+        self.assertEqual(record(usual, zerocopy=True), [False] * 2)
+        self.assertEqual(record(ffmpeg, kms), [True] * 2)
+        self.assertEqual(record(usual, zerocopy=True), [True, False])
+        # Chosen, or not in the log.
+        self.assertEqual(record("INFO capture without copies is turned off (zerocopy-off)", kms), [False] * 2)
+        self.assertEqual(record("INFO nothing"), [False] * 2)
+        with unittest.mock.patch.object(main, "read_log", side_effect=ValueError("broken")), self.assertLogs(main.log, "WARNING"):
+            self.assertEqual(record(ffmpeg, kms), [False] * 2)
+
+    def test_a_fallback_recording_is_noted_as_it_starts(self):
+        logs = tempfile.mkdtemp(dir=self.temp.name)
+
+        async def unsupported():
+            main.log.warning("capture without copies unavailable: [error] zerocopy: FFmpeg is libavcodec 99, libavutil 99")
+            return False
+
+        async def scenario():
+            main.state = main.State()
+            await main.start_recording()
+            self.assertEqual(main.state.status, "recording", main.state.error_detail)
+            during = main.fallback_unseen()
+            await main.finish_recording()
+            return during, main.fallback_unseen(), main.state.status, main.state.last_file
+
+        handler = logging.FileHandler(os.path.join(logs, "2026-12-15 14.20.00.log"))
+        handler.setFormatter(logging.Formatter("[%(asctime)s][%(levelname)s]: %(message)s"))
+        level = main.log.level
+        main.log.addHandler(handler)
+        main.log.setLevel(logging.INFO)
+        try:
+            with unittest.mock.patch.multiple(main, LOG_DIR=logs, PREFS_FILE=os.path.join(self.temp.name, "prefs.json"),
+                                              zerocopy_wanted=lambda: True, zerocopy_supported=unsupported):
+                main.log.info("%s1.1.0", main.LOADED_LINE)
+                during, after, status, output = asyncio.run(scenario())
+        finally:
+            main.log.removeHandler(handler)
+            main.log.setLevel(level)
+            handler.close()
+        self.assertEqual((during, after, status), (True, True, "idle"))
+        self.assertTrue(os.path.getsize(output))
 
     def test_a_recording_is_in_the_log_view(self):
         """Its own log lines are ones log_entries knows."""
@@ -5032,6 +5382,7 @@ gamescope.config.known_displays.panel = {
             main.state.prefs["mic"] = True
             await main.start_recording()
             result = main.state.status, main.state.error, main.state.error_count
+            self.assertFalse(main.snapshot()["mic_recorded"])  # on, but not in the recording
             await main.finish_recording()
             return result
 
@@ -5040,6 +5391,33 @@ gamescope.config.known_displays.panel = {
             self.assertEqual(asyncio.run(scenario()), ("recording", "mic_missing", 1))
         finally:
             main.default_source = original
+
+    def test_a_lost_microphone_is_no_longer_shown(self):
+        """Until the next recording, which has it again."""
+        async def source():
+            return "microphone"
+
+        async def scenario():
+            main.state = main.State()
+            main.state.prefs["mic"] = True
+            shown = [main.snapshot()["mic_recorded"]]
+            await main.start_recording()
+            shown.append(main.snapshot()["mic_recorded"])
+            await asyncio.sleep(1.5)  # something of it to save
+            main.state.mic.kill()
+            await asyncio.sleep(2.5)
+            shown.append(main.snapshot()["mic_recorded"])
+            self.assertEqual((main.state.status, main.state.error), ("recording", "mic_stopped"))
+            await main.finish_recording()
+            await main.start_recording()
+            shown.append(main.snapshot()["mic_recorded"])
+            self.assertFalse(main.state.mic_lost)
+            await main.finish_recording()
+            shown.append(main.snapshot()["mic_recorded"])
+            return shown
+
+        with unittest.mock.patch.object(main, "default_source", source):
+            self.assertEqual(asyncio.run(scenario()), [False, True, False, True, False])
 
     def test_lost_audio_is_reported(self):
         async def scenario():
@@ -5181,6 +5559,28 @@ gamescope.config.known_displays.panel = {
         self.assertEqual(capture_log.tail(), "first error\nlast error")
         self.assertEqual(capture_log.last_line(), "last error")
 
+    def test_process_log_of_a_video_with_sound(self):
+        """zerocopy.py's lines about the sound and the microphone it records too go to
+        their own logs: neither their start nor their error passes for the video's."""
+        async def scenario():
+            sound, mic = main.ProcessLog(), main.ProcessLog()
+            capture_log = main.ProcessLog({"sound": sound, "mic": mic})
+            process = await main.spawn(
+                ["sh", "-c", "printf '[info] sound: start: 100.250000\n[info] mic: start: 100.500000\n"
+                             "[info] Input #0, zerocopy: start: 101.000000\nframe=7\nprogress=continue\n"
+                             "[warning] mic: did not end in 3 s\n[error] sound: PulseAudio is gone\n"
+                             "[error] zerocopy: sound: not a part of it\n' >&2"], capture_log)
+            await process.wait()
+            await capture_log.drained()
+            return capture_log, sound, mic
+
+        video, sound, mic = asyncio.run(scenario())
+        self.assertEqual((video.start, sound.start, mic.start), (101.0, 100.25, 100.5))
+        self.assertEqual((video.frames, sound.frames), (7, None))
+        self.assertEqual((video.tail(), sound.tail(), mic.tail()),
+                         ("zerocopy: sound: not a part of it", "PulseAudio is gone", "did not end in 3 s"))
+        self.assertEqual((video.ended, sound.ended, mic.ended), (False, True, False))
+
     def test_failed_start_restores_composite(self):
         async def scenario():
             main.state = main.State()
@@ -5203,6 +5603,771 @@ def setUpModule():
 
 def tearDownModule():
     main.zerocopy_wanted = _zerocopy_wanted
+
+
+# zerocopy.py as the replay runs it: it says what that says, and writes the clip (argv 2)
+# where it is asked to. What it was started with and asked goes in its log (argv 1).
+FAKE_REPLAY = """
+import json, os, shutil, signal, sys, threading, time
+log, clip = sys.argv[1:3]
+def note(what):
+    with open(log, "a") as file:
+        file.write(json.dumps(what) + "\\n")
+def end(*_):
+    note("ended")
+    os._exit(0)
+signal.signal(signal.SIGINT, end)
+note(sys.argv[3:])
+print("[info] zerocopy: start: %.3f" % time.time(), file=sys.stderr)
+if os.path.exists(log + ".fails"):
+    sys.exit("[error] zerocopy: nothing on the screen")
+for line in sys.stdin:
+    asked = json.loads(line)
+    note(asked)
+    if "save" in asked:
+        time.sleep(0.2)
+        try:
+            for name in os.listdir(clip):
+                shutil.copy(os.path.join(clip, name), asked["save"])
+            print('[info] zerocopy: saved ' + json.dumps({"folder": asked["save"], "seconds": 1.0}), file=sys.stderr)
+        except OSError as error:
+            print('[warning] zerocopy: not saved ' + json.dumps({"folder": asked["save"], "error": str(error)}), file=sys.stderr)
+"""
+
+
+class ReplayChoices(unittest.TestCase):
+    """How much the replay takes, and where it is kept."""
+    GB = 10 ** 9
+
+    def setUp(self):
+        main.state = main.State()
+        main.state.prefs.update(quality="preset_ultra", audio_kbps=160)
+
+    def test_the_lengths(self):
+        self.assertEqual(main.REPLAY_SECONDS, (30, 60, 90, 120, 150, 180, 210, 240, 270, 300))
+
+    def test_what_it_takes(self):
+        prefs = main.state.prefs
+        for size, megabytes in (((1280, 800), (46, 91, 182, 456)), ((1920, 1080), (91, 181, 362, 906)),
+                                ((2560, 1440), (121, 241, 482, 1206))):
+            for seconds, expected in zip((30, 60, 120, 300), megabytes):
+                prefs["replay_seconds"] = seconds
+                self.assertEqual(round(main.replay_need(size) / 10 ** 6), expected, (size, seconds))
+        prefs.update(mic=True, replay_seconds=300)
+        self.assertEqual(main.replay_need((1280, 800)), 300 * (12000 + 320) * 125)
+
+    def test_how_each_place_suits(self):
+        mb, room, memory = 10 ** 6, 100 * self.GB, 4 * self.GB
+        for need, free, available, suits, place in (
+                (256 * mb, room, memory, ("good", "possible", "good"), "memory"),
+                (257 * mb, room, memory, ("caution", "good", "good"), "ssd"),
+                (512 * mb, room, memory, ("caution", "good", "good"), "ssd"),
+                (513 * mb, room, memory, ("bad", "good", "good"), "ssd"),
+                # Too little on the SSD: memory, whatever that is.
+                (100 * mb, 2199 * mb, memory, ("good", "bad", "good"), "memory"),
+                (100 * mb, 2200 * mb, memory, ("good", "possible", "good"), "memory"),
+                (300 * mb, 2 * self.GB, memory, ("caution", "bad", "caution"), "memory"),
+                (900 * mb, 2 * self.GB, memory, ("bad", "bad", "bad"), "memory"),
+                # Too little memory for others beside it.
+                (100 * mb, room, 1099 * mb, ("good", "possible", "good"), "ssd"),
+                (100 * mb, 0, 0, ("good", "bad", "good"), "memory")):
+            with self.subTest(need=need, free=free, available=available):
+                self.assertEqual(main.replay_places(need, free, available),
+                                 (dict(zip(("memory", "ssd", "auto"), suits)), place))
+
+    def test_the_choice_and_its_limits(self):
+        prefs = main.state.prefs
+        with unittest.mock.patch.multiple(main, memory_available=lambda: 4 * self.GB, external_display=lambda: False,
+                                          ssd_room=lambda: 50 * self.GB):
+            for store, seconds, place, limit in (("auto", 30, "memory", 512 * 10 ** 6), ("auto", 300, "ssd", 912 * 10 ** 6),
+                                                 ("memory", 300, "memory", 512 * 10 ** 6), ("ssd", 30, "ssd", 91.2 * 10 ** 6)):
+                prefs.update(replay_store=store, replay_seconds=seconds)
+                chosen = main.choose_keeping((1280, 800))
+                self.assertEqual((chosen["place"], chosen["bytes"], chosen["seconds"]), (place, limit, seconds))
+                view = main.replay_view()
+                self.assertEqual((view["bytes"], view["size"]), (main.replay_need((1280, 800)), [1280, 800]))
+            prefs.update(replay_seconds=300)
+            view = main.replay_view()
+            self.assertEqual((view["memory_seconds"], view["ssd_room"], view["ssd_hour"]),
+                             (300, 2912 * 10 ** 6, 5472 * 10 ** 6))
+            main.state.screen = (1920, 1080)
+            self.assertEqual(main.replay_view()["memory_seconds"], 169)
+            # The recording's size, not the screen's.
+            prefs["max_height"] = 720
+            self.assertEqual(main.replay_view()["size"], [1280, 720])
+        with unittest.mock.patch.multiple(main, memory_available=lambda: 4 * self.GB, external_display=lambda: False,
+                                          ssd_room=lambda: self.GB):
+            prefs.update(replay_store="ssd", max_height=0)
+            with self.assertRaises(RuntimeError) as refused:
+                main.choose_keeping((1280, 800))
+            self.assertEqual(main.log_reason(str(refused.exception))["code"], "space")
+            prefs["replay_store"] = "auto"
+            self.assertEqual(main.choose_keeping((1280, 800))["place"], "memory")
+
+    def test_memory_available(self):
+        self.assertGreater(main.memory_available(), 10 ** 8)
+
+    def test_prefs(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                unittest.mock.patch.object(main, "PREFS_FILE", os.path.join(folder, "prefs.json")):
+            async def scenario():
+                plugin = main.Plugin()
+                main.state = main.State()
+                self.assertEqual(main.state.prefs["replay_shortcut_buttons"], ["steam", "r5"])
+                with unittest.mock.patch.object(main, "watch_buttons_if_wanted") as watch:
+                    await plugin.set_replay_seconds(120)
+                    await plugin.set_replay_seconds(45)
+                    await plugin.set_replay_store("ssd")
+                    await plugin.set_replay_store("tape")
+                    await plugin.set_replay_shortcut(True)
+                    watch.assert_called_once()
+                # Neither shortcut takes the other's buttons.
+                await plugin.set_replay_shortcut_buttons(["menu", "steam"])
+                self.assertEqual(main.state.prefs["replay_shortcut_buttons"], ["steam", "r5"])
+                await plugin.set_shortcut_buttons(["r5", "steam"])
+                self.assertEqual(main.state.prefs["shortcut_buttons"], ["steam", "menu"])
+                await plugin.set_replay_shortcut_buttons(["qam", "l4"])
+                main.state = main.State()
+                main.load_prefs()
+                prefs = main.state.prefs
+                self.assertEqual([prefs[name] for name in ("replay_seconds", "replay_store", "replay_shortcut",
+                                                           "replay_shortcut_buttons")], [120, "ssd", True, ["qam", "l4"]])
+                # The recording shortcut chosen before there was another has STEAM + R5.
+                main.write_user_file(main.PREFS_FILE, json.dumps({"shortcut_buttons": ["steam", "r5"]}))
+                main.state = main.State()
+                main.load_prefs()
+                self.assertEqual(main.state.prefs["shortcut_buttons"], ["steam", "r5"])
+                self.assertEqual(main.state.prefs["replay_shortcut_buttons"], ["steam", "l5"])
+                # On, it is as the plugin loads again.
+                self.assertFalse(main.state.prefs["replay"])
+                with unittest.mock.patch.object(main, "set_replay") as wanted:
+                    for enabled in (True, False, True):
+                        await plugin.set_replay(enabled)
+                        wanted.assert_called_with(enabled)
+                        main.state = main.State()
+                        main.load_prefs()
+                        self.assertIs(main.state.prefs["replay"], enabled)
+            asyncio.run(scenario())
+
+
+class ReplayRuns(unittest.TestCase):
+    """The replay through keep_replay, with FAKE_REPLAY for zerocopy.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.clip = os.path.join(temp.name, "clip")
+        os.mkdir(cls.clip)
+        subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", "testsrc2=s=320x200:r=60:d=1", "-f", "lavfi", "-i",
+                                             "sine=d=1", "-map", "0", "-c:v", "libx264", os.path.join(cls.clip, "video.mkv"),
+                                             "-map", "1", "-c:a", "aac", os.path.join(cls.clip, "audio.mka")], check=True)
+        with open(os.path.join(cls.clip, "starts.json"), "w") as file:
+            json.dump({"video": 1000.0, "audio": 1000.0}, file)
+
+    def setUp(self):
+        Lifecycle.setUp(self)
+        self.addCleanup(Lifecycle.tearDown, self)
+        # Another file system than the save folder's, as an SSD is than a card.
+        replay = tempfile.TemporaryDirectory(dir="/dev/shm")
+        self.addCleanup(replay.cleanup)
+        self.asked_file = os.path.join(self.temp.name, "asked")
+
+        async def nothing():
+            return ""
+
+        def command(output, width, height, kbps, fps, render_node):
+            return [sys.executable, "-c", FAKE_REPLAY, self.asked_file, self.clip, output, f"{width}x{height}", str(kbps)]
+        for patched in (
+                unittest.mock.patch.multiple(
+                    main, REPLAY_DIR=replay.name, REPLAY_FOLDERS={"memory": "/dev/shm", "ssd": replay.name},
+                    REPLAY_SETTLE_SEC=0.1, REPLAY_SCREEN_SEC=0.1, REPLAY_WAKE_SEC=0.1, REPLAY_RETRY_SEC=0.1,
+                    START_CHECK_SEC=0.3, zerocopy_wanted=lambda: True, _zerocopy_ok=True, _zerocopy_sound_ok=True, default_sink=nothing,
+                    default_source=nothing, zerocopy_pw_cmd=command, external_display=lambda: False,
+                    ssd_room=lambda: 10 ** 11, memory_available=lambda: 4 * 10 ** 9,
+                    game_mode_steam=lambda: os.pidfd_open(os.getpid()), PREFS_FILE=os.path.join(self.temp.name, "prefs.json"),
+                    GAME_GONE_SEC=0.3, BUTTON_RETRY_SEC=0.1, ensure_thumbnail=None),
+                # Prints what xprop would of the apps in a file, one that is running here.
+                unittest.mock.patch.dict(os.environ, {"PATH": self.fake_xprop() + ":" + os.environ["PATH"]}),
+                unittest.mock.patch.object(main, "clean_env", lambda: dict(os.environ))):
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def fake_xprop(self):
+        folder = tempfile.mkdtemp(dir=self.temp.name)
+        self.apps_file = os.path.join(folder, "apps")
+        self.apps("769, 1091500")
+        with open(os.path.join(folder, "xprop"), "w") as file:
+            file.write(f"""#!{sys.executable}
+import sys, time
+assert sys.argv[1:] == ["-root", "-spy", "GAMESCOPE_FOCUSABLE_APPS"], sys.argv
+last = None
+while True:
+    apps = open({self.apps_file!r}).read()
+    if apps == "end":
+        break
+    if apps != last:
+        print("GAMESCOPE_FOCUSABLE_APPS" + ("(CARDINAL) = " + apps if apps else ":  not found."), flush=True)
+    last = apps
+    time.sleep(0.02)
+""")
+        os.chmod(os.path.join(folder, "xprop"), 0o755)
+        return folder
+
+    def apps(self, apps):
+        with open(self.apps_file + ".new", "w") as file:
+            file.write(apps)
+        os.replace(self.apps_file + ".new", self.apps_file)
+
+    def asked(self):
+        """What the captures were started with and asked, and their ends."""
+        with open(self.asked_file) as file:
+            return [json.loads(line) for line in file]
+
+    def starts(self):
+        return [entry for entry in self.asked() if isinstance(entry, list)]
+
+    async def until(self, check, seconds=10):
+        for _ in range(int(seconds / 0.02)):
+            if check():
+                return
+            await asyncio.sleep(0.02)
+        self.fail(f"{main.replay_state()} {main.state.status} {main.state.error} {main.state.error_detail}")
+
+    def run_replay(self, scenario, **prefs):
+        async def whole():
+            main.state = main.State()
+            main.state.prefs.update(method="pw", **prefs)
+            main.set_replay(True)
+            try:
+                await scenario()
+            finally:
+                await main.stop_replay()
+            self.assertIsNone(main.state.keeping)
+            self.assertIsNone(main.state.video)
+        asyncio.run(whole())
+
+    def on(self):
+        return main.replay_state() == "on"
+
+    def recordings(self):
+        return sorted(name for name in os.listdir(self.temp.name) if name.startswith("Recording_"))
+
+    def test_clips_are_saved_while_it_goes_on(self):
+        async def scenario():
+            self.assertEqual(main.replay_state(), "waiting")
+            await self.until(lambda: main.replay_state() == "starting")
+            self.assertFalse(main.save_replay())  # nothing is kept yet
+            await self.until(self.on)
+            self.assertEqual((main.state.status, main.is_capturing()), ("idle", False))
+            self.assertTrue(main.save_replay())
+            self.assertFalse(main.save_replay())  # pressed twice
+            self.assertTrue(main.watch_state()["replay_saving"])
+            self.assertEqual(await main.remove_drive("sda"), "recording")
+            with unittest.mock.patch.object(main.time, "strftime", lambda *_: "20300101-000000"):
+                self.assertFalse(main.save_replay())  # twice as well, though over a clock's second
+                main.state.replay_pressed -= main.REPLAY_APART_SEC
+                self.assertTrue(main.save_replay())
+                main.state.replay_pressed -= main.REPLAY_APART_SEC
+            with unittest.mock.patch.object(main.time, "strftime", lambda *_: "20300101-000001"):
+                self.assertFalse(main.save_replay())  # one after it, no third
+            # Both are asked for at once, so that the second is of when it was.
+            await self.until(lambda: len(self.asked()) == 3, 1)
+            await self.until(lambda: not main.state.replay_saves)
+            self.assertTrue(self.on())
+            self.assertEqual((main.state.finished, main.state.error), (2, ""), main.state.error_detail)
+            self.assertEqual(main.state.last_file, os.path.join(self.temp.name, "Recording_20300101-000000_pw_replay.mp4"))
+        with RootWatch(self.temp.name) as watch:
+            self.run_replay(scenario)
+        self.assertEqual(watch.writes, [])
+        self.assertEqual(watch.root_commands, [])
+        names = self.recordings()
+        self.assertEqual(len(names), 2)
+        for name in names:
+            self.assertRegex(name, r"^Recording_\d{8}-\d{6}_pw_replay\.mp4$")
+            self.assertRegex(name, main.RECORDING_NAME_RE)
+            streams = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0",
+                                      os.path.join(self.temp.name, name)], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(streams.split(), ["h264", "aac"])
+        self.assertEqual(os.listdir(main.REPLAY_DIR), [])  # nothing is left of them
+        self.assertEqual([name for name in os.listdir(self.temp.name) if name.endswith(".part")], [])
+        start = self.starts()[0]
+        self.assertEqual(start[0], "video.mkv")
+        self.assertEqual(start[-4:], ["--replay", "30", str(512 * 10 ** 6), "/dev/shm"])
+
+    def test_it_stands_back_for_a_recording(self):
+        async def scenario():
+            await self.until(self.on)
+            main.save_replay()
+            await main.start_recording("kms")
+            self.assertEqual((main.state.status, main.replay_state()), ("recording", "paused"), main.state.error_detail)
+            self.assertIsNone(main.state.keeping)
+            self.assertFalse(main.save_replay())
+            await asyncio.sleep(1.5)
+            self.assertEqual(len(self.starts()), 1)
+            # What was asked for before it is saved all the same.
+            await self.until(lambda: not main.state.replay_saves)
+            await main.finish_recording()
+            self.assertEqual((main.state.finished, main.state.error), (2, ""), main.state.error_detail)
+            await self.until(self.on)
+        with unittest.mock.patch.object(main, "_zerocopy_ok", False), \
+                unittest.mock.patch.object(main, "zerocopy_supported", self.supported_for_pipewire):
+            self.run_replay(scenario)
+        self.assertEqual(len(self.starts()), 2)
+        self.assertEqual(self.asked()[-1], "ended")
+        self.assertEqual([name.split("_", 2)[2] for name in self.recordings()], ["pw_replay.mp4", "kms.mp4"])
+
+    async def supported_for_pipewire(self):
+        return bool(main.state.keeping)
+
+    def test_a_comparison_goes_first(self):
+        async def scenario():
+            await self.until(self.on)
+            main.state.compare_step = "pw"
+            async with main.state.lock:
+                await main.end_replay()
+            self.assertEqual(main.replay_state(), "paused")
+            await asyncio.sleep(1.3)
+            self.assertEqual(len(self.starts()), 1)
+            main.state.compare_step = ""
+            await self.until(self.on)
+        self.run_replay(scenario)
+
+    def test_it_is_tried_again_once(self):
+        async def scenario():
+            await self.until(self.on)
+            main.state.video.kill()
+            await self.until(lambda: len(self.starts()) == 2 and self.on())
+            self.assertEqual(main.state.error, "")
+            open(self.asked_file + ".fails", "w").close()
+            main.state.video.kill()
+            await self.until(lambda: not main.state.replay_wanted)
+            self.assertEqual(main.state.error, "replay_stopped")
+            # Nor is it on again as the plugin loads.
+            with open(main.PREFS_FILE) as file:
+                self.assertFalse(json.load(file)["replay"])
+            await self.until(main.state.replay_task.done)
+            self.assertEqual(main.replay_state(), "off")
+        self.run_replay(scenario)
+
+    def test_one_that_cannot_start_is_turned_off(self):
+        open(self.asked_file + ".fails", "w").close()
+
+        async def scenario():
+            await self.until(main.state.replay_task.done)
+            self.assertEqual((main.replay_state(), main.state.error), ("off", "replay_stopped"))
+            self.assertIn("nothing on the screen", main.state.error_detail)
+        self.run_replay(scenario)
+        self.assertEqual(len(self.starts()), 2)
+
+    def test_not_through_ffmpeg(self):
+        """Where only ffmpeg could record, it is turned off and nothing is started."""
+        async def scenario():
+            await self.until(main.state.replay_task.done)
+            self.assertEqual((main.replay_state(), main.state.error), ("off", "replay_stopped"))
+        for lacking in ("_zerocopy_ok", "_zerocopy_sound_ok"):
+            with self.subTest(lacking), unittest.mock.patch.object(main, lacking, False), \
+                    unittest.mock.patch.object(main, "spawn", side_effect=RuntimeError("started")) as spawn:
+                self.run_replay(scenario)
+                spawn.assert_not_called()
+
+    def test_a_change_of_the_settings_begins_it_anew(self):
+        async def scenario():
+            await self.until(self.on)
+            main.state.prefs["replay_seconds"] = 120
+            await self.until(lambda: len(self.starts()) == 2 and self.on())
+            main.state.prefs["sounds"] = {}  # not one of its
+            main.state.prefs["mic_mode"] = "separate"
+            await asyncio.sleep(1.5)
+            self.assertEqual(main.state.error, "")
+        self.run_replay(scenario)
+        self.assertEqual([start[-3] for start in self.starts()], ["30", "120"])
+
+    def test_the_microphone_is_turned_on_and_off_in_it(self):
+        """What is kept stays, and the next one begins as it was left."""
+        plugin, devices = main.Plugin(), []
+
+        async def source():
+            return devices[0] if devices else ""
+
+        async def scenario():
+            await self.until(lambda: main.state.lock.locked())
+            devices.append("mic")
+            # Asked for while it starts: turned on once it has.
+            self.assertEqual(main.replay_state(), "starting")
+            self.assertTrue((await plugin.set_mic(True))["prefs"]["mic"])
+            self.assertTrue(self.on())
+            self.assertTrue(main.snapshot()["mic_switchable"])
+            self.assertFalse((await plugin.set_mic(False))["prefs"]["mic"])
+            devices.clear()
+            self.assertFalse((await plugin.set_mic(True))["prefs"]["mic"])
+            self.assertEqual(main.state.error, "mic_missing")
+            main.state.error = ""
+            devices.append("other")
+            self.assertTrue((await plugin.set_mic(True))["prefs"]["mic"])
+            await asyncio.sleep(1.5)
+            self.assertEqual(len(self.starts()), 1)
+            main.state.prefs["replay_seconds"] = 120
+            await self.until(lambda: len(self.starts()) == 2 and self.on())
+            self.assertEqual(main.state.error, "")
+        with unittest.mock.patch.object(main, "default_source", source):
+            self.run_replay(scenario)
+        self.assertEqual([entry["mic"] for entry in self.asked() if isinstance(entry, dict)],
+                         [["mic", "mic.mka"], None, ["other", "mic.mka"]])
+        first, second = self.starts()
+        self.assertNotIn("--mic", first)
+        self.assertEqual(second[second.index("--mic") + 1:][:2], ["other", "mic.mka"])
+
+    def test_a_sleep_begins_it_anew(self):
+        async def scenario():
+            await self.until(self.on)
+            main.state.slept_before -= 60
+            self.assertFalse(main.save_replay())
+            await self.until(lambda: len(self.starts()) == 2 and self.on())
+            self.assertEqual(main.state.error, "")
+        self.run_replay(scenario)
+
+    def test_another_screens_size_begins_it_anew(self):
+        sizes = [(1280, 800)]
+
+        async def size():
+            return sizes[-1]
+
+        async def scenario():
+            await self.until(self.on)
+            with unittest.mock.patch.object(main, "external_display", lambda: True):
+                await asyncio.sleep(1.5)
+                self.assertEqual(len(self.starts()), 1)  # another one of the same size
+            sizes.append((1920, 1080))
+            await self.until(lambda: len(self.starts()) == 2 and self.on())
+        with unittest.mock.patch.object(main, "display_size", size):
+            self.run_replay(scenario)
+        self.assertEqual([start[1] for start in self.starts()], ["1280x800", "1920x1080"])
+
+    def test_little_memory_moves_it_to_the_ssd(self):
+        async def scenario():
+            await self.until(self.on)
+            with unittest.mock.patch.object(main, "memory_available", lambda: 10 ** 9 - 1):
+                await asyncio.sleep(2.5)
+            self.assertTrue(self.on())
+        for store, asked in (("auto", 1), ("memory", 0)):
+            with self.subTest(store):
+                self.run_replay(scenario, replay_store=store)
+                moves = [entry for entry in self.asked() if isinstance(entry, dict)]
+                self.assertEqual(moves, [{"keep": main.REPLAY_DIR, "bytes": 2 * main.replay_need((1280, 800))}] * asked)
+                self.assertEqual(len(self.starts()), 1)
+                os.remove(self.asked_file)
+
+    def test_a_clip_waits_for_the_save_folder(self):
+        folder = os.path.join(self.temp.name, "card", "clips")
+        os.makedirs(folder)
+
+        async def not_there(_):
+            return False
+
+        async def scenario():
+            await self.until(self.on)
+            os.rename(folder, folder + "-out")
+            main.save_replay()
+            await self.until(lambda: not main.state.replay_saves)
+            self.assertEqual((main.state.error, main.state.finished, main.state.output_present), ("replay_waits", 0, False))
+            waiting = main.leftover_captures()
+            self.assertEqual([entry["status"] for entry in waiting], ["waiting"])
+            self.assertTrue(waiting[0]["name"].endswith("_replay_recovered.mp4"))
+            await main.recover_leftovers()  # not before it is back
+            self.assertEqual((main.state.finished, main.state.error, main.state.recover_failed), (0, "replay_waits", set()))
+            os.rename(folder + "-out", folder)
+            main.notice_save_folder_back()
+            await self.until(lambda: main.state.finished == 1)
+            self.assertTrue(self.on())
+            self.assertEqual(main.leftover_captures(), [])
+        with unittest.mock.patch.multiple(main, mount_save_folder=not_there, MEDIA_ROOTS=(self.temp.name + "/card",)):
+            self.run_replay(scenario, output_dir=folder)
+        names = os.listdir(folder)
+        self.assertEqual(len(names), 1)
+        self.assertRegex(names[0], r"^Recording_\d{8}-\d{6}_replay_recovered\.mp4$")
+        self.assertEqual(os.listdir(main.REPLAY_DIR), [])
+
+    def test_a_clip_that_cannot_be_saved(self):
+        """Not captured: told, nothing left. Captured, and not saved: kept to be recovered."""
+        async def scenario():
+            await self.until(self.on)
+            with unittest.mock.patch.object(self, "clip", None):
+                main.save_replay()
+                await asyncio.sleep(0)
+            await self.until(lambda: not main.state.replay_saves)
+            self.assertEqual(main.state.finished, 1)
+
+            async def failing(command, timeout, name):
+                if name == "dd":
+                    open(next(part[3:] for part in command if part.startswith("of=")), "w").close()
+                    raise RuntimeError("dd: No space left on device")
+                await saving(command, timeout, name)
+            saving = main.save_step
+            with unittest.mock.patch.object(main, "save_step", failing), \
+                    unittest.mock.patch.object(main.time, "strftime", lambda *_: "20300101-000000"):
+                main.state.replay_pressed = 0.0
+                main.save_replay()
+                await self.until(lambda: not main.state.replay_saves)
+            self.assertEqual(main.state.error, "replay_not_saved")
+            self.assertEqual([entry["status"] for entry in main.leftover_captures()], ["recovering"])
+            left = os.path.join(main.REPLAY_DIR, ".rec-20300101-000000_replay")
+            self.assertEqual(sorted(os.listdir(left)), ["audio.mka", "starts.json", "video.mkv"])
+            self.assertEqual([name for name in os.listdir(self.temp.name) if ".part" in name], [])
+            # One that could not be recovered either can be deleted from the list.
+            main.state.recover_failed.add(left)
+            self.assertTrue(main.delete_leftover(os.path.basename(left)))
+            self.assertFalse(os.path.exists(left))
+            shutil.rmtree(self.clip + "-away", ignore_errors=True)
+            os.rename(self.clip, self.clip + "-away")
+            try:
+                main.state.replay_pressed = 0.0
+                main.save_replay()
+                await self.until(lambda: not main.state.replay_saves)
+            finally:
+                os.rename(self.clip + "-away", self.clip)
+            self.assertIn("No such file", main.state.error_detail)
+            self.assertEqual(os.listdir(main.REPLAY_DIR), [])
+            self.assertTrue(self.on())
+        self.run_replay(scenario)
+
+    def test_only_while_a_game_runs(self):
+        async def scenario():
+            await asyncio.sleep(0.5)
+            self.assertEqual((main.replay_state(), main.state.keeping), ("waiting", None))
+            self.assertFalse(main.save_replay())
+            self.apps("769, 1091500")
+            await self.until(self.on)
+            # The launcher goes and its game comes: what is kept stays.
+            self.apps("769")
+            await asyncio.sleep(0.15)
+            self.apps("769, 413150")
+            await asyncio.sleep(0.5)
+            self.assertTrue(self.on())
+            self.assertEqual(len(self.starts()), 1)
+            # What was asked for is saved, though the game goes.
+            main.save_replay()
+            self.apps("769")
+            await self.until(lambda: main.replay_state() == "waiting")
+            await self.until(lambda: not main.state.replay_saves)
+            self.assertEqual((main.state.finished, main.state.error), (1, ""), main.state.error_detail)
+            self.assertEqual(self.asked()[-1], "ended")
+            # What the frontend's sound and toast go by; the one refused above does not count.
+            told = main.watch_state()
+            self.assertEqual([told[key] for key in ("replay_requests", "replays_saved", "replay_saving")], [1, 1, False])
+            self.assertEqual([main.snapshot()[key] for key in ("replay_requests", "replays_saved")], [1, 1])
+            self.apps("2520, 769")
+            await self.until(self.on)
+            self.assertEqual(len(self.starts()), 2)
+            self.assertTrue(main.state.replay_wanted)
+        for none in ("769", "0", ""):
+            with self.subTest(none):
+                self.apps(none)
+                if os.path.exists(self.asked_file):
+                    os.remove(self.asked_file)
+                self.run_replay(scenario)
+
+    def test_a_game_that_ends_while_recording(self):
+        """The recording goes on; the replay waits for the next game."""
+        async def scenario():
+            await self.until(self.on)
+            await main.start_recording("kms")
+            self.assertEqual((main.state.status, main.replay_state()), ("recording", "paused"), main.state.error_detail)
+            self.apps("769")
+            await self.until(lambda: main.replay_state() == "waiting")
+            self.assertEqual(main.state.status, "recording")
+            await main.finish_recording()
+            await asyncio.sleep(1.2)
+            self.assertEqual((main.replay_state(), len(self.starts())), ("waiting", 1))
+        with unittest.mock.patch.object(main, "_zerocopy_ok", False), \
+                unittest.mock.patch.object(main, "zerocopy_supported", self.supported_for_pipewire):
+            self.run_replay(scenario)
+
+    def test_the_list_of_apps_is_read_again(self):
+        """xprop ended by itself: what it said does not stay, and it is asked again."""
+        async def scenario():
+            await self.until(self.on)
+            self.apps("end")
+            await self.until(lambda: main.replay_state() == "waiting")
+            self.apps("769, 1091500")
+            await self.until(self.on)
+        self.run_replay(scenario)
+
+    def test_it_waits_for_steam(self):
+        """It ends with Steam, as for another mode, and goes on once Steam is back."""
+        steams = [subprocess.Popen(["sleep", "60"])]
+
+        def steam():
+            return os.pidfd_open(steams[-1].pid) if steams[-1] else None
+
+        async def scenario():
+            await self.until(self.on)
+            steams.append(None)
+            steams[0].kill()
+            await self.until(lambda: main.replay_state() == "waiting")
+            await self.until(lambda: self.asked()[-1] == "ended")
+            await asyncio.sleep(0.4)
+            self.assertEqual((main.replay_state(), main.state.error, len(self.starts())), ("waiting", "", 1))
+            steams.append(subprocess.Popen(["sleep", "60"]))
+            await main.Plugin().get_state()  # what the frontend asks first
+            await self.until(self.on)
+        with unittest.mock.patch.object(main, "game_mode_steam", steam):
+            try:
+                self.run_replay(scenario)
+            finally:
+                for process in filter(None, steams):
+                    process.kill()
+                    process.wait()
+
+    def test_nothing_is_left_running(self):
+        """Turned off, xprop goes too."""
+        async def scenario():
+            await self.until(self.on)
+            main.set_replay(False)
+            await self.until(main.state.replay_task.done)
+            self.assertFalse(main.state.game)
+            left = subprocess.run(["pgrep", "-f", os.path.dirname(self.apps_file)], capture_output=True, text=True).stdout
+            self.assertEqual(left, "")
+        self.run_replay(scenario)
+
+    def test_off_and_on_again_at_once(self):
+        async def scenario():
+            await self.until(self.on)
+            main.set_replay(False)
+            self.assertEqual(main.replay_state(), "off")
+            main.set_replay(True)
+            await self.until(self.on)
+            main.set_replay(False)
+            await self.until(main.state.replay_task.done)
+            main.set_replay(True)
+            await self.until(lambda: len(self.starts()) >= 2 and self.on())
+        self.run_replay(scenario)
+
+    def test_the_plugins_end_saves_what_was_asked_for(self):
+        async def scenario():
+            await self.until(self.on)
+            main.save_replay()
+            await main.Plugin()._unload()
+            self.assertEqual((main.state.finished, main.replay_state()), (1, "off"))
+        self.run_replay(scenario)
+        self.assertEqual(len(self.recordings()), 1)
+
+    def test_the_plugins_end_does_not_keep_a_recording_waiting_for_a_clip(self):
+        """Decky gives the plugin 5 s: a clip on a slow drive can be saved later, but the
+        screen is to be put back."""
+        async def scenario():
+            main.state = main.State()
+            order = []
+
+            async def saving():
+                await asyncio.sleep(0.2)
+                order.append("clip")
+
+            async def finish(error=""):
+                order.append("recording")
+            main.state.replay_saves["a"] = asyncio.create_task(saving())
+            with unittest.mock.patch.object(main, "finish_recording", finish):
+                await main.Plugin()._unload()
+            self.assertEqual(order, ["recording", "clip"])
+        asyncio.run(scenario())
+
+    def test_on_again_while_it_ends(self):
+        async def scenario():
+            ending = asyncio.Event()
+
+            async def games():
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    ending.set()
+                    await asyncio.sleep(0.05)
+            main.state = main.State()
+            with unittest.mock.patch.object(main, "watch_games", games):
+                main.set_replay(True)
+                await asyncio.sleep(0.01)
+                main.set_replay(False)
+                await ending.wait()
+                main.set_replay(True)
+                await asyncio.sleep(0.1)
+                self.assertFalse(main.state.replay_task.done())
+                main.set_replay(False)
+                await asyncio.sleep(0.1)
+                self.assertTrue(main.state.replay_task.done())
+        asyncio.run(scenario())
+
+    def test_the_screens_colors_are_not_changed_throughout(self):
+        """"always" is "auto" for the replay, which may go on for hours; and the note under the
+        setting is not picked from what it has set."""
+        written = []
+
+        async def write(name, value):
+            written.append((name, value))
+
+        async def capture(method, work_dir, *_args, **_kwargs):
+            return await asyncio.create_subprocess_exec("sleep", "60", stdin=asyncio.subprocess.PIPE), None, None, None, None
+
+        async def scenario():
+            main.state = main.State()
+            main.state.prefs.update(original_colors="always")
+            main.state.replay_wanted = main.state.game = True
+            main.state.capture_log = main.ProcessLog()
+            self.assertIsNone(await main.start_replay())
+            self.assertEqual(main.state.method, "kms")
+            self.assertEqual((written, self.composite), ([], []))
+            main.state.composite_colors.want(True)
+            await main.state.composite_colors.task
+            self.assertEqual(written, [("prop", "1")])
+            main.state.original_note = "before"
+            await main.refresh_original_note()
+            self.assertEqual(main.state.original_note, "before")
+            main.state.capture_log = main.ProcessLog()
+            async with main.state.lock:
+                await main.end_replay()
+            self.assertEqual(written, [("prop", "1"), ("prop", "0")])
+            self.assertEqual(self.composite, [False])
+        with unittest.mock.patch.multiple(main, write_root_prop=write, start_capture=capture,
+                                          original_color_props=lambda output_hdr=False: {"prop": "1"}):
+            asyncio.run(scenario())
+
+    def test_the_shortcut_saves_it(self):
+        """Each shortcut does its own, held from the press until its buttons are up."""
+        def report(*names):
+            bits = sum(1 << main.BUTTONS[name] for name in names)
+            return bytes((1, 0, 9, 60)) + bytes(4) + bits.to_bytes(8, "little") + bytes(48)
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        ours.setblocking(False)
+        pressed = []
+
+        async def note(name="record"):
+            pressed.append(name)
+
+        async def press(*names, let_go=True):
+            for held in ((), names[:1], names) + ((names[:1], ()) if let_go else ()):
+                theirs.send(report(*held))
+            await asyncio.sleep(0.2)
+
+        async def scenario():
+            main.state = main.State()
+            main.state.prefs.update(replay_shortcut=True)
+            main.watch_buttons_if_wanted()
+            await press("steam", "menu")  # the recording's is off
+            await press("steam", "r5")
+            self.assertEqual(pressed, ["replay"])
+            main.state.prefs["shortcut"] = True
+            await press("steam", "menu")
+            await press("steam", "r5", let_go=False)
+            self.assertEqual(pressed, ["replay", "record", "replay"])
+            self.assertTrue(main.state.shortcut_held)
+            await press()
+            self.assertFalse(main.state.shortcut_held)
+            await main.stop_watching_buttons()
+        with unittest.mock.patch.multiple(main, open_buttons=lambda: os.dup(ours.fileno()), shortcut_pressed=note):
+            asyncio.run(scenario())
+        with unittest.mock.patch.object(main, "save_replay") as save:
+            asyncio.run(main.shortcut_pressed("replay"))
+            save.assert_called_once_with()
 
 
 if __name__ == "__main__":

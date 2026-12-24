@@ -3,18 +3,19 @@
 import { ButtonItem, DropdownItem, Field, Focusable, Navigation, PanelSection, PanelSectionRow, SliderField, ToggleField, findSP } from "@decky/ui";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { openFilePicker } from "@decky/api";
-import { clearError, getState, remountSaveFolder, retryRgb10, setCustomMbps, setFps, setMaxHeight, setHdrPaperWhite, setHdrPeak, setOriginalColors, setMethod, setAudioCodec, setAudioKbps, setMic, setMicMode, setMicMono, setCloseOnStart, setShortcut, setSounds, setSavedToast, setTools, setOutputDir, setQuality, startComparison, startRecording, stopRecording } from "./backend";
+import { clearError, getState, remountSaveFolder, retryRgb10, setCustomMbps, setFps, setMaxHeight, setHdrPaperWhite, setHdrPeak, setOriginalColors, setMethod, setAudioCodec, setAudioKbps, setMic, setMicMode, setMicMono, setCloseOnStart, setShortcut, setSound, setSavedToast, setReplay, setReplaySeconds, setReplayShortcut, setReplayStore, setTools, setOutputDir, setQuality, startComparison, startRecording, stopRecording } from "./backend";
 import { MENU_RETURN_MS, MENU_SLOT, RECORD_GUARD_MS, ScrollGroup, ScrollPanel, Slot, TopGroup, findScroller, focusOnceShown, forgetMenu, menuOpenId, menuOpenedAt, menuScrollTop, notePanelShown, panelShownAt, panelTop, pinnedTopStyle, resetPanelScroll, restartMenuReturn, slotElements } from "./focus";
 import { openLog } from "./log-view";
-import { basename, cardFold, formatTime, mbps, pageRoom, recordingLabel, sizeLabel, tabsFold, transferLine, withPendingPrefs } from "./pure";
+import { basename, cardFold, formatTime, mbps, pageRoom, sizeLabel, tabsFold, transferLine, withPendingPrefs } from "./pure";
 import { openRemoveDrive, pickFolder } from "./player";
 import { openLastRecording, openRecordings } from "./recordings";
+import { ReplaySaveButton, StoreNote, StoreSlider } from "./replay";
 import { openShortcut, shortcutGlyphs } from "./shortcut";
-import { CARD, Chevron, ERROR_COLOR, LineIcon, NOTE, RECORDING_COLOR, SOLID, WARN_COLOR, glyphText, h, shutter, t } from "./shared";
+import { CARD, Chevron, DottedIcon, ERROR_COLOR, LineIcon, NOTE, RECORDING_COLOR, SOLID, WARN_COLOR, glyphText, h, recordingName, replayLength, shutter, t } from "./shared";
 import { openHdrSettings, playRecordingSound, steamHdrEnabled, takeSteamFocus } from "./steam-internals";
-import { TAB_FOLD_PX, TAB_GAP_FOLD_PX, TabPage, TabRow, foldTabs, shownTabs, useTab } from "./tabs";
+import { TAB_FOLD_PX, TAB_GAP_FOLD_PX, TabPage, TabRow, foldTabs, useTab } from "./tabs";
 import { showTestPattern } from "./test-pattern";
-import { cachedState, notifyCapturing, rememberState, watchRecording } from "./watch";
+import { askReplay, busy, cachedState, notifyHeader, rememberState, watchRecording } from "./watch";
 
 // A slider moves at once; the backend hears the value once it stops moving.
 // Until the backend has stored it, states from polls (or from saving an earlier
@@ -24,7 +25,7 @@ const SLIDER_SAVE_MS = 300;
 const sliderTimers: Record<string, any> = {};
 const pendingPrefs: Record<string, any> = {};
 
-function saveSlider(key: string, save: (value: number) => Promise<any>, value: number, current: any, setS: (state: any) => void) {
+function saveSlider(key: string, save: (value: any) => Promise<any>, value: number | string, current: any, setS: (state: any) => void) {
     pendingPrefs[key] = value;
     setS(current);
     clearTimeout(sliderTimers[key]);
@@ -51,10 +52,12 @@ const DISABLED_NOTE_COLOR = "rgb(103, 112, 123)";
 // when the folder is on a card or USB drive (the state's output_removable).
 const DRIVE_ERRORS = ["drive_removed", "output_missing", "remount_failed"];
 
-function OptionNote({ divider, disabled, children }: any) {
+// first: at the top of a tab, as far from the tabs, 4 px over the page, as from its line.
+function OptionNote({ divider, disabled, first, children }: any) {
     return h("div", { style: {
         ...NOTE,
         ...(disabled ? { color: DISABLED_NOTE_COLOR } : {}),
+        ...(first ? { paddingTop: "8px" } : {}),
         ...(divider ? { paddingBottom: "12px", borderBottom: "1px solid rgba(255, 255, 255, 0.12)" } : {}),
     } }, children);
 }
@@ -70,12 +73,18 @@ const BUTTON_ICONS: Record<string, any[]> = {
     folder: [["path", { d: "M21.5 10V9a2 2 0 0 0-2-2h-8.2L9.1 4H4.5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2H10" }],
         ["path", { d: "M13.2 21l.7-3.1 5.6-5.6a1.7 1.7 0 0 1 2.4 2.4l-5.6 5.6z" }]],
     eject: [["path", { d: "M12 4.5l7.5 9h-15z" }], ["path", { d: "M4.5 18.5h15" }]],
+    tools: [["path", { d: "M20.5 7.5a5.2 5.2 0 0 1-6.8 5.9L7 20.1a2.2 2.2 0 0 1-3.1-3.1l6.7-6.7a5.2 5.2 0 0 1 5.9-6.8l-2.9 2.9.6 3.4 3.4.6z" }]],
+    mic: [["rect", { x: 8.5, y: 2.5, width: 7, height: 12, rx: 3.5 }], ["path", { d: "M5 11.5a7 7 0 0 0 14 0M12 18.5v3M8.5 21.5h7" }]],
+    lock: [["rect", { x: 4.5, y: 10.5, width: 15, height: 11, rx: 2 }], ["path", { d: "M8 10.5V7a4 4 0 0 1 8 0v3.5" }]],
     log: [["path", { d: "M14 2.5H6.5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V8z" }], ["path", { d: "M14 2.5V8h5.5M8.5 12.5h7M8.5 16.5h5" }]],
 };
 
-function IconLabel({ icon, children }: any) {
+// news: what is new behind the button, which has a dot then.
+const buttonIcon = (icon: string, news = "") => (news ? h(DottedIcon, { shapes: BUTTON_ICONS[icon], label: news }) : h(LineIcon, { shapes: BUTTON_ICONS[icon] }));
+
+function IconLabel({ icon, news = "", children }: any) {
     return h("div", { style: { display: "flex", alignItems: "center", justifyContent: "center", gap: "9px" } },
-        icon ? h(LineIcon, { shapes: BUTTON_ICONS[icon] }) : null, h("span", null, children));
+        icon ? buttonIcon(icon, news) : null, h("span", null, children));
 }
 
 // The status card is the record button too: the shutter while ready, the stop sign
@@ -101,7 +110,8 @@ const RECORD_CARD_STYLE = `.sr-record-card { border: 2px solid transparent; }
 .sr-record-card.gpfocus { border-color: var(--sr-edge); animation: sr-record-card-breathe 1.8s ease-in-out infinite; }
 @keyframes sr-record-card-breathe { 50% { border-color: var(--sr-edge-faint); } }
 .sr-record-icon svg { width: calc(30px - 10px * var(--sr-card-fold, 0)); height: calc(30px - 10px * var(--sr-card-fold, 0)); }
-.sr-record-notes { overflow: hidden; height: var(--sr-notes-height, auto); opacity: calc(1 - var(--sr-card-fold, 0)); }`;
+.sr-record-notes { overflow: hidden; height: var(--sr-notes-height, auto); opacity: calc(1 - var(--sr-card-fold, 0)); }
+.sr-record-mic { display: flex; color: ${NOTE.color}; opacity: var(--sr-card-fold, 0); }`;
 // Steam's blue, faint, while a press would start and while starting; red while
 // recording and saving, so starting or stopping changes the color once; grey while
 // loading. Focus edges in the same tones, at full strength and at 30% between breaths.
@@ -111,7 +121,15 @@ const RECORD_CARD_TONES = {
     other: { background: "rgba(255, 255, 255, 0.06)", edge: "#c7d5e0", faint: "rgba(199, 213, 224, 0.3)" },
 };
 
-function RecordCard({ action = "", icon = action, title, notes = [], timer = null, capturing = false, toneOf = "", onPress }: any) {
+// The title or the timer, with the microphone's sign after it, which comes as the notes
+// go with theirs (withMic). Never on a second line: beside the replay's button there is
+// just room for "Start Recording" and it, folded; before that it is not seen.
+const TITLE_LINE = { display: "flex", alignItems: "center", gap: "5px", whiteSpace: "nowrap" };
+const micSign = () => h(LineIcon, { shapes: BUTTON_ICONS.mic, size: 13 });
+
+// narrow: the replay's button is beside it. mic: the microphone is recorded too.
+function RecordCard({ action = "", icon = action, title, notes = [], timer = null, capturing = false, toneOf = "", narrow = false, mic = false, onPress }: any) {
+    const foldedMic = mic ? h("div", { className: "sr-record-mic", "aria-hidden": true }, micSign()) : null;
     const tone = RECORD_CARD_TONES[(toneOf || (capturing ? "capturing" : action === "start" ? "start" : "other")) as keyof typeof RECORD_CARD_TONES];
     return h(Focusable, {
         className: "sr-record-card",
@@ -127,8 +145,8 @@ function RecordCard({ action = "", icon = action, title, notes = [], timer = nul
         onActivate: () => { if (action) onPress(); },
         onClick: () => { if (action) onPress(); },
         style: {
-            ...CARD, justifyContent: "flex-start", gap: "12px",
-            padding: "calc(10px - 4px * var(--sr-card-fold, 0)) 14px",
+            ...CARD, justifyContent: "flex-start", gap: narrow ? "9px" : "12px",
+            padding: `calc(10px - 4px * var(--sr-card-fold, 0)) ${narrow ? "8px" : "14px"} calc(10px - 4px * var(--sr-card-fold, 0)) ${narrow ? "12px" : "14px"}`,
             minHeight: `calc(${RECORD_CARD_HEIGHT}px - ${RECORD_CARD_HEIGHT - RECORD_CARD_FOLDED}px * var(--sr-card-fold, 0))`,
             height: "var(--sr-card-height, auto)",
             background: tone.background, "--sr-edge": tone.edge, "--sr-edge-faint": tone.faint,
@@ -139,11 +157,17 @@ function RecordCard({ action = "", icon = action, title, notes = [], timer = nul
         // telling what it is: beside the notes it left them too narrow for 1920x1080.
         h("div", { style: { flex: 1, minWidth: 0 } },
             timer === null
-                ? h("div", { className: "sr-record-title", style: { fontWeight: "bold", lineHeight: "24px", ...(action === "start" ? { fontSize: "16px" } : {}), color: action || capturing ? "#ffffff" : "#d6dade" } }, title)
-                : h("div", { className: "sr-record-title", style: { fontSize: "22px", lineHeight: "26px", fontWeight: "bold", fontVariantNumeric: "tabular-nums", color: RECORDING_COLOR } }, timer),
+                ? h("div", { className: "sr-record-title", style: { ...TITLE_LINE, fontWeight: "bold", lineHeight: "24px", ...(action === "start" ? { fontSize: "16px" } : {}), color: action || capturing ? "#ffffff" : "#d6dade" } }, title, foldedMic)
+                : h("div", { className: "sr-record-title", style: { ...TITLE_LINE, fontSize: "22px", lineHeight: "26px", fontWeight: "bold", fontVariantNumeric: "tabular-nums", color: RECORDING_COLOR } }, timer, foldedMic),
             // Measured inside: the box's own height would stay on as its notes changed.
             h("div", { className: "sr-record-notes" }, h("div", null, ...notes))));
 }
+
+// The end of the card's lines on what is recorded: the microphone's sign where it is too.
+const withMic = (mic: boolean, line: string) => (mic
+    ? h("div", { style: { display: "flex", alignItems: "center", gap: "5px" } }, line,
+        h("div", { role: "img", "aria-label": t("mic"), style: { display: "flex" } }, micSign()))
+    : line);
 
 // Folds the pinned record card (in block) for the panel scrolled to scrollTop; the
 // values go on the panel, for the card and the room under it.
@@ -164,18 +188,33 @@ export function foldRecordCard(block: any, scrollTop: number) {
     style.setProperty("--sr-notes-height", `${notes * (1 - fold)}px`);
 }
 
+// Gives the page the room it needs to scroll as far as `needed` (pageRoom), in place of
+// the room it has; what that is now. A page shorter than the scroller, as with a small
+// interface scale, does not show in scrollHeight, which is no less than clientHeight:
+// it is measured with room to spare, which is gone again before anything is drawn.
+export function givePageRoom(panel: any, scroller: any, needed: number, room: number): number {
+    const give = (px: number) => { panel?.style.setProperty("--sr-page-room", `${px}px`); };
+    let given = room;
+    if (scroller.scrollHeight <= scroller.clientHeight) give(given += scroller.clientHeight);
+    const now = pageRoom(needed, scroller.scrollHeight, scroller.clientHeight, given);
+    if (now !== given) give(now);
+    return now;
+}
+
 // A button that also tells what it is about, under its name. Fainter by opacity: a
 // focused button is light, its text dark. Into the button's wide sides, for long paths;
 // without an icon it stands by itself, not on a button.
 const DETAIL = { fontSize: "12px", lineHeight: "16px", opacity: 0.7 };
 
-function DetailLabel({ icon, name, side, children }: any) {
+// open: for a button that unfolds what is under it, whether it has.
+function DetailLabel({ icon, news = "", name, side, open, children }: any) {
     return h("div", { style: { display: "flex", alignItems: "center", gap: "10px", margin: icon ? "0 -10px" : 0, textAlign: "left" } },
-        icon ? h(LineIcon, { shapes: BUTTON_ICONS[icon] }) : null,
+        icon ? buttonIcon(icon, news) : null,
         h("div", { style: { flex: 1, minWidth: 0 } },
             h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "14px", lineHeight: "20px" } },
                 h("span", null, name), side ? h("span", { style: DETAIL }, side) : null),
-            h("div", { style: { ...DETAIL, overflowWrap: "anywhere" } }, children)));
+            h("div", { style: { ...DETAIL, overflowWrap: "anywhere" } }, children)),
+        open === undefined ? null : h("div", { style: { display: "flex", transform: open ? "rotate(180deg)" : "none", transition: "transform 0.2s" } }, h(Chevron)));
 }
 
 // A dropdown lower than Steam's (a 40 px button in a 60 px row), with the mark the
@@ -190,8 +229,44 @@ export const MENU_STYLE = `.${MENU_SLOT} > div { padding-top: ${MENU_ROW_PADDING
 
 const menuValue = (value: any) => h("span", { style: { display: "flex", alignItems: "center", gap: "6px" } }, value, h(Chevron));
 
-function MenuItem(props: any) {
-    return h(DropdownItem, { ...props, renderButtonValue: menuValue });
+// The default choice is marked in the list that opens, and not on the button,
+// which draws the chosen one's own name. The mark's space does not break
+// (menu.default): the list's items are flex boxes, which dropped a plain one.
+// defaultLabel: what marks it, where that says more than the default (menu.default.*).
+export function MenuItem({ defaultOption, defaultLabel = "menu.default", ...props }: any) {
+    const options = props.rgOptions.map((option: any) => option.data === defaultOption
+        ? { ...option, label: t(defaultLabel, { label: option.label }) } : option);
+    const chosen = props.rgOptions.find((option: any) => option.data === props.selectedOption);
+    return h(DropdownItem, {
+        ...props,
+        rgOptions: options,
+        renderButtonValue: (value: any) => menuValue(chosen ? chosen.label : value),
+    });
+}
+
+const SOUNDS = ["start", "stop", "replay"];
+const SPEAKER = ["path", { d: "M3.5 9.5h3.5L11.5 5.5v13l-4.5-4H3.5z" }];
+const SOUND_ON = [SPEAKER, ["path", { d: "M15.5 9a4.2 4.2 0 0 1 0 6M18.5 6a8.5 8.5 0 0 1 0 12" }]];
+const SOUND_OFF = [SPEAKER, ["path", { d: "M16 9.5l5 5M21 9.5l-5 5" }]];
+const SOUND_STYLE = `.sr-sound { flex: 1 1 0; min-width: 0; height: ${MENU_BUTTON_HEIGHT}px; display: flex; align-items: center; justify-content: center; gap: 5px; font-size: 14px; white-space: nowrap; border-radius: 2px; background: rgba(255, 255, 255, 0.06); color: #8b929a; }
+.sr-sound[aria-checked="true"] { background: rgba(26, 159, 255, 0.28); color: #ffffff; }
+.sr-sound.gpfocus { background: #ffffff; color: #0e141b; }`;
+
+// A button for each of Steam's recording sounds, on or off, side by side.
+export function SoundButtons({ sounds, onChange }: any) {
+    return h(Field, { label: t("sounds"), description: t("sounds.note"), childrenLayout: "below", childrenContainerWidth: "max", bottomSeparator: "standard" },
+        h("style", null, SOUND_STYLE),
+        h(Focusable, { "flow-children": "row", style: { display: "flex", gap: "6px" } }, SOUNDS.map((sound) => {
+            const on = !!sounds[sound];
+            const press = () => onChange(sound, !on);
+            return h(Focusable, {
+                key: sound, className: "sr-sound", role: "switch", "aria-checked": on,
+                noFocusRing: true, focusable: true, onActivate: press, onClick: press,
+                // Pressed anywhere, a Field gives the focus to the one in it that had it
+                // last, and keeps the browser from giving it to the one touched.
+                onMouseDown: (event: any) => event.stopPropagation(),
+            }, h(LineIcon, { shapes: on ? SOUND_ON : SOUND_OFF, size: 15 }), t(`sounds.${sound}`));
+        })));
 }
 
 function Row(child: any) {
@@ -218,7 +293,7 @@ export function App() {
         // When the backend measured elapsed, so the timer can run on between polls.
         next.received_at = Date.now();
         rememberState(next);
-        notifyCapturing(next);
+        notifyHeader(next);
         setState(next);
     }, []);
     const [now, setNow] = useState(Date.now());
@@ -246,8 +321,7 @@ export function App() {
     // Kept as the padding is first set (check), not as the scrolling is watched: that
     // runs after the panel has drawn, and so after the padding was set.
     const paddingBefore = useRef<string | null>(null);
-    const shown = shownTabs(!!s?.prefs.tools);
-    const [tab, setTab] = useTab(shown);
+    const [tab, setTab] = useTab();
     // Mount Again is running; the button stays off until it answers.
     const [remounting, setRemounting] = useState(false);
     const remount = () => {
@@ -290,11 +364,7 @@ export function App() {
         foldTabs(tabRow.current, fold);
         if (paddingBefore.current === null) paddingBefore.current = scroller.style.scrollPaddingTop;
         scroller.style.scrollPaddingTop = `${tabsAt - TAB_GAP_FOLD_PX * fold + tabRow.current.offsetHeight}px`;
-        const room = pageRoom(tabsPinnedAt(scroller) + TAB_FOLD_PX + TAB_GAP_FOLD_PX, scroller.scrollHeight, scroller.clientHeight, pageRoomNow.current);
-        if (room !== pageRoomNow.current) {
-            pageRoomNow.current = room;
-            pinnedTop.current.parentElement?.style.setProperty("--sr-page-room", `${room}px`);
-        }
+        pageRoomNow.current = givePageRoom(pinnedTop.current.parentElement, scroller, tabsPinnedAt(scroller) + TAB_FOLD_PX + TAB_GAP_FOLD_PX, pageRoomNow.current);
     };
     useEffect(() => {
         const scroller = findScroller(pinnedTop.current, true);
@@ -355,7 +425,7 @@ export function App() {
     }, [tab]);
 
     const refresh = useCallback(() => getState().then((next: any) => {
-        if (next.status !== "idle") watchRecording();
+        if (busy(next)) watchRecording();
         setS(next);
     }).catch(() => {}), [setS]);
     useEffect(() => {
@@ -401,6 +471,14 @@ export function App() {
         hadDrives.current = drivesMounted;
     }, [drivesMounted]);
 
+    // So for the replay's button, as the game ends or a recording starts: to the record card.
+    const savesReplay = ["on", "starting"].includes(s?.replay?.state) && s.status === "idle" && !s.compare_step;
+    const couldSave = useRef(false);
+    useEffect(() => {
+        if (couldSave.current && !savesReplay && !panelTop?.ownerDocument?.querySelector(".gpfocus")) takeSteamFocus(slotElements.toggle);
+        couldSave.current = savesReplay;
+    }, [savesReplay]);
+
     const choose = (call: (value: any) => Promise<any>, value: any) => call(value).then(setS).catch(() => {});
 
     if (!s) {
@@ -438,13 +516,14 @@ export function App() {
         : ({ auto: "always", off: "off.composited" } as any)[s.prefs.original_colors] || s.prefs.original_colors;
     // How the screen looks meanwhile (original_color_note), "plain" for no change.
     const screen = String(s.original_color).replace(".srgb", "").replace(/^hdr(?=$|\.)/, "pale");
+    const hdrDisplay = capturing && ["external", "external_sdr"].includes(s.hdr);
     const originalNote = t(`original.note.${original}`)
         + (original === "always" && !["plain", "pale.plain"].includes(screen) ? `. ${t(`original.screen.${screen}`)}` : "");
     const changeHdrPeak = (value: number) => saveSlider("hdr_peak", setHdrPeak, value, s, setS);
     const toggle = () => {
         if (Date.now() - panelShownAt < RECORD_GUARD_MS) return undefined;
         // Before anything else: it answers the press.
-        if (!recording && s.prefs.sounds) playRecordingSound("start");
+        if (!recording && s.prefs.sounds.start) playRecordingSound("start");
         watchRecording();
         // The menu goes first, so the recording does not show it closing.
         if (!recording && s.prefs.close_on_start) Navigation?.CloseSideMenus?.();
@@ -458,23 +537,67 @@ export function App() {
     const [size, unit] = sizeLabel(s.recordings_bytes).split(" ");
     const recordings = away ? t("folder.unmounted") : s.recordings ? t("recordings.all", { count: s.recordings, size, unit }) : t("recordings.none");
     const folderFree = idle && !s.compare_step;
+    // A recording was not made the usual way, and the log view, which says why, not opened since.
+    const fallback = s.fallback_unseen ? t("log.fallback") : "";
+
+    const replay = s.replay;
+    // As the backend's settings_open: a change would clear what the replay holds.
+    const replayLocks = idle && ["on", "starting"].includes(replay?.state);
+    const locked = !idle || replayLocks;
+    // Why, first in the tab, in one line. Without the microphone where it cannot be
+    // changed either: ffmpeg records it, or it has failed.
+    const micFree = replayLocks || s.mic_switchable || (s.status === "starting" && !s.compare_step);
+    const lockNote = (mic: boolean) => (locked
+        ? Row(h(OptionNote, { divider: true, first: true }, h("div", { style: { display: "flex", alignItems: "center", gap: "5px" } },
+            h(LineIcon, { shapes: BUTTON_ICONS.lock, size: 13 }), t(`locked.${replayLocks ? "replay" : "recording"}${mic ? ".mic" : ""}`)))) : null);
+    const kept = s.prefs.replay_seconds;
+    // Beside the record card, while there is a game whose last seconds it can save.
+    const canSave = savesReplay;
+    const saveClip = () => {
+        if (Date.now() - panelShownAt < RECORD_GUARD_MS) return;
+        askReplay().then((next: any) => { if (next) setS(next); });
+    };
+
+    // Under the settings, where the button there unfolds them.
+    const tools = () => [
+        Row(h(Slot, { id: "log", menu: true }, h(ButtonItem, { layout: "below", bottomSeparator: "none", onClick: openLog }, h(IconLabel, { icon: "log", news: fallback }, t("log"))))),
+        Row(h(OptionNote, { divider: true }, t("log.note"))),
+        Row(h(ButtonItem, { layout: "below", bottomSeparator: "none", onClick: showTestPattern }, t("pattern"))),
+        Row(h(OptionNote, { divider: true }, t("pattern.note"))),
+        Row(h(ButtonItem, {
+            layout: "below",
+            bottomSeparator: "none",
+            disabled: !idle || !!s.compare_step,
+            onClick: () => {
+                watchRecording();
+                // The menu goes first, as with the start button's option.
+                Navigation?.CloseSideMenus?.();
+                startComparison().then(setS).catch(() => {});
+            },
+        }, t("compare"))),
+        Row(h(OptionNote, { disabled: !idle || !!s.compare_step }, t("compare.note"))),
+    ];
 
     const tabs: Record<string, () => any[]> = {
         display: () => [
+            lockNote(false),
             Row(h(Slot, { id: "method", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.method,
+                defaultLabel: "menu.default.recommended",
                 label: t("method"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: ["kms", "pw"].map((data) => ({ data, label: t(`method.${data}`) })),
                 selectedOption: method,
                 onChange: (option: any) => choose(setMethod, option.data),
             }))),
-            Row(h(OptionNote, { divider: true, disabled: !idle }, t(`method.${method}.note`))),
+            Row(h(OptionNote, { divider: true, disabled: locked }, t(`method.${method}.note`))),
             // Hidden where the backend has nothing to change (unknown vibrancy range).
             method === "kms" && s.original_color ? Row(h(Slot, { id: "original", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.original_colors,
                 label: t("original.label"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: ["auto", "always", "off"].map((data) => ({ data, label: t(`original.${data}`) })),
                 selectedOption: s.prefs.original_colors,
                 onChange: (option: any) => choose(setOriginalColors, option.data),
@@ -483,7 +606,7 @@ export function App() {
             // original colors, so the warning comes first.
             hdrNarrow || hdrNarrowGame ? Row(h(Note, { color: hdrNarrow ? WARN_COLOR : undefined },
                 t(hdrNarrow ? "original.warn.hdr_narrow" : "original.warn.hdr_narrow.game"))) : null,
-            method === "kms" && s.original_color ? Row(h(OptionNote, { divider: !hdrNarrow, disabled: !idle },
+            method === "kms" && s.original_color ? Row(h(OptionNote, { divider: !hdrNarrow, disabled: locked },
                 originalNote)) : null,
             hdrNarrow ? Row(h(Slot, { id: "openHdr" }, h(ButtonItem, {
                 layout: "below",
@@ -491,9 +614,10 @@ export function App() {
                 onClick: openHdrSettings,
             }, t("original.warn.open")))) : null,
             Row(h(Slot, { id: "quality", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.quality,
                 label: t("quality"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: qualityOptions,
                 selectedOption: s.prefs.quality,
                 onChange: (option: any) => choose(setQuality, option.data),
@@ -501,7 +625,7 @@ export function App() {
             custom ? Row(h(Slot, { id: "customMbps" }, h(SliderField, {
                 label: t("bitrate.custom"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 value: s.prefs.custom_mbps,
                 min: minMbps,
                 max: maxMbps,
@@ -510,33 +634,35 @@ export function App() {
                 valueSuffix: " Mbps",
                 onChange: changeCustomMbps,
             }))) : null,
-            Row(h(OptionNote, { divider: true, disabled: !idle }, custom
+            Row(h(OptionNote, { divider: true, disabled: locked }, custom
                 ? t("bitrate.custom.note", { rate: s.prefs.custom_mbps })
                 : t("bitrate", { rate: mbps(s.preview_kbps["800"]), rate1080: mbps(s.preview_kbps["1080"]) }))),
             // As in Steam's own recording settings: the choices and what they are called.
             Row(h(Slot, { id: "maxHeight", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.max_height,
                 label: t("height"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: s.max_heights.map((data: number) => ({ data, label: data ? t("height.pixels", { height: data }) : t("height.none") })),
                 selectedOption: s.prefs.max_height,
                 onChange: (option: any) => choose(setMaxHeight, option.data),
             }))),
-            Row(h(OptionNote, { divider: true, disabled: !idle }, t("height.note"))),
+            Row(h(OptionNote, { divider: true, disabled: locked }, t("height.note"))),
             Row(h(Slot, { id: "fps", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.fps,
                 label: t("fps"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: [60, 30].map((data) => ({ data, label: `${data} FPS` })),
                 selectedOption: s.prefs.fps,
                 onChange: (option: any) => choose(setFps, option.data),
             }))),
             // No line at the end of the tab, where the HDR options are not.
-            Row(h(OptionNote, { divider: showHdr, disabled: !idle }, t("fps.note"))),
+            Row(h(OptionNote, { divider: showHdr, disabled: locked }, t("fps.note"))),
             showHdr ? Row(h(Slot, { id: "hdrPeak" }, h(SliderField, {
                 label: t("hdr.peak"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 value: peakValue,
                 min: minPeak,
                 max: maxPeak,
@@ -545,31 +671,34 @@ export function App() {
                 valueSuffix: " nits",
                 onChange: changeHdrPeak,
             }))) : null,
-            showHdr ? Row(h(OptionNote, { divider: true, disabled: !idle }, t("hdr.note"))) : null,
+            showHdr ? Row(h(OptionNote, { divider: true, disabled: locked }, t("hdr.note"))) : null,
             showHdr ? Row(h(Slot, { id: "hdrPaperWhite" }, h(ToggleField, {
                 label: t("hdr.white"),
                 description: t(keepHighlights ? "hdr.white.300.note" : "hdr.white.203.note"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 checked: keepHighlights,
                 onChange: (enabled: boolean) => choose(setHdrPaperWhite, enabled ? paperWhiteOn : paperWhiteOff),
             }))) : null,
         ],
         audio: () => [
+            lockNote(micFree),
             // Game sound and microphone alike.
             Row(h(Slot, { id: "audioCodec", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.audio_codec,
                 label: t("audio.codec"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: s.audio_codecs.map((data: string) => ({ data, label: t(`audio.codec.${data}`) })),
                 selectedOption: s.prefs.audio_codec,
                 onChange: (option: any) => choose(setAudioCodec, option.data),
             }))),
-            Row(h(OptionNote, { divider: true, disabled: !idle }, t(`audio.note.${s.prefs.audio_codec}`))),
+            Row(h(OptionNote, { divider: true, disabled: locked }, t(`audio.note.${s.prefs.audio_codec}`))),
             Row(h(Slot, { id: "audioKbps", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.audio_kbps,
                 label: t("audio.kbps"),
                 bottomSeparator: "standard",
-                disabled: !idle,
+                disabled: locked,
                 rgOptions: s.audio_kbps_choices.map((data: number) => ({ data, label: `${data} kbps` })),
                 selectedOption: s.prefs.audio_kbps,
                 onChange: (option: any) => choose(setAudioKbps, option.data),
@@ -577,7 +706,7 @@ export function App() {
             Row(h(Slot, { id: "mic" }, h(ToggleField, {
                 label: t("mic"),
                 bottomSeparator: "none",
-                disabled: !idle,
+                disabled: locked && !s.mic_switchable,
                 checked: s.prefs.mic,
                 onChange: (enabled: boolean) => setMic(enabled).then(setS),
             }))),
@@ -586,40 +715,72 @@ export function App() {
                 label: t("mic.mono"),
                 description: t("mic.mono.note"),
                 bottomSeparator: "none",
-                disabled: !idle || !s.prefs.mic,
+                disabled: locked || !s.prefs.mic,
                 checked: s.prefs.mic_mono,
                 onChange: (enabled: boolean) => setMicMono(enabled).then(setS),
             }))),
             Row(h(Slot, { id: "micMode" }, h(ToggleField, {
                 label: t("mic.separate"),
                 bottomSeparator: "none",
-                disabled: !idle || !s.prefs.mic,
+                disabled: locked || !s.prefs.mic,
                 checked: s.prefs.mic_mode === "separate",
                 onChange: (enabled: boolean) => setMicMode(enabled ? "separate" : "mix").then(setS),
             }))),
-            Row(h(OptionNote, { disabled: !idle || !s.prefs.mic }, t(`mic.note.${s.prefs.mic_mode}`))),
+            Row(h(OptionNote, { disabled: locked || !s.prefs.mic }, t(`mic.note.${s.prefs.mic_mode}`))),
         ],
+        // All of it shows with the replay off too, to be set first.
+        replay: () => (!replay ? [] : [
+            Row(h(Slot, { id: "replay" }, h(ToggleField, {
+                label: t("replay"),
+                description: t(`replay.${replay.state}`, { length: replayLength(kept) }),
+                bottomSeparator: "standard",
+                checked: !!s.prefs.replay,
+                onChange: (enabled: boolean) => setReplay(enabled).then(setS).catch(() => {}),
+            }))),
+            Row(h(Slot, { id: "replaySeconds" }, h(SliderField, {
+                // Steam's own value is a bare number with a suffix.
+                label: h("div", { style: { flex: 1, display: "flex", justifyContent: "space-between" } }, h("span", null, t("replay.length")), h("span", null, replayLength(kept))),
+                bottomSeparator: "standard",
+                value: kept,
+                min: replay.seconds[0],
+                max: replay.seconds.at(-1),
+                step: replay.seconds[1] - replay.seconds[0],
+                onChange: (value: number) => saveSlider("replay_seconds", setReplaySeconds, value, s, setS),
+            }))),
+            !s.buttons?.length ? null : Row(h(Slot, { id: "replayShortcut" }, h(ToggleField, {
+                label: t("replay.shortcut"),
+                description: glyphText(t("replay.shortcut.note")),
+                bottomSeparator: "none",
+                checked: !!s.prefs.replay_shortcut,
+                onChange: (enabled: boolean) => setReplayShortcut(enabled).then(setS).catch(() => {}),
+            }))),
+            !s.buttons?.length ? null : Row(h(Slot, { id: "replayButtons", menu: true }, h(ButtonItem, {
+                layout: "below",
+                bottomSeparator: "standard",
+                onClick: () => openShortcut("replay", s, setS),
+            }, shortcutGlyphs(s.prefs.replay_shortcut_buttons)))),
+            Row(h(Slot, { id: "replayStore" }, h(StoreSlider, {
+                suits: replay.suits,
+                store: s.prefs.replay_store,
+                onChange: (store: string) => saveSlider("replay_store", setReplayStore, store, s, setS),
+            }))),
+            Row(h(StoreNote, { replay, prefs: s.prefs })),
+        ]),
         options: () => [
             Row(h(Slot, { id: "closeOnStart" }, h(ToggleField, {
                 label: t("close_on_start"),
                 bottomSeparator: "standard",
-                disabled: !idle,
                 checked: !!s.prefs.close_on_start,
                 onChange: (enabled: boolean) => setCloseOnStart(enabled).then(setS),
             }))),
-            Row(h(Slot, { id: "sounds" }, h(ToggleField, {
-                label: t("sounds"),
-                description: t("sounds.note"),
-                bottomSeparator: "standard",
-                disabled: !idle,
-                checked: !!s.prefs.sounds,
-                onChange: (enabled: boolean) => setSounds(enabled).then(setS),
+            Row(h(Slot, { id: "sounds" }, h(SoundButtons, {
+                sounds: s.prefs.sounds,
+                onChange: (sound: string, enabled: boolean) => setSound(sound, enabled).then(setS).catch(() => {}),
             }))),
             Row(h(Slot, { id: "savedToast" }, h(ToggleField, {
                 label: t("saved_toast"),
                 description: t("saved_toast.note"),
                 bottomSeparator: "standard",
-                disabled: !idle,
                 checked: s.prefs.saved_toast !== false,
                 onChange: (enabled: boolean) => setSavedToast(enabled).then(setS),
             }))),
@@ -628,7 +789,6 @@ export function App() {
                 label: t("shortcut"),
                 description: glyphText(t("shortcut.note")),
                 bottomSeparator: "none",
-                disabled: !idle,
                 checked: !!s.prefs.shortcut,
                 onChange: (enabled: boolean) => setShortcut(enabled).then(setS),
             }))),
@@ -636,35 +796,15 @@ export function App() {
             !s.buttons?.length ? null : Row(h(Slot, { id: "shortcutButtons", menu: true }, h(ButtonItem, {
                 layout: "below",
                 bottomSeparator: "standard",
-                disabled: !idle,
-                onClick: () => openShortcut(s, setS),
+                onClick: () => openShortcut("record", s, setS),
             }, shortcutGlyphs(s.prefs.shortcut_buttons)))),
-            Row(h(Slot, { id: "tools" }, h(ToggleField, {
-                label: t("tools"),
-                description: t("tools.note"),
-                bottomSeparator: "none",
-                disabled: !idle,
-                checked: !!s.prefs.tools,
-                onChange: (enabled: boolean) => setTools(enabled).then(setS),
-            }))),
-        ],
-        tools: () => [
-            Row(h(ButtonItem, { layout: "below", bottomSeparator: "none", onClick: showTestPattern }, t("pattern"))),
-            Row(h(OptionNote, { divider: true }, t("pattern.note"))),
-            Row(h(ButtonItem, {
+            // Always works: what it unfolds is turned off by itself while it cannot be used.
+            Row(h(Slot, { id: "tools" }, h(ButtonItem, {
                 layout: "below",
                 bottomSeparator: "none",
-                disabled: !idle || !!s.compare_step,
-                onClick: () => {
-                    watchRecording();
-                    // The menu goes first, as with the start button's option.
-                    Navigation?.CloseSideMenus?.();
-                    startComparison().then(setS).catch(() => {});
-                },
-            }, t("compare"))),
-            Row(h(OptionNote, { divider: true, disabled: !idle || !!s.compare_step }, t("compare.note"))),
-            Row(h(Slot, { id: "log", menu: true }, h(ButtonItem, { layout: "below", bottomSeparator: "none", onClick: openLog }, h(IconLabel, { icon: "log" }, t("log"))))),
-            Row(h(OptionNote, null, t("log.note"))),
+                onClick: () => setTools(!s.prefs.tools).then(setS).catch(() => {}),
+            }, h(DetailLabel, { icon: "tools", news: s.prefs.tools ? "" : fallback, name: t("tools"), open: !!s.prefs.tools }, t("tools.note"))))),
+            ...(s.prefs.tools ? tools() : []),
         ],
         saved: () => [
             // The newest recording in the save folder, also after a restart; opens the player on it.
@@ -672,7 +812,7 @@ export function App() {
                 layout: "below",
                 bottomSeparator: "none",
                 onClick: () => openLastRecording(s.latest_file),
-            }, h(DetailLabel, { icon: "last", name: t("last") }, recordingLabel({ name: basename(s.latest_file) }))))) : null,
+            }, h(DetailLabel, { icon: "last", name: t("last") }, recordingName({ name: basename(s.latest_file) }, true))))) : null,
             // A modal hides the menu and the panel is built anew; as a "menu" slot
             // the button gets focus back afterwards, like the dropdowns.
             Row(h(Slot, { key: "recordings", id: "recordings", menu: true }, h(ButtonItem, {
@@ -724,17 +864,21 @@ export function App() {
         // the pinned block, under what the panel sets for the card's fold.
         h("div", { ref: pinnedTop, style: pinOffset !== null ? pinnedTopStyle(pinOffset) : undefined },
             h("div", { style: { padding: "0 16px" } }, TopGroup(
-            Row(h(Slot, { id: "toggle" }, h(RecordCard, {
+            // The card in the same place with the replay's button beside it or not, or it
+            // would be another card to Steam, and lose the focus.
+            Row(h(Focusable, { "flow-children": "row", style: { display: "flex", gap: "8px" } }, h("div", { style: { flex: 1, minWidth: 0 } }, h(Slot, { id: "toggle" }, h(RecordCard, {
+                narrow: canSave,
+                mic: capturing ? s.mic_recorded : idle && !s.compare_step && s.prefs.mic,
                 action: recording ? "stop" : idle && !s.compare_step ? "start" : "",
                 icon: recording || (capturing && s.status === "starting") || s.status === "saving" ? "stop" : (idle && !s.compare_step) || s.status === "starting" ? "start" : "",
                 // Ready, it says what a press does, and how it would record.
                 title: idle && !s.compare_step ? t("action.start") : capturing ? null : t(`status.${s.status}`),
                 notes: [
-                    idle && !s.compare_step ? h(Note, { key: "ready" }, `${t("status.idle")} · ${t(`method.${method}`)} · ${s.prefs.fps} FPS`) : null,
+                    idle && !s.compare_step ? h(Note, { key: "ready" }, withMic(s.prefs.mic, `${canSave ? "" : `${t("status.idle")} · `}${t(`method.${method}`)} · ${s.prefs.fps} FPS`)) : null,
                     capturing ? h(Note, { key: "size" }, t("active", { width: s.size[0], height: s.size[1], rate: mbps(s.kbps) })) : null,
-                    capturing ? h(Note, { key: "fps" }, `${s.fps} FPS ${s.hdr && s.hdr !== "external_sdr" ? "HDR → SDR" : "SDR"}`) : null,
+                    capturing ? h(Note, { key: "fps" }, withMic(s.mic_recorded && !hdrDisplay, `${s.fps} FPS ${s.hdr && s.hdr !== "external_sdr" ? "HDR → SDR" : "SDR"}`)) : null,
                     // On its own line: appended above it wrapped.
-                    capturing && ["external", "external_sdr"].includes(s.hdr) ? h(Note, { key: "hdr" }, t(`hdr.${s.hdr}`)) : null,
+                    hdrDisplay ? h(Note, { key: "hdr" }, withMic(s.mic_recorded, t(`hdr.${s.hdr}`))) : null,
                     s.compare_step ? h(Note, { key: "compare" }, t("compare.step", {
                         index: s.compare_index, steps: s.compare_steps, method: t(`method.${s.compare_step}`),
                     })) : null,
@@ -745,7 +889,9 @@ export function App() {
                 capturing,
                 toneOf: capturing || s.status === "saving" ? "capturing" : idle || s.status === "starting" ? "start" : "",
                 onPress: toggle,
-            })))))),
+            }))), canSave ? h("div", { key: "replay" }, h(ReplaySaveButton, {
+                ready: replay.state === "on", saving: replay.saving, onPress: saveClip,
+            })) : null))))),
         // A PanelSection's margin under the card, and as much again as it has folded.
         h("div", { ref: cardRoom, className: "sr-card-room", style: { height: `calc(${CARD_ROOM}px + var(--sr-card-cut, 0px))` } }),
         // Not pinned: an error with its buttons took much of the panel. Up into the room
@@ -766,7 +912,7 @@ export function App() {
                 onClick: () => retryRgb10().then(setS).catch(() => {}),
             }, t("hdr.rgb10.retry")))) : null,
         ))) : null,
-        h(TabRow, { tabs: shown, tab, onTab: setTab, stickAt: tabsPinned ? tabsAt : null, stuck: tabsStuck, cover: TABS_GAP, rowRef: tabRow, pin: () => pinTabs(true) }),
+        h(TabRow, { tab, onTab: setTab, news: { options: fallback }, stickAt: tabsPinned ? tabsAt : null, stuck: tabsStuck, cover: TABS_GAP, rowRef: tabRow, pin: () => pinTabs(true) }),
         // A row touched shows the tabs pinned over its page, as a row reached from them does.
         h(TabPage, { tab, onTap: tabsPinned ? () => pinTabs() : undefined }, h("style", null, MENU_STYLE), h(PanelSection, null, ScrollGroup(...tabs[tab]()))),
         // Empty but on short pages: the Saved tab's.

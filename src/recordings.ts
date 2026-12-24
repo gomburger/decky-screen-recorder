@@ -6,10 +6,10 @@ import { deleteLeftover, deleteRecording, listRecordings } from "./backend";
 import { GuardedConfirmModal, MENU_ECHO_MS, guardOpenEcho, markMenuOpen, markModalShown, menuReturnedAt } from "./focus";
 import { PlayerModal, chooseTransfer, confirmDelete, useTransferState } from "./player";
 import {
-    ALBUM_COLUMNS, ALBUM_GAP, albumColumns, basename, clampPage, durationLabel, pageCount, pageSize, recordingLabel,
+    ALBUM_COLUMNS, ALBUM_GAP, albumColumns, basename, clampPage, durationLabel, pageCount, pageSize,
     selectedNames, sizeLabel, togglePage, toggleSelected, transferLine,
 } from "./pure";
-import { ButtonGlyph, ERROR_COLOR, MODAL_TITLE, NOTE, h, t } from "./shared";
+import { ButtonGlyph, ERROR_COLOR, MODAL_TITLE, NOTE, h, recordingName, t } from "./shared";
 import { fitPlayerDialog } from "./steam-internals";
 
 export function openRecordings() {
@@ -40,7 +40,7 @@ export function openLastRecording(path: string) {
         }
         showModal(h(PlayerModal, {
             items, baseUrl: data.base_url ?? "", index,
-            onDelete: (item: any) => confirmDelete(item, () => {}),
+            onDelete: (item: any, deleted: () => void) => confirmDelete(item, () => deleted()),
         }));
     }).catch(() => {});
 }
@@ -83,7 +83,7 @@ function AlbumCard({ item, baseUrl, columns, infos, selecting, selected, onOpen,
     // player, which shows them with the title.
     const onLoad = () => fetch(`${baseUrl}meta/${name}`).then((r) => r.json())
         .then((known) => { infos[item.name] = known; setInfo(known); }).catch(() => {});
-    const [date, method] = recordingLabel(item).split(" · ");
+    const [date, method] = recordingName(item).split(" · ");
     return h(Focusable, {
         className: selected ? "sr-card sr-selected" : "sr-card",
         // The cards and the gaps between them fill the row exactly, so it stays
@@ -112,7 +112,7 @@ function AlbumCard({ item, baseUrl, columns, infos, selecting, selected, onOpen,
 // shown first, being saved, waiting for the recording now to end, or failed.
 // Nothing to play or pick; only a failed one can be deleted, with X.
 function RecoveringCard({ item, columns, onCancel, onButtonDown, onDelete }: any) {
-    const [date] = recordingLabel(item).split(" · ");
+    const [date] = recordingName(item).split(" · ");
     const failed = item.status === "failed";
     const label = t(failed ? "recovering.failed" : item.status === "waiting" ? "recovering.waiting" : "recovering");
     return h(Focusable, {
@@ -143,7 +143,11 @@ function RecordingsModal({ data, closeModal }: any) {
     const state = useTransferState();
     const transfer = state?.transfer;
     const line = transferLine(transfer);
-    const remove = (item: any) => confirmDelete(item, (left: any) => setItems(left ?? items.filter((i: any) => i.name !== item.name)));
+    // From a card, or from the player, which goes on to the next one (deleted).
+    const remove = (item: any, deleted?: () => void) => confirmDelete(item, (left: any) => {
+        setItems(left ?? items.filter((i: any) => i.name !== item.name));
+        deleted?.();
+    });
     const play = (item: any) => {
         guardOpenEcho();
         showModal(h(PlayerModal, { items, baseUrl, infos, index: items.indexOf(item), onDelete: remove }));
