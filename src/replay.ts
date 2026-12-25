@@ -45,6 +45,8 @@ export function StoreSlider({ suits, store, onChange }: any) {
 // What the choice comes to: how it suits, in its color, and why.
 export function storeAdvice(replay: any, store: string): { color: string, head: string, why: string[] } {
     const { suits, auto_place: place } = replay;
+    // Too little free to save one from memory (StoreNote says so): not said of the SSD as well.
+    const full = suits.ssd === "bad" && !replay.clip_room;
     const why: Record<string, () => string> = {
         memory: () => t(`replay.memory.${suits.memory}`, { length: replayLength(replay.memory_seconds) }),
         ssd: () => t(`replay.ssd.${suits.ssd}`, aboutSize(suits.ssd === "bad" ? replay.ssd_room : replay.ssd_hour)),
@@ -52,12 +54,12 @@ export function storeAdvice(replay: any, store: string): { color: string, head: 
     const color = SUIT_COLORS[suits[store]];
     if (store !== "auto") return { color, head: t(`replay.${suits[store]}`), why: [why[store]()] };
     // All of it fits nowhere: why not, for both.
-    if (suits.auto === "bad") return { color, head: t("replay.auto.bad"), why: [why.memory(), why.ssd()] };
+    if (suits.auto === "bad") return { color, head: t("replay.auto.bad"), why: [why.memory(), ...(full ? [why.ssd()] : [])] };
     return {
         color,
         head: t("replay.auto", { word: t(`replay.${suits.auto}`), store: t(`replay.auto.${place}`) }),
         // On the SSD though memory would hold it, as little of that is free: not that memory would do.
-        why: suits.auto === "good" ? (place === "ssd" ? [t("replay.ssd.good", aboutSize(replay.ssd_hour))] : []) : [why.memory(), ...(suits.ssd === "bad" ? [why.ssd()] : [])],
+        why: suits.auto === "good" ? (place === "ssd" ? [t("replay.ssd.good", aboutSize(replay.ssd_hour))] : []) : [why.memory(), ...(full ? [why.ssd()] : [])],
     };
 }
 
@@ -68,6 +70,8 @@ export function StoreNote({ replay, prefs }: any) {
         h("div", null, t("replay.size", { ...aboutSize(replay.bytes), width, height, length: replayLength(prefs.replay_seconds) })),
         h("div", { style: { color, fontWeight: "bold" } }, head),
         ...why.map((line) => h("div", { key: line }, line)),
+        // Kept on the SSD, it would not start with so little: that is said already.
+        replay.clip_room && prefs.replay_store !== "ssd" ? h("div", { key: "room", style: { color: WARN_COLOR } }, t("replay.room", aboutSize(replay.clip_room))) : null,
         ["on", "starting"].includes(replay.state) ? h("div", { key: "anew" }, t("replay.anew")) : null);
 }
 

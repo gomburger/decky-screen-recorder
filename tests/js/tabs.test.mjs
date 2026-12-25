@@ -39,7 +39,7 @@ const state = (changes = {}, prefs = {}) => ({
     hdr_settings: true, buttons: ["steam", "menu"], preview_kbps: { 800: 1, 1080: 1 }, max_heights: [0, 720], audio_codecs: ["aac", "opus"], audio_kbps_choices: [160, 128], output_dir: "/v",
     output_dir_custom: true, free_gb: 1, latest_file: "/v/a.mp4", recordings: 512, recordings_bytes: 10.9 * 1024 ** 3, transfer: null,
     replay: { state: "off", saving: false, seconds: [30, 60, 90, 120, 150, 180, 210, 240, 270, 300], size: [1280, 800], bytes: 46 * 1024 ** 2,
-        suits: { memory: "good", ssd: "possible", auto: "good" }, auto_place: "memory", memory_seconds: 30, ssd_room: 2.9 * 1024 ** 3, ssd_hour: 5.5 * 1024 ** 3 },
+        suits: { memory: "good", ssd: "possible", auto: "good" }, auto_place: "memory", memory_seconds: 30, ssd_room: 2.9 * 1024 ** 3, clip_room: 0, ssd_hour: 5.5 * 1024 ** 3 },
     defaults: { method: "kms", original_colors: "auto", quality: "preset_default", max_height: 0, fps: 60, audio_codec: "aac", audio_kbps: 160 },
     prefs: { method: "kms", original_colors: "auto", quality: "custom", custom_mbps: 10, max_height: 0, fps: 60, hdr_paper_white: 203,
         audio_codec: "aac", audio_kbps: 160, mic: false, mic_mode: "mix", shortcut: true, shortcut_buttons: ["steam", "menu"], tools: true, sounds: { start: true, stop: true, replay: true },
@@ -979,6 +979,11 @@ test("where the replay is kept is colored by how it suits, and said why", () => 
         why: ["Heavy games may run short of memory", "Needs at least 2.9 GB free on the internal drive"] });
     const none = told("auto", { memory: "bad", ssd: "bad", auto: "bad" });
     assert.deepEqual([none.color, none.head, none.why.length], [bad, "The length is cut short: using memory now", 2]);
+    // Too little to save one from memory: said once, with what that needs, and not of the SSD too.
+    const short = { clip_room: 1.2 * 1024 ** 3 };
+    assert.deepEqual(told("auto", full, short).why, ["Heavy games may run short of memory"]);
+    assert.deepEqual(told("auto", { memory: "bad", ssd: "bad", auto: "bad" }, short).why.length, 1);
+    assert.deepEqual(told("ssd", full, short).why, ["Needs at least 2.9 GB free on the internal drive"]);
     // The slider's three stretches, and its handle in the color of the one chosen.
     const slider = StoreSlider({ suits: full, store: "ssd", onChange: (store) => chosen.push(store) });
     const chosen = [];
@@ -990,5 +995,12 @@ test("where the replay is kept is colored by how it suits, and said why", () => 
     // What a change does is said only while something is kept.
     const lines = (now) => StoreNote({ replay: { ...state().replay, state: now }, prefs: state().prefs }).children.filter(Boolean).map((node) => node.children[0]);
     assert.deepEqual(lines("waiting"), ["About 46 MB · 1280×800, 30 s", "Recommended: using memory now"]);
+    const room = (store, clip_room) => StoreNote({ replay: { ...state().replay, state: "waiting", clip_room }, prefs: { ...state().prefs, replay_store: store } })
+        .children.filter(Boolean).map((node) => node.children[0]).filter((line) => line.startsWith("Saving a replay needs"));
+    for (const store of ["memory", "auto"]) {
+        assert.deepEqual(room(store, short.clip_room), ["Saving a replay needs at least 1.2 GB free on the internal drive"]);
+        assert.deepEqual(room(store, 0), []);
+    }
+    assert.deepEqual(room("ssd", short.clip_room), []);
     assert.equal(lines("on").length, 3);
 });

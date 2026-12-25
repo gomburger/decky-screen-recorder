@@ -135,6 +135,8 @@ SLOW_TESTS = {
     "test_a_screen_back_in_the_same_mode_is_found_again",
     "test_a_coming_sleep_saves_the_recording",
     "test_a_capture_ends_with_the_plugin",
+    "test_a_save_ends_with_the_plugin", "test_a_recordings_start_is_no_failure_of_it", "test_a_full_drive_leaves_the_scene",
+    "test_a_clip_being_copied_is_no_old_one", "test_what_starts_on_the_ssd_can_be_saved",
     "test_a_recording_goes_on_without_hearing_of_sleep",
     "test_records_at_a_steady_rate_and_says_when", "test_stopped_before_any_picture",
     "test_colors_are_the_streams", "test_another_size_is_fitted", "test_frames_told_in_another_size_are_left_out",

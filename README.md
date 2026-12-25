@@ -1,4 +1,4 @@
-![Screen Recorder, a Decky Loader plugin: record the whole Game Mode screen, lighter than Steam's own recording. Low CPU use, minimal FPS drop, HDR games, Steam UI and menus, overlays, MangoHud and cursor, one tap or a shortcut.](docs/banner.png)
+![Screen Recorder, a Decky Loader plugin: record the whole Game Mode screen, lighter than Steam's own recording. Low CPU use, minimal FPS drop, HDR games, instant replay, Steam UI and menus, overlays, MangoHud and cursor, one tap or a shortcut.](docs/banner.png)
 
 # Screen Recorder
 
@@ -65,7 +65,7 @@ The panel has five tabs: **Display**, **Audio**, **Replay**, **Settings** and **
 
 **Capture Method**: See [Capture Methods](#capture-methods).
 
-**Keep Original Colors** (KMS, Auto by default): KMS records games in their original colors, without your display settings (mura correction, color vibrancy, color temperature, night mode). Only in a few cases does gamescope combine the screen itself with those settings, such as a 16:9 game in the **Fill** scaling mode, or a game drawn at several times the screen's resolution; then the plugin sets your display settings back to neutral for the recording. While KMS records, the blur behind Steam's menu is turned off.
+**Keep Original Colors** (KMS, Auto by default): KMS records games in their original colors, without your display settings (mura correction, color vibrancy, color temperature, night mode). Only in a few cases does gamescope combine the screen itself with those settings, such as while a mouse cursor is visible (not one the game draws itself), with a 16:9 game in the **Fill** scaling mode, or with a game drawn at several times the screen's resolution; then the plugin sets your display settings back to neutral for the recording. While KMS records, the blur behind Steam's menu is turned off.
 
 - **Auto**: Sets them to neutral only while gamescope combines the screen. As that starts, a few frames may record in your display's colors.
 - **Always**: Sets them to neutral for the whole recording, so your screen shows it too until the recording ends: night mode and color temperature are off, and colors may look more vivid or paler depending on your color vibrancy. On Steam Deck OLED, panel unevenness (mura) may show. During Instant Replay it works like **Auto**.
@@ -156,7 +156,7 @@ KMS converts and encodes HDR on the GPU (VAAPI H.264) without copying frames thr
 | "KMS capture got no picture from this display" | Switch **Capture Method** to **PipeWire**. |
 | "Can't save to that folder", "The save folder's drive was not found", or recording does not start | Check that the microSD card or USB drive is connected, or press **Use Default Folder**. |
 | "The save folder's drive was disconnected, so recording stopped" | Connect it again (press **Mount Again** if needed). The recording so far is saved as `Recording_<date-time>_recovered.mp4`. |
-| MangoHud is missing from PipeWire recordings | PipeWire does not record MangoHud. Use **KMS**. |
+| MangoHud is missing from PipeWire recordings | Up to SteamOS 3.9, PipeWire does not record MangoHud (the performance overlay). Use **KMS**, or update to SteamOS 3.10 or later. |
 | The mouse cursor is missing from PipeWire recordings | PipeWire only records a cursor the game draws itself. Use **KMS** to record the cursor. |
 | KMS recording colors differ from what you saw on screen | KMS records the game's original colors without your display settings (color vibrancy, color temperature, night mode, and so on), so it may look different from your panel. See **Keep Original Colors**. |
 | Games slow down more than usual, or recording takes more CPU | In the **Settings** tab, press **Tools** and open **View Log**. It shows whether the last recording used a fallback method, and why. |
@@ -253,7 +253,7 @@ Steam Deck OLED에서 1.0.0-beta.1로 60 FPS 녹화하며 측정했습니다.
 
 **캡처 방식**: [캡처 방식](#캡처-방식)을 참고하세요.
 
-**원본 색 유지** (KMS, 기본 자동): KMS는 화면 설정(무라 보정, 채도, 색온도, 야간 모드)을 뺀 게임의 원래 색으로 녹화합니다. 16:9 게임을 비율 모드 **채우기**로 실행하거나 게임을 화면의 몇 배 해상도로 그리는 등 일부 경우에만 gamescope가 화면 설정을 넣어 화면을 합치며, 이때는 플러그인이 화면 설정을 원래대로 돌려 녹화합니다. KMS로 녹화하는 동안에는 Steam 메뉴 뒤의 흐림이 꺼집니다.
+**원본 색 유지** (KMS, 기본 자동): KMS는 화면 설정(무라 보정, 채도, 색온도, 야간 모드)을 뺀 게임의 원래 색으로 녹화합니다. 마우스 커서가 보이거나(게임이 직접 그리는 커서는 제외), 16:9 게임을 비율 모드 **채우기**로 실행하거나, 게임을 화면의 몇 배 해상도로 그리는 등 일부 경우에만 gamescope가 화면 설정을 넣어 화면을 합치며, 이때는 플러그인이 화면 설정을 원래대로 돌려 녹화합니다. KMS로 녹화하는 동안에는 Steam 메뉴 뒤의 흐림이 꺼집니다.
 
 - **자동**: gamescope가 화면을 합치는 동안만 원래대로 돌립니다. 합치기 시작하는 순간 몇 프레임은 화면 설정의 색으로 담길 수 있습니다.
 - **항상**: 녹화하는 내내 원래대로 돌리므로, 녹화가 끝날 때까지 화면에도 그대로 보입니다. 야간 모드와 색온도가 꺼지고, 채도 설정에 따라 화면 색이 진해지거나 흐려 보일 수 있습니다. Steam Deck OLED에서는 패널 얼룩(무라)이 보일 수 있습니다. 인스턴트 리플레이 중에는 **자동**과 같게 동작합니다.
@@ -344,7 +344,7 @@ KMS는 HDR 화면을 CPU로 복사하지 않고 GPU에서 바로 변환하고 �
 | "KMS 캡처가 이 화면의 영상을 받지 못했습니다" | 캡처 방식을 **PipeWire**로 바꿔 녹화합니다. |
 | "그 폴더에는 저장할 수 없습니다", "저장 위치 드라이브를 찾을 수 없습니다" 또는 녹화가 시작되지 않음 | microSD 카드나 USB 드라이브가 연결되어 있는지 확인하거나 **기본 위치로 되돌리기**를 누릅니다. |
 | "저장 위치 드라이브 연결이 끊겨 녹화가 중단되었습니다" | 다시 연결합니다(필요하면 **다시 마운트**). 그때까지의 녹화는 `Recording_날짜시간_recovered.mp4`로 저장됩니다. |
-| PipeWire 녹화에 MangoHud가 안 나옴 | PipeWire는 MangoHud를 녹화하지 않습니다. **KMS**를 씁니다. |
+| PipeWire 녹화에 MangoHud가 안 나옴 | SteamOS 3.9까지는 PipeWire에 MangoHud(성능 오버레이)가 녹화되지 않습니다. **KMS**를 쓰거나 SteamOS 3.10 이상으로 업데이트합니다. |
 | PipeWire 녹화에 마우스 커서가 안 나옴 | 게임 화면에 직접 그리는 커서가 아니면 PipeWire에는 녹화되지 않습니다. 커서까지 녹화하려면 **KMS**를 씁니다. |
 | KMS 녹화 색이 화면에서 본 것과 다름 | KMS는 화면 설정(채도, 색온도, 야간 모드 등)을 뺀 게임의 원래 색으로 녹화하므로, 패널 특성에 따라 화면과 다르게 보일 수 있습니다. **원본 색 유지**를 참고하세요. |
 | 게임이 평소보다 느려지거나 녹화가 CPU를 더 씀 | **설정** 탭에서 **도구**를 펼치고 **로그 보기**를 엽니다. 마지막 녹화가 이전 방식으로 녹화됐는지와 그 이유가 나옵니다. |

@@ -2307,12 +2307,43 @@ async def check_transfer(names, folder, mode):
 COPY_BLOCK = "8M"
 
 
+async def part_file(target):
+    """The hidden file beside target it is copied to first; the caller takes its name out
+    of state.parts when done with it."""
+    name = f".{os.path.basename(target)}.part"
+    async with state.parts_lock:
+        state.parts.add(name)
+    return os.path.join(os.path.dirname(target), name)
+
+
+async def remove_old_parts():
+    """Delete what copies cut short (the plugin killed, a drive pulled out) left in the
+    save folder: files with exactly part_file's names, no links or folders, and not those
+    being written now."""
+    folder = output_dir()
+    async with state.parts_lock:
+        def old_parts():
+            found = []
+            for name in os.listdir(folder):
+                path = os.path.join(folder, name)
+                if (name.startswith(".") and name.endswith(".part") and RECORDING_NAME_RE.fullmatch(name[1:-len(".part")])
+                        and name not in state.parts and stat.S_ISREG(os.lstat(path).st_mode)):
+                    found.append(path)
+            return found
+        try:
+            parts = await asyncio.to_thread(old_parts)
+        except OSError:
+            return
+        if parts and await asyncio.to_thread(remove_user_paths, parts):
+            log.info("removed what unfinished copies left: %s", ", ".join(parts))
+
+
 async def copy_file(job, path, target):
     """Copy path to target as the user, through a hidden .part file, written
     through to the drive and with path's mtime. False if it failed or the job
     was cancelled; the .part file is gone either way."""
     folder = os.path.dirname(target)
-    part = os.path.join(folder, f".{os.path.basename(target)}.part")
+    part = await part_file(target)
     process = await asyncio.create_subprocess_exec(
         *as_user(["dd", f"if={path}", f"of={part}", f"bs={COPY_BLOCK}", "oflag=dsync", "status=none"]), env=clean_env(),
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
@@ -2353,6 +2384,7 @@ async def copy_file(job, path, target):
             await process.wait()
         if os.path.lexists(part):
             await asyncio.to_thread(remove_user_paths, [part])
+        state.parts.discard(os.path.basename(part))
 
 
 async def move_file(path, target):
@@ -2703,6 +2735,10 @@ class State:
         # The copy or move job (start_transfer) and its task; None before the first.
         self.transfer = None
         self.transfer_task = None
+        # Names of the hidden files recordings are being copied to now (part_file), for
+        # remove_old_parts to leave alone; none is added while that is at work.
+        self.parts = set()
+        self.parts_lock = asyncio.Lock()
         self.reset_capture()
 
     def reset_capture(self):
@@ -2741,7 +2777,8 @@ class State:
         self.display_changed = False
         self.panel_saved = None
         # What the replay keeps and where, while this is its capture (start_replay):
-        # {"seconds", "bytes", "place", "settings", "external"}.
+        # {"seconds", "bytes", "place", "need" (replay_need), "since" (when what it holds
+        # began), "settings", "external"}.
         self.keeping = None
         # CompositeColors, when this recording sets original colors by it ("auto").
         self.composite_colors = None
@@ -5031,7 +5068,7 @@ async def mux_recording(work_dir, method, mic_mode="mix", stamp=None, repair=Fal
         await save_step(command, timeout, "ffmpeg")
         if into and not same_device(part, into):
             # Copied over under a hidden name first, as mv would write the recording itself.
-            part = os.path.join(into, f".{name}.part")
+            part = await part_file(os.path.join(into, name))
             made.append(part)
             await save_step(["dd", f"if={made[0]}", f"of={part}", f"bs={COPY_BLOCK}", "status=none"], timeout, "dd")
         if removable:
@@ -5046,6 +5083,8 @@ async def mux_recording(work_dir, method, mic_mode="mix", stamp=None, repair=Fal
         # The capture is left, to save again; what was made of it takes its room.
         await asyncio.to_thread(remove_user_paths, made)
         raise
+    finally:
+        state.parts.discard(f".{name}.part")
     await asyncio.to_thread(remove_user_paths, [work_dir], True)
     if removable:
         # Else a drive pulled out soon has the capture again, saved a second time.
@@ -5054,8 +5093,11 @@ async def mux_recording(work_dir, method, mic_mode="mix", stamp=None, repair=Fal
 
 
 async def save_step(command, timeout, name):
-    """Run one command of saving a capture as the user; RuntimeError when it fails."""
-    code, message = await run_user(command, timeout=timeout)
+    """Run one command of saving a capture as the user; RuntimeError when it fails. It is
+    killed as the plugin ends, however it does: Decky kills the plugin 5 s after asking it
+    to end, and a command left running would write into the file recover_leftovers makes
+    next. Inside as_user, as setting the user clears the request."""
+    code, message = await run_user(["setpriv", "--pdeathsig", "KILL", *command], timeout=timeout)
     if code != 0:
         raise RuntimeError(message.strip()[-200:] or f"{name} exited with {code}")
 
@@ -5087,7 +5129,9 @@ async def run_comparison(seconds=COMPARE_SECONDS):
 
 
 async def recover_leftovers():
-    """Save capture folders left by a crash, so the recording is not lost."""
+    """Save capture folders left by a crash, so the recording is not lost, and clear away
+    the copies it left unfinished."""
+    await remove_old_parts()
     # The default folder too, in case the save folder changed since the crash. The
     # replay's clips wait in REPLAY_DIR for the save folder.
     folders = list(dict.fromkeys((output_dir(), OUTPUT_DIR, REPLAY_DIR)))
@@ -5285,6 +5329,15 @@ def replay_room(need):
     return need * 2 + REPLAY_SSD_SPARE
 
 
+def clip_room(need, limit, share=1, place="memory"):
+    """Bytes free on the internal drive that saving a clip takes: its captures and the MP4
+    made of them there (write_replay). Kept on the SSD, it is let go of there once its
+    captures are written, which leaves the MP4 that room. Of a replay of need bytes kept
+    within limit, the clip is share; a scene can take half as much again as the bit rate
+    set. What replay_room asks for is enough for it, up to the longest at the highest."""
+    return round(min(need * share * 1.5, limit) * (1 if place == "ssd" else 2))
+
+
 def ssd_room():
     try:
         return shutil.disk_usage(USER_HOME).free
@@ -5329,6 +5382,8 @@ def replay_view():
     """What the panel shows of it."""
     size = recording_size(state.screen, state.prefs["max_height"])
     need, room = replay_need(size), ssd_room()
+    to_save = clip_room(need, REPLAY_MEMORY_LIMIT)
+    short = room < to_save
     if state.keeping and state.keeping["place"] == "ssd":
         room += need  # what it takes now
     suits, place = replay_places(need, room, memory_available())
@@ -5346,6 +5401,8 @@ def replay_view():
         "memory_seconds": min(state.prefs["replay_seconds"],
                               int(state.prefs["replay_seconds"] * REPLAY_MEMORY_LIMIT / need)),
         "ssd_room": replay_room(need),
+        # What saving one from memory needs free, when that is not there; else 0.
+        "clip_room": to_save if short else 0,
         "ssd_hour": need * 3600 // state.prefs["replay_seconds"],
     }
 
@@ -5359,7 +5416,7 @@ def choose_keeping(screen):
     if place == "ssd" and suits["ssd"] == "bad":
         raise RuntimeError(f"No space left on device: the replay needs {replay_room(need) / 10 ** 9:.1f} GB free")
     return {"seconds": state.prefs["replay_seconds"], "bytes": replay_limit(place, need), "place": place,
-            "settings": replay_settings(), "external": external_display()}
+            "need": need, "since": time.monotonic(), "settings": replay_settings(), "external": external_display()}
 
 
 async def start_replay():
@@ -5406,6 +5463,17 @@ async def end_replay(error=""):
             log.info("replay ended")
         state.reset_capture()
         publish()
+
+
+async def end_if_kept(keeping, error):
+    """end_replay for what keep_replay found of the replay it looked after (keeping, None
+    while it started one), and error again; "" when that one has been ended meanwhile, as
+    for a recording: what it looked like then is no failure."""
+    async with state.lock:
+        if keeping is not None and state.keeping is not keeping:
+            return ""
+        await end_replay(error)
+        return error
 
 
 async def ask_zerocopy(video, **command):
@@ -5540,19 +5608,18 @@ async def keep_replay():
                     state.replay_wake.clear()
                     await state.replay_wake.wait()
                 continue
+            keeping = state.keeping
             try:
-                if state.keeping is None:
+                if keeping is None:
                     error = await start_replay()
                 else:
                     error = await replay_over()
                     if error is not None:
-                        async with state.lock:
-                            await end_replay(error)
+                        error = await end_if_kept(keeping, error)
             except Exception as unforeseen:
-                log.exception("the replay's watch failed")
-                error = repr(unforeseen)
-                async with state.lock:
-                    await end_replay(error)
+                error = await end_if_kept(keeping, repr(unforeseen))
+                if error:
+                    log.exception("the replay's watch failed")
             if error and failed is not None and time.monotonic() - failed < REPLAY_STEADY_SEC:
                 state.replay_wanted = state.prefs["replay"] = False
                 save_prefs()
@@ -5602,23 +5669,31 @@ def save_replay():
     state.replay_asked.add(written)
     written.add_done_callback(state.replay_asked.discard)
     state.replay_saves[folder] = asyncio.create_task(
-        write_replay(folder, stamp, state.video, state.capture_log, written, state.method, state.prefs["mic_mode"]))
+        write_replay(folder, stamp, state.keeping, state.video, state.capture_log, written, state.method,
+                     state.prefs["mic_mode"]))
     publish()
     return True
 
 
-async def write_replay(folder, stamp, video, capture_log, written, method, mic_mode):
+async def write_replay(folder, stamp, keeping, video, capture_log, written, method, mic_mode):
     """One clip: its captures, which zerocopy.Replay writes in folder (written is set
     then), then the MP4 in the save folder. Where that is missing, the clip is kept until
     it is back (notice_save_folder_back), as is one that could not be saved
-    (recover_leftovers)."""
+    (recover_leftovers). Without room for it nothing is asked of zerocopy.Replay, which
+    lets go of what it writes: the scene is still there once there is room."""
     captured = False
     try:
+        now = time.monotonic()
+        needed = clip_room(keeping["need"], keeping["bytes"], min((now - keeping["since"]) / keeping["seconds"], 1),
+                           keeping["place"])
+        if ssd_room() < needed:
+            raise RuntimeError(f"No space left on device: saving the replay needs {needed / 10 ** 6:.0f} MB free")
         # As the user, who the capture runs as.
         code, output = await run_user(["mkdir", "-p", "--", folder])
         if code != 0:
             raise RuntimeError(f"could not make {folder}: {output.strip()}")
         await ask_zerocopy(video, save=folder)
+        keeping["since"] = now
         while folder not in capture_log.saves and video.returncode is None:
             await asyncio.sleep(0.05)
         if folder not in capture_log.saves:

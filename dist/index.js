@@ -1093,6 +1093,7 @@ const STRINGS = {
         "replay.ssd.good": "Writes about {size} {unit} an hour to the SSD while recording",
         "replay.ssd.possible": "Memory is enough. The SSD would be written to at about {size} {unit} an hour",
         "replay.ssd.bad": "Needs at least {size} {unit} free on the internal drive",
+        "replay.room": "Saving a replay needs at least {size} {unit} free on the internal drive",
         "locked.recording": "Cannot be changed while recording",
         "locked.recording.mic": "Only the mic can change while recording",
         "locked.replay": "Cannot be changed during a replay",
@@ -1404,6 +1405,7 @@ const STRINGS = {
         "replay.ssd.good": "녹화하는 동안 SSD에 한 시간에 약 {size}{unit}를 씁니다",
         "replay.ssd.possible": "메모리로 충분합니다. SSD에 두면 한 시간에 약 {size}{unit}를 씁니다",
         "replay.ssd.bad": "내장 저장소에 빈 공간이 {size}{unit} 이상 필요합니다",
+        "replay.room": "리플레이를 저장하려면 내장 저장소에 빈 공간이 {size}{unit} 이상 필요합니다",
         "locked.recording": "녹화 중에는 바꿀 수 없습니다",
         "locked.recording.mic": "녹화 중에는 마이크만 바꿀 수 있습니다",
         "locked.replay": "리플레이 녹화 중에는 바꿀 수 없습니다",
@@ -2758,6 +2760,8 @@ function StoreSlider({ suits, store, onChange }) {
 // What the choice comes to: how it suits, in its color, and why.
 function storeAdvice(replay, store) {
     const { suits, auto_place: place } = replay;
+    // Too little free to save one from memory (StoreNote says so): not said of the SSD as well.
+    const full = suits.ssd === "bad" && !replay.clip_room;
     const why = {
         memory: () => t(`replay.memory.${suits.memory}`, { length: replayLength(replay.memory_seconds) }),
         ssd: () => t(`replay.ssd.${suits.ssd}`, aboutSize(suits.ssd === "bad" ? replay.ssd_room : replay.ssd_hour)),
@@ -2767,18 +2771,20 @@ function storeAdvice(replay, store) {
         return { color, head: t(`replay.${suits[store]}`), why: [why[store]()] };
     // All of it fits nowhere: why not, for both.
     if (suits.auto === "bad")
-        return { color, head: t("replay.auto.bad"), why: [why.memory(), why.ssd()] };
+        return { color, head: t("replay.auto.bad"), why: [why.memory(), ...(full ? [why.ssd()] : [])] };
     return {
         color,
         head: t("replay.auto", { word: t(`replay.${suits.auto}`), store: t(`replay.auto.${place}`) }),
         // On the SSD though memory would hold it, as little of that is free: not that memory would do.
-        why: suits.auto === "good" ? (place === "ssd" ? [t("replay.ssd.good", aboutSize(replay.ssd_hour))] : []) : [why.memory(), ...(suits.ssd === "bad" ? [why.ssd()] : [])],
+        why: suits.auto === "good" ? (place === "ssd" ? [t("replay.ssd.good", aboutSize(replay.ssd_hour))] : []) : [why.memory(), ...(full ? [why.ssd()] : [])],
     };
 }
 function StoreNote({ replay, prefs }) {
     const { color, head, why } = storeAdvice(replay, prefs.replay_store);
     const [width, height] = replay.size;
-    return h("div", { style: NOTE }, h("div", null, t("replay.size", { ...aboutSize(replay.bytes), width, height, length: replayLength(prefs.replay_seconds) })), h("div", { style: { color, fontWeight: "bold" } }, head), ...why.map((line) => h("div", { key: line }, line)), ["on", "starting"].includes(replay.state) ? h("div", { key: "anew" }, t("replay.anew")) : null);
+    return h("div", { style: NOTE }, h("div", null, t("replay.size", { ...aboutSize(replay.bytes), width, height, length: replayLength(prefs.replay_seconds) })), h("div", { style: { color, fontWeight: "bold" } }, head), ...why.map((line) => h("div", { key: line }, line)), 
+    // Kept on the SSD, it would not start with so little: that is said already.
+    replay.clip_room && prefs.replay_store !== "ssd" ? h("div", { key: "room", style: { color: WARN_COLOR } }, t("replay.room", aboutSize(replay.clip_room))) : null, ["on", "starting"].includes(replay.state) ? h("div", { key: "anew" }, t("replay.anew")) : null);
 }
 // The button beside the record card, as tall as the card and folding with it, to its
 // icon alone (the panel's --sr-card-fold). It has the card's edge in focus too. Faint

@@ -3080,6 +3080,114 @@ class Lifecycle(unittest.TestCase):
                 with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGKILL)  # what a failing run leaves
 
+    def test_a_save_ends_with_the_plugin(self):
+        """The plugin killed while saving, as Decky does 5 s after asking it to end: its
+        ffmpeg goes too, so that recovering the capture has the file to itself."""
+        work_dir = os.path.join(self.temp.name, ".rec-20261225-120000")
+        os.makedirs(work_dir)
+        seconds = 400
+        subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", f"testsrc2=s=320x200:r=10:d={seconds}", "-c:v", "libx264",
+                                             "-preset", "ultrafast", os.path.join(work_dir, "video.mkv")], check=True)
+        for name in ("audio", "mic"):  # mixed into one, which takes a while
+            subprocess.run(main.ffmpeg_base() + ["-f", "lavfi", "-i", f"sine=f=440:d={seconds}", "-ac", "2", "-c:a", "pcm_s16le",
+                                                 os.path.join(work_dir, name + ".mka")], check=True)
+        script = ("import asyncio, sys\n"
+                  f"sys.path.insert(0, {str(pathlib.Path(main.__file__).resolve().parent)!r})\n"
+                  "import main\n"
+                  "main.state = main.State()\n"
+                  "asyncio.run(main.mux_recording(sys.argv[1], 'kms'))\n")
+        plugin = subprocess.Popen([sys.executable, "-I", "-c", script, work_dir])
+        left = []
+        try:
+            for _ in range(500):
+                if main.file_has_data(os.path.join(work_dir, main.SAVE_PART)):
+                    break
+                time.sleep(0.02)
+            with open(f"/proc/{plugin.pid}/task/{plugin.pid}/children") as file:
+                left = [int(child) for child in file.read().split()]
+            self.assertTrue(left, "the save was over too soon")
+            plugin.kill()
+            plugin.wait()
+            for _ in range(20):
+                if not any(os.path.exists(f"/proc/{pid}") for pid in left):
+                    break
+                time.sleep(0.05)
+            self.assertEqual([pid for pid in left if os.path.exists(f"/proc/{pid}")], [])
+        finally:
+            plugin.kill()
+            plugin.wait()
+            for pid in left:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)  # what a failing run leaves
+        main.state = main.State()
+        asyncio.run(main.recover_leftovers())
+        self.assertEqual((main.state.error, main.state.finished), ("", 1), main.state.error_detail)
+        self.assertFalse(os.path.exists(work_dir))
+        self.assertEqual(subprocess.run(["ffmpeg", "-v", "error", "-i", main.state.last_file, "-f", "null", "-"],
+                                        capture_output=True, text=True).stderr, "")
+        length = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                                 main.state.last_file], capture_output=True, text=True, check=True).stdout
+        self.assertAlmostEqual(float(length), seconds, delta=0.2)
+
+    def test_unfinished_copies_are_cleared_away(self):
+        """As the plugin loads and as the save folder comes back; only files it made, and
+        not one being copied."""
+        old = ".Recording_20261225-120000_pw_replay.mp4.part"
+        others = ("Recording_20261225-120000_pw.mp4", "Recording_20261225-120000_pw.mp4.part", ".Recording_.mp4.part",
+                  ".Recording_20261225 120000.mp4.part", ".Recording_20261225-120000_pw.mkv.part", ".notes.mp4.part",
+                  ".Recording_20261225-120000_pw.mp4.part2", ".Recording_20261225-120000_pw.mp4")
+        linked = ".Recording_20261225-120001_pw.mp4.part"
+        folder = ".Recording_20261225-120002_pw.mp4.part"
+        copying = ".Recording_20261225-120003_pw.mp4.part"
+        source = os.path.join(self.temp.name, "source")
+        os.mkdir(source)
+        source = os.path.join(source, copying[1:-len(".part")])
+        os.mkfifo(source)
+
+        def path(name):
+            return os.path.join(self.temp.name, name)
+
+        def write_old():
+            with open(path(old), "w") as file:
+                file.write("half of it")
+
+        async def scenario():
+            for name in others:
+                open(path(name), "w").close()
+            os.symlink(path(others[0]), path(linked))
+            os.mkdir(path(folder))
+            job = {"cancel": False, "process": None, "current_bytes": 0}
+            with open(source, "r+b", buffering=0) as feed:  # both ends, so that dd waits for more
+                task = asyncio.create_task(main.copy_file(job, source, path(copying[1:-len(".part")])))
+                while not os.path.exists(path(copying)):
+                    await asyncio.sleep(0.01)
+                write_old()
+                with RootWatch(self.temp.name) as watch:
+                    await main.recover_leftovers()
+                self.assertEqual(watch.writes + watch.root_commands, [])
+                self.assertEqual([command for _, command in watch.user_commands], [["rm", "-f", "--", path(old)]])
+                self.assertFalse(os.path.lexists(path(old)))
+                write_old()
+                main.state.output_present = False
+                main.notice_save_folder_back()
+                for _ in range(200):
+                    if not os.path.lexists(path(old)):
+                        break
+                    await asyncio.sleep(0.01)
+                left = set(os.listdir(self.temp.name))
+                self.assertNotIn(old, left)
+                self.assertLessEqual({*others, linked, folder, copying}, left)
+                feed.write(b"all of it")
+            self.assertTrue(await task)
+            with open(path(copying[1:-len(".part")]), "rb") as file:
+                self.assertEqual(file.read(), b"all of it")
+            # Nothing copies it any more: one of its name is an old one again.
+            os.rename(path(copying[1:-len(".part")]), path(copying))
+            await main.recover_leftovers()
+            self.assertFalse(os.path.exists(path(copying)))
+        main.state = main.State()
+        asyncio.run(scenario())
+
     def test_sleep_watch_commands(self):
         listen, hold = main.sleep_watch_cmds()
         self.assertEqual(listen[:2], ["gdbus", "monitor"])
@@ -5235,7 +5343,7 @@ gamescope.config.known_displays.panel = {
 
         def failing(pulled, what):
             async def run(command, timeout=10):
-                if command != ["sync", "--", what]:
+                if ends_with_plugin(command) != ["sync", "--", what]:
                     return await run_user(command, timeout)
                 main.drive_gone = lambda path: pulled
                 return 1, "sync: error syncing: Input/output error"
@@ -5675,6 +5783,19 @@ class ReplayChoices(unittest.TestCase):
                 self.assertEqual(main.replay_places(need, free, available),
                                  (dict(zip(("memory", "ssd", "auto"), suits)), place))
 
+    def test_what_saving_one_needs(self):
+        prefs, mb = main.state.prefs, 10 ** 6
+        limit = main.REPLAY_MEMORY_LIMIT
+        need = main.replay_need((1280, 800))
+        self.assertEqual(round(main.clip_room(need, limit) / mb), 137)
+        self.assertEqual(round(main.clip_room(need, limit, 0.1) / mb), 14)
+        prefs["replay_seconds"] = 300
+        # No more than memory holds.
+        self.assertEqual(main.clip_room(main.replay_need((1280, 800)), limit), 1024 * mb)
+        for free, room in ((1024 * mb - 1, 1024 * mb), (1024 * mb, 0)):
+            with self.subTest(free), unittest.mock.patch.multiple(main, memory_available=lambda: 4 * self.GB, ssd_room=lambda: free):
+                self.assertEqual(main.replay_view()["clip_room"], room)
+
     def test_the_choice_and_its_limits(self):
         prefs = main.state.prefs
         with unittest.mock.patch.multiple(main, memory_available=lambda: 4 * self.GB, external_display=lambda: False,
@@ -5917,6 +6038,38 @@ while True:
         self.assertEqual(self.asked()[-1], "ended")
         self.assertEqual([name.split("_", 2)[2] for name in self.recordings()], ["pw_replay.mp4", "kms.mp4"])
 
+    def test_a_recordings_start_is_no_failure_of_it(self):
+        """The watch wakes just as a recording ends the replay's capture, twice within the
+        minute after which it would be turned off."""
+        undo, over = main.undo_display, main.replay_over
+
+        async def slow_undo():
+            main.state.replay_wake.set()
+            await asyncio.sleep(0.1)
+            await undo()
+
+        async def failing():
+            result = await over()
+            if result:
+                raise AttributeError(result)
+            return result
+
+        async def scenario():
+            for _ in range(2):
+                await self.until(self.on)
+                with unittest.mock.patch.object(main, "undo_display", slow_undo):
+                    await main.start_recording("kms")
+                self.assertEqual(main.state.status, "recording", main.state.error_detail)
+                await asyncio.sleep(0.3)
+                self.assertEqual((main.state.replay_wanted, main.state.error), (True, ""), main.state.error_detail)
+                await main.finish_recording()
+            await self.until(self.on)
+        for watch in (over, failing):
+            with self.subTest(watch.__name__), unittest.mock.patch.object(main, "_zerocopy_ok", False), \
+                    unittest.mock.patch.object(main, "replay_over", watch), \
+                    unittest.mock.patch.object(main, "zerocopy_supported", self.supported_for_pipewire):
+                self.run_replay(scenario)
+
     async def supported_for_pipewire(self):
         return bool(main.state.keeping)
 
@@ -6130,6 +6283,83 @@ while True:
             self.assertEqual(os.listdir(main.REPLAY_DIR), [])
             self.assertTrue(self.on())
         self.run_replay(scenario)
+
+    def test_a_full_drive_leaves_the_scene(self):
+        """Without room for the clip nothing is asked of zerocopy.py, which would let go of
+        what it holds; it is saved once there is."""
+        free = [0]
+
+        async def scenario():
+            await self.until(self.on)
+            main.state.keeping["since"] -= 60
+            for free[0] in (0, main.clip_room(main.replay_need((1280, 800)), main.REPLAY_MEMORY_LIMIT) - 1):
+                main.state.error = ""
+                self.assertGreater(main.replay_view()["clip_room"], 0)
+                self.assertTrue(main.save_replay())
+                await self.until(lambda: not main.state.replay_saves)
+                self.assertEqual((main.state.error, main.state.finished), ("replay_not_saved", 0))
+                self.assertEqual(main.log_reason(main.state.error_detail)["code"], "space")
+                main.state.replay_pressed, main.state.replay_stamp = 0.0, ""
+            self.assertEqual(len(self.asked()), 1)
+            self.assertEqual(os.listdir(main.REPLAY_DIR), [])
+            self.assertTrue(self.on())
+            free[0] += 1
+            self.assertEqual(main.replay_view()["clip_room"], 0)
+            self.assertTrue(main.save_replay())
+            await self.until(lambda: not main.state.replay_saves)
+            self.assertEqual((main.state.finished, len(self.starts())), (1, 1), main.state.error_detail)
+            # It holds only what came since: that needs less.
+            free[0] //= 2
+            main.state.replay_pressed, main.state.replay_stamp = 0.0, ""
+            self.assertTrue(main.save_replay())
+            await self.until(lambda: not main.state.replay_saves)
+            self.assertEqual(main.state.finished, 2, main.state.error_detail)
+        with unittest.mock.patch.object(main, "ssd_room", lambda: free[0]):
+            self.run_replay(scenario, replay_store="memory")
+
+    def test_what_starts_on_the_ssd_can_be_saved(self):
+        """With just the room to start there, a full replay is saved, though its scenes took
+        half as much again as the bit rate set."""
+        free = [10 ** 11]
+
+        async def scenario():
+            await self.until(self.on)
+            self.assertEqual(main.state.keeping["place"], "ssd")
+            saved = 0
+            for need in (5 * 10 ** 8, 10 ** 9, 19 * 10 ** 8):  # the last is 5 minutes at 50 Mbps
+                start = main.replay_room(need)
+                for kept, enough in ((need, True), (need * 3 // 2, True), (start - need * 3 // 2 + 1, False)):
+                    with self.subTest(need=need, kept=kept):
+                        main.state.keeping.update(need=need, bytes=main.replay_limit("ssd", need), since=time.monotonic() - 400)
+                        main.state.error, main.state.replay_pressed, main.state.replay_stamp = "", 0.0, ""
+                        free[0] = start - kept
+                        self.assertTrue(main.save_replay())
+                        await self.until(lambda: not main.state.replay_saves)
+                        saved += enough
+                        self.assertEqual(main.state.error, "" if enough else "replay_not_saved", main.state.error_detail)
+                        self.assertEqual(main.state.finished, saved)
+        with unittest.mock.patch.object(main, "ssd_room", lambda: free[0]):
+            self.run_replay(scenario, replay_store="ssd")
+
+    def test_a_clip_being_copied_is_no_old_one(self):
+        """The clean-up runs while a clip is copied to the save folder."""
+        saving, seen = main.save_step, []
+
+        async def step(command, timeout, name):
+            await saving(command, timeout, name)
+            if name == "dd":
+                await main.remove_old_parts()
+                seen.extend(entry for entry in os.listdir(self.temp.name) if entry.endswith(".part"))
+
+        async def scenario():
+            await self.until(self.on)
+            main.save_replay()
+            await self.until(lambda: not main.state.replay_saves)
+            self.assertEqual((main.state.finished, main.state.error), (1, ""), main.state.error_detail)
+            self.assertEqual(main.state.parts, set())
+        with unittest.mock.patch.object(main, "save_step", step):
+            self.run_replay(scenario)
+        self.assertEqual(len(seen), 1)
 
     def test_only_while_a_game_runs(self):
         async def scenario():
