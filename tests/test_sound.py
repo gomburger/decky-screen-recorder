@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import unittest.mock
 import wave
@@ -134,6 +135,29 @@ class Encoding(unittest.TestCase):
                 self.assertEqual(len(found), len(true))
                 for at, expected in zip(found, true):
                     self.assertAlmostEqual(at, expected, delta=1.5)
+
+    def test_a_microphones_two_channels_are_made_one(self):
+        """By libswresample as here, and here where it is not to be had or fails."""
+        rng = random.Random(5)
+        pieces = [array.array("f", [rng.uniform(-1, 1) for _ in range(2 * count)]) for count in (sound.PIECE, 1, 700, sound.PIECE)]
+        for codec, gain in sound.MONO_GAIN.items():
+            want = [[(left + right) * gain for left, right in zip(piece[0::2], piece[1::2])] for piece in pieces]
+            lib = types.SimpleNamespace(util=self.av.util, codec=types.SimpleNamespace())
+            mixed = sound.Mono(self.av, gain)
+            self.assertTrue(mixed.context)
+            broken = sound.Mono(self.av, gain)
+            broken.lib = types.SimpleNamespace(swr_convert=lambda *args: -22, swr_free=self.av.codec.swr_free)
+            missing = sound.Mono(lib, gain)
+            self.assertFalse(missing.context)
+            for name, mono in (("library", mixed), ("broken", broken), ("missing", missing)):
+                with self.subTest(codec, by=name):
+                    for piece, expected in zip(pieces, want):
+                        made = mono(piece.tobytes())
+                        self.assertEqual(len(made), len(expected))
+                        self.assertLess(max(abs(a - b) for a, b in zip(made, expected)), 5e-7)
+                    mono.close()
+                    mono.close()
+                    self.assertFalse(mono.context)
 
     def test_the_cards_clock_is_made_up_for_unheard(self):
         """A clock 500 ppm off, 10 ms in the end: a sample at a time, never silence."""

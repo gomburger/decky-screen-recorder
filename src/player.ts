@@ -4,11 +4,11 @@ import { openFilePicker, toaster } from "@decky/api";
 import { DialogButton, Focusable, GamepadButton, ModalRoot, showModal, staticClasses } from "@decky/ui";
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { cancelTransfer, deleteRecording, getState, listDrives, listenState, mountDrive, removableDrives, removeDrive, transferRecordings } from "./backend";
+import { cancelTransfer, deleteRecording, getState, listDrives, listenState, mountDrive, removableDrives, removeDrive, transferRecordings, viewerUsable } from "./backend";
 import { GuardedConfirmModal, guardOpenEcho, markModalShown } from "./focus";
-import { indexAfterDelete, pixelExactBox, skipPast, transferLine, videoLabel } from "./pure";
+import { fittingSize, indexAfterDelete, pixelExactBox, skipPast, transferLine, videoLabel } from "./pure";
 import type { Skip } from "./pure";
-import { ButtonGlyph, ERROR_COLOR, FOLDER_PICKER, LineIcon, MODAL_TITLE, NOTE, WARN_COLOR, h, recordingName, t } from "./shared";
+import { ButtonGlyph, ERROR_COLOR, FOLDER_PICKER, HdrBadge, LineIcon, MODAL_TITLE, NOTE, WARN_COLOR, h, recordingName, t } from "./shared";
 import { fitFilePicker, fitPlayerDialog, narrowDialog } from "./steam-internals";
 
 // Recording list and player. The backend serves the files on 127.0.0.1 (Steam's
@@ -214,18 +214,25 @@ function TransferModal({ closeModal }: any) {
             h(DialogButton, { style: PLAYER_BUTTON, onClick: () => closeModal?.() }, job.running ? t("transfer.hide") : t("ok"))));
 }
 
-// Copy, move or delete the recording the player shows: copy as two sheets, move as
-// an arrow into a folder, delete as a bin; the button that opens it, the menu sign in a box.
+// Watch in HDR, copy, move or delete the recording the player shows: a screen, copy as two sheets, move as
+// an arrow into a folder, delete as a bin.
 const OPTIONS_WIDTH = 280;
 const OPTION_ICONS: Record<string, any[]> = {
+    watch_hdr: [["rect", { x: 2.5, y: 4, width: 19, height: 13, rx: 2 }], ["path", { d: "M8 20.5h8" }], ["path", { d: "M10.3 7.8v5.4l4.5-2.7z", fill: "currentColor", strokeWidth: 1 }]],
     copy: [["rect", { x: 8.5, y: 8.5, width: 12.5, height: 12.5, rx: 2 }], ["path", { d: "M15.5 8.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8.5a2 2 0 0 0 2 2h3.5" }]],
     move: [["path", { d: "M3 6.5a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" }], ["path", { d: "M8.5 13.5h7M12.5 10.5l3 3-3 3" }]],
     delete: [["path", { d: "M4 7h16M9.5 7V4.5h5V7M6 7l1 12.2A2 2 0 0 0 9 21h6a2 2 0 0 0 2-1.8L18 7M10 11v6M14 11v6" }]],
-    options: [["rect", { x: 3, y: 3, width: 18, height: 18, rx: 3.5 }], ["path", { d: "M7.5 8.5h9M7.5 12h9M7.5 15.5h9" }]],
 };
 const ICON_LABEL = { display: "flex", alignItems: "center", justifyContent: "center", gap: "9px" };
 
-function OptionsModal({ onChoose, canDelete, busy, closeModal }: any) {
+// What opens it: the menu sign on a badge as high as the HDR one beside it. A unit is a pixel of
+// Deck's screen (24 px are 36), which its lines keep to: between two they came out blurred.
+function MenuBadge() {
+    return h("svg", { viewBox: "0 0 54 36", width: 36, height: 24, style: { display: "block", background: "#3d4450", borderRadius: "4px" } },
+        ...[9, 16, 23].map((y) => h("rect", { x: 17, y, width: 20, height: 3, rx: 1.5, fill: "#ffffff" })));
+}
+
+function OptionsModal({ onChoose, canWatch, canDelete, busy, closeModal }: any) {
     useEffect(markModalShown, []);
     const title = useRef<any>(null);
     useLayoutEffect(() => narrowDialog(title.current, OPTIONS_WIDTH), []);
@@ -239,7 +246,7 @@ function OptionsModal({ onChoose, canDelete, busy, closeModal }: any) {
     return h(ModalRoot, { closeModal },
         h("div", { ref: title, className: staticClasses.Title, style: MODAL_TITLE }, t("options")),
         h(Focusable, { "flow-children": "column" },
-            button("copy", busy), button("move", busy), canDelete ? button("delete") : null),
+            canWatch ? button("watch_hdr") : null, button("copy", busy), button("move", busy), canDelete ? button("delete") : null),
         busy ? h("div", { style: NOTE }, t("err.transfer_busy")) : null);
 }
 
@@ -279,6 +286,7 @@ export function useTransferState() {
 // has measured what it really has: at 1500x844 it was 235.
 const PLAYER_CHROME = 222;
 
+const MARK_STYLE = ".sr-mark.gpfocus > * { outline: 2px solid #ffffff; outline-offset: 3px; }";
 const PLAYER_BUTTON = { width: "auto", minWidth: "80px", flex: "0 0 auto" };
 
 // The player's buttons, drawn as Steam draws them, each with what it does.
@@ -293,11 +301,17 @@ function PlayerKeys() {
             ...names.map((name) => h(ButtonGlyph, { key: name, name, height: 18 })), h("span", null, t(key)))));
 }
 
+// What follows the date in the title, smaller where it is too long for the line: a clip made
+// with PipeWire, or a recovered one, beside a counter of three digits.
+const INFO_SIZE = 16;
+const INFO_LEAST_SIZE = 11;
+
 // Plays items[index]; L1 and R1 step to the previous and next recording in the
 // album's order (newest first), stopping at either end. onDelete(item, deleted)
 // asks first and calls deleted once the file is gone: the player stays open on
-// the next recording (indexAfterDelete).
-export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: shared = {}, onDelete, closeModal }: any) {
+// the next recording (indexAfterDelete). onWatch(item, seconds, close) shows it in HDR, in a
+// window of its own, and closes the player for that.
+export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: shared = {}, onDelete, onWatch, closeModal }: any) {
     useEffect(markModalShown, []);
     const video = useRef<any>(null);
     const holder = useRef<any>(null);
@@ -340,7 +354,6 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
     }, [index, items]);
     // The date in the title's size; the method goes with the size and frame rate.
     const [date, method] = recordingName(item).split(" · ");
-    const infoText = [method, videoLabel(infos[item.name])].filter(Boolean).join(" · ");
     const step = (by: number) => {
         const next = index + by;
         if (next < 0 || next >= items.length) return;
@@ -463,6 +476,30 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
             setIndex(next);
         });
     };
+    // An HDR recording can be watched in HDR where the backend says so.
+    const isHdr = !!infos[item.name]?.hdr;
+    const [usable, setUsable] = useState<boolean | null>(null);
+    useEffect(() => {
+        if (isHdr && onWatch) viewerUsable().then((can: any) => setUsable(can === true)).catch(() => setUsable(false));
+    }, [isHdr]);
+    const canWatch = isHdr && !!usable && !!onWatch;
+    // HDR is told by the badge under the video, and here only where there is none.
+    const infoText = [method, videoLabel({ ...infos[item.name], hdr: isHdr && (!onWatch || usable === false) })].filter(Boolean).join(" · ");
+    const titleLine = useRef<any>(null);
+    const infoPart = useRef<any>(null);
+    useLayoutEffect(() => {
+        const line = titleLine.current, info = infoPart.current;
+        if (!line || !info) return;
+        info.style.fontSize = `${INFO_SIZE}px`;
+        info.style.fontSize = `${fittingSize(INFO_SIZE, info.offsetWidth, line.scrollWidth - line.clientWidth, INFO_LEAST_SIZE)}px`;
+    }, [date, infoText, index, items.length, boxMax]);
+    const watch = () => {
+        const element = video.current;
+        element?.pause();
+        // From here on, or anew where this had come to its end.
+        const { currentTime = 0, duration = 0 } = element ?? {};
+        onWatch(item, duration - currentTime > 1 ? currentTime : 0, () => closeModal?.());
+    };
     // Copy or move this recording. A move that went through closes the player,
     // as its file has left the save folder; the list behind it follows.
     const transferState = useTransferState();
@@ -473,9 +510,10 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
         if (full) return;
         guardOpenEcho();
         showModal(h(OptionsModal, {
+            canWatch,
             canDelete: !!onDelete,
             busy: !!transfer?.running,
-            onChoose: (action: string) => (action === "delete" ? remove() : startTransfer(action as "copy" | "move")),
+            onChoose: (action: string) => (action === "watch_hdr" ? watch() : action === "delete" ? remove() : startTransfer(action as "copy" | "move")),
         }));
     };
     const startTransfer = (mode: "copy" | "move") => {
@@ -523,13 +561,23 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
             element.load();
         });
     }, [box]);
+    // A picture that is pressed itself, as Steam's badge: no button around it, but room for a
+    // finger, beyond the row's end too.
+    const mark = (label: string, press: () => void, picture: any) => h(Focusable, {
+        className: `sr-mark sr-mark-${label}`, role: "button", "aria-label": t(label), noFocusRing: true,
+        style: { padding: "8px", margin: "0 -8px", cursor: "pointer" },
+        onActivate: press, onClick: press, onOKActionDescription: t(label),
+        // L1 and R1 step from here too, as from the video.
+        onButtonDown,
+    }, picture);
     return h(ModalRoot, { closeModal },
         // One line on Deck's screen: Steam's Title class is 22 px, and at that size the
         // date, method, size, frame rate and counter (606 px) did not fit its 573 px.
-        // Anything still too long ends in an ellipsis instead of a second line.
+        // Longer ones get smaller, and end in an ellipsis where that is not enough. No line
+        // height of their own: smaller, they made the line higher and the video less so.
         h("div", { className: staticClasses.Title, style: { ...MODAL_TITLE, marginBottom: "6px", display: "flex", alignItems: "center", gap: "12px", fontSize: "20px" } },
-            h("span", { style: { flex: "1 1 auto", minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, date,
-                infoText ? h("span", { style: { color: "#8b929a", fontSize: "16px" } }, ` · ${infoText}`) : null),
+            h("span", { ref: titleLine, style: { flex: "1 1 auto", minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, date,
+                infoText ? h("span", { ref: infoPart, style: { color: "#8b929a", fontSize: `${INFO_SIZE}px`, lineHeight: 0 } }, ` · ${infoText}`) : null),
             h("span", { style: { color: "#8b929a", flex: "0 0 auto", fontVariantNumeric: "tabular-nums" } },
                 `${index + 1} / ${items.length}`)),
         h(Focusable, {
@@ -567,13 +615,10 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
             // Hidden but kept while full: removing it shortened the modal, which
             // moved the video up and down while Steam's focus ring stayed where it
             // was. Up and down are blocked while full, so focus cannot reach it.
-            h(DialogButton, {
-                // An icon alone, the menu sign in a box: with "Options" beside it, the
-                // hint wrapped onto a second line in English.
-                style: { ...PLAYER_BUTTON, minWidth: "64px", paddingLeft: "14px", paddingRight: "14px", visibility: full ? "hidden" : "visible" },
-                "aria-label": t("options"),
-                onClick: options,
-                // L1 and R1 step from here too, as from the video.
-                onButtonDown,
-            }, h("div", { style: ICON_LABEL }, h(LineIcon, { shapes: OPTION_ICONS.options })))));
+            h(Focusable, { "flow-children": "row", style: { display: "flex", alignItems: "center", gap: "16px", flex: "0 0 auto", visibility: full ? "hidden" : "visible" } },
+                h("style", null, MARK_STYLE),
+                canWatch ? mark("watch_hdr", watch, h(HdrBadge)) : null,
+                // The sign alone: with "Options" beside it, the hint wrapped onto a second
+                // line in English.
+                mark("options", options, h(MenuBadge)))));
 }

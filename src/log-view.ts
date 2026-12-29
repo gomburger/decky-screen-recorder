@@ -52,7 +52,7 @@ function Card({ entry, shown }: any) {
     const when = `${["today", "yesterday"].includes(day) ? t(`log.${day}`) : day} ${clock}`;
     const recording = entry.kind === "recording";
     const about = recording ? [`${entry.width}×${entry.height}`, `${entry.fps} FPS`,
-        entry.hdr && entry.hdr !== "external_sdr" ? "HDR → SDR" : "SDR", durationLabel(entry.seconds)].filter(Boolean).join(" · ") : "";
+        entry.hdr10 ? "HDR" : entry.hdr && entry.hdr !== "external_sdr" ? "HDR → SDR" : "SDR", durationLabel(entry.seconds)].filter(Boolean).join(" · ") : "";
     return h(Focusable, { className: "sr-log", focusable: true, style: { borderLeftColor: shown.color } },
         h("div", { style: { display: "flex", justifyContent: "space-between", gap: "12px", fontSize: "14px", lineHeight: "20px" } },
             h("div", { style: { color: "#fff" } }, when + (recording ? ` · ${t(`method.${entry.method}`)}` : "")),

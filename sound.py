@@ -48,7 +48,7 @@ FAR, NEAR = RATE // 100, RATE // 500
 CTX_SAMPLE_RATE, CTX_SAMPLE_FORMAT, CTX_CHANNEL_LAYOUT, CTX_FRAME_SIZE, CTX_INITIAL_PADDING = 344, 348, 352, 376, 396
 FRAME_DATA, FRAME_LINESIZE, FRAME_SAMPLES, FRAME_FORMAT, FRAME_SAMPLE_RATE, FRAME_CHANNEL_LAYOUT = \
     0, 64, 112, 116, 180, 384
-LAYOUT_CHANNELS = 4
+LAYOUT_CHANNELS, LAYOUT_BYTES = 4, 24
 SAMPLE_NONE, SAMPLE_FLOAT, SAMPLE_FLOAT_PLANAR = -1, 3, 8  # AV_SAMPLE_FMT_NONE, FLT, FLTP
 SAMPLE_FORMATS = {"aac": SAMPLE_FLOAT_PLANAR, "opus": SAMPLE_FLOAT}  # what each encoder takes
 SAMPLE_BYTES = 4
@@ -233,12 +233,52 @@ def open_encoder(av, codec, channels, kbps):
     return context
 
 
+class Mono:
+    """(left + right) * gain of interleaved float bytes, as an array: by libswresample, or
+    here where that cannot (45 times as long, 2026-12-27)."""
+
+    def __init__(self, av, gain):
+        self.gain, self.context, self.lib = gain, vp(), av.codec
+        try:
+            # libavcodec's own, found through it: its version is not to be known.
+            alloc, matrix, init = (getattr(self.lib, "swr_" + name) for name in ("alloc_set_opts2", "set_matrix", "init"))
+            self.lib.swr_convert.argtypes = [vp, vp, C.c_int, vp, C.c_int]
+            self.lib.swr_free.argtypes = [vp]
+            alloc.argtypes = [vp, vp, C.c_int, C.c_int, vp, C.c_int, C.c_int, C.c_int, vp]
+            matrix.argtypes, init.argtypes = [vp, vp, C.c_int], [vp]
+            av.util.av_channel_layout_default.argtypes = [vp, C.c_int]
+            stereo, mono = (C.create_string_buffer(LAYOUT_BYTES) for _ in range(2))
+            av.util.av_channel_layout_default(stereo, 2)
+            av.util.av_channel_layout_default(mono, 1)
+            if (alloc(C.byref(self.context), mono, SAMPLE_FLOAT, RATE, stereo, SAMPLE_FLOAT, RATE, 0, None) < 0
+                    or matrix(self.context, (C.c_double * 2)(gain, gain), 2) < 0 or init(self.context) < 0):
+                self.close()
+        except AttributeError:
+            self.context = vp()
+
+    def __call__(self, samples):
+        stereo = array.array("f", samples)
+        count = len(stereo) // 2
+        if self.context:
+            mono = array.array("f", bytes(count * SAMPLE_BYTES))
+            made = self.lib.swr_convert(self.context, C.byref(vp(mono.buffer_info()[0])), count,
+                                        C.byref(vp(stereo.buffer_info()[0])), count)
+            if made == count:
+                return mono
+            self.close()
+        return array.array("f", [(left + right) * self.gain for left, right in zip(stereo[0::2], stereo[1::2])])
+
+    def close(self):
+        if self.context:
+            self.lib.swr_free(C.byref(self.context))
+
+
 class SoundEncoder:
     """Stereo samples, as they come, into an encoded file without holes, each where its
     time puts it. output: the file's path, or zerocopy.Replay.into's."""
 
     def __init__(self, av, output, codec, kbps, mono=False, what="sound"):
-        self.av, self.mono, self.channels = av, MONO_GAIN[codec] if mono else 0, 1 if mono else CHANNELS
+        self.av, self.mono, self.channels = av, Mono(av, MONO_GAIN[codec]) if mono else None, 1 if mono else CHANNELS
         self.planar = SAMPLE_FORMATS[codec] == SAMPLE_FLOAT_PLANAR
         u, c = av.util, av.codec
         type_frames(av)
@@ -265,10 +305,7 @@ class SoundEncoder:
     def put(self, samples, at_us):
         """A piece: interleaved stereo float bytes, and its first sample's time in us,
         counted from the first piece's."""
-        piece = array.array("f", samples)
-        if self.mono:
-            gain = self.mono
-            piece = array.array("f", [(left + right) * gain for left, right in zip(piece[0::2], piece[1::2])])
+        piece = self.mono(samples) if self.mono else array.array("f", samples)
         off = round(at_us * RATE / 1e6) - self.taken  # above 0: there is a hole before it
         if abs(off) < FAR and not self.leaving_out:
             off = 0 if abs(off) < NEAR else 1 if off > 0 else -1
@@ -343,6 +380,8 @@ class SoundEncoder:
                 self.muxer.close()
             except RuntimeError:
                 pass
+        if self.mono:
+            self.mono.close()
         self.av.codec.av_packet_free(C.byref(self.packet))
         self.av.util.av_frame_free(C.byref(self.frame))
         self.av.codec.avcodec_free_context(C.byref(self.context))

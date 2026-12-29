@@ -6,7 +6,8 @@ import manifest from "@decky/manifest";
 import { listenState } from "./backend";
 import { App } from "./panel";
 import { h } from "./shared";
-import { addHeaderIcon, freeSystemButtons, holdMenuBlur, loadRecordingSounds, unwatchDisplaySettings, watchDisplaySettings } from "./steam-internals";
+import { addHeaderIcon, closePluginPage, freeSystemButtons, holdMenuBlur, loadRecordingSounds, unwatchDisplaySettings, watchDisplaySettings } from "./steam-internals";
+import { removeViewers, tidyViewers } from "./viewer";
 import { HeaderIcon, PluginListIcon, busy, checkRecording, notifyHeader, stateTold, stopWatching, watchRecording } from "./watch";
 
 var index = definePlugin(() => {
@@ -18,6 +19,7 @@ var index = definePlugin(() => {
     });
     watchDisplaySettings();
     loadRecordingSounds();
+    tidyViewers(true);
     const removeHeaderIcon = addHeaderIcon(h(HeaderIcon, { key: "screen-recorder" }));
     return {
         name: manifest.name,
@@ -31,6 +33,8 @@ var index = definePlugin(() => {
             holdMenuBlur(false);
             freeSystemButtons();
             unwatchDisplaySettings();
+            removeViewers();
+            closePluginPage(manifest.name);
         },
     };
 });

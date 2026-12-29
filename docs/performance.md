@@ -2,43 +2,60 @@
 
 [한국어](performance.ko.md)
 
-How much does recording slow your game down? Measured with Screen Recorder 1.0.0-beta.1 on a Steam Deck OLED's built-in display. To see what changed since 0.13.0, go to [Compared with 0.13.0](#compared-with-0130).
+How much does recording slow your game down? Measured with Screen Recorder 1.2.0 on a Steam Deck OLED's built-in display, with SteamOS 3.10 and the performance overlay on. To see what changed since earlier versions, go to [Compared with Earlier Versions](#compared-with-earlier-versions).
 
 ## In Short
 
-- **A game that fills the GPU loses about 3–6% of its frame rate.** In Cyberpunk 2077 it was 3.4–4.5%, with KMS and PipeWire close together.
-- **A light game does not slow down.** Placid Plastic Duck Simulator stayed at 90 FPS. Only power went up, by about 0.5 W.
-- **It costs about half as much as Steam's built-in recording.** Under synthetic loads, Steam's recording took 11–12% of the frame rate and about twice the CPU, or two to three times once the extra work it gives gamescope is counted.
-- **It is lighter than 0.13.0.** In Cyberpunk 2077 the frame rate lost went from 6.3–7.0% to 3.4–4.5%, and PipeWire uses about half the CPU it did.
-- **Every frame of the game is kept once.** KMS and PipeWire recordings were 60 FPS without missing frames, and a 60 FPS video on the 90 Hz display was recorded without repeated frames.
+- **A heavy game loses about 3–4% of its frame rate.** That was Cyberpunk 2077, with either capture method.
+- **A light game does not slow down.** Placid Plastic Duck Simulator stayed at 90 FPS.
+- **Steam's built-in recording costs more.** It took 6.9% of the frame rate in Cyberpunk 2077.
+- **HEVC, HDR and Instant Replay do not lower the frame rate any further.**
+- **No frame of the video goes missing.** KMS and PipeWire recordings were a steady 60 FPS.
+
+**Which method to choose:** KMS, the default, suits most people. It loses the least when a game fills the GPU. PipeWire is about as good in Cyberpunk 2077 and uses slightly less CPU there.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="performance-en-dark.svg">
-  <img src="performance-en-light.svg" alt="Two bar charts. CPU used by recording in a light game: KMS 14%, PipeWire 14%, Steam's recording 30%. Frame rate lost when the GPU is full: KMS 4.3%, PipeWire 5.5%, Steam's recording 10.7%.">
+  <img src="performance-en-light.svg" alt="Two bar charts. CPU used by recording in Cyberpunk 2077 HDR, with gamescope's extra CPU hatched beside it: KMS 18% and 0%, PipeWire 16% and 1.5%, Steam's recording 27% and 4.5%. Frame rate lost when the GPU is full: KMS 4.3%, PipeWire 7.2%, Steam's recording 10.6%.">
 </picture>
 
-These are averages. Under the synthetic loads, 1% lows dropped 5–10% with KMS and PipeWire and 9–17% with Steam's recording. All the values are in the tables below.
+These are averages. The slowest moments lose more: in Cyberpunk 2077 the 10% low dropped 8–18% with KMS and PipeWire, and 29% with Steam's recording. All the values are in the tables below.
 
 ## Real Games
 
-In the tables of this document, CPU counts one core as 100%. **Recording CPU** is the sum of the recording's own processes, sound included. **Extra gamescope CPU** is how much more gamescope used while recording. PipeWire and Steam's recording make gamescope draw a copy of every frame for them ([Where the Cost Comes From](#where-the-cost-comes-from)), so part of their cost shows up there and not in their own processes. **Recording + gamescope** adds the two, and is the fairest way to compare the methods' CPU use. **Bold** marks the best of the recording methods. Where the difference is within measurement error, nothing is marked.
+How to read the tables:
+
+- **CPU** counts one core as 100%.
+- **Recording CPU** is what the recording's own processes use, sound included.
+- **Extra gamescope CPU** is how much more gamescope uses while recording. PipeWire and Steam's recording make it draw a copy of every frame ([Where the Cost Comes From](#where-the-cost-comes-from)).
+- **Recording + gamescope** adds the two, and is the fairest way to compare the methods' CPU use.
+- **Bold** marks the best of the recording methods. Where the difference is within measurement error, nothing is marked.
 
 ### Cyberpunk 2077
 
-The game's own benchmark (65 seconds), repeated for each state. The GPU was about 96% busy and the APU sat at its 15 W power limit, so power did not change and the cost of recording shows up in the frame rate.
+The game's own benchmark (65 seconds), repeated for each state. The game keeps the APU at its 15 W power limit, so the cost of recording shows up in the frame rate and not in power.
+
+**HDR**, with KMS converting it to SDR, which is the default. Recording it in HDR is under [HEVC, HDR and Instant Replay](#hevc-hdr-and-instant-replay).
+
+| | Not recording | KMS | PipeWire | Steam recording |
+|---|---|---|---|---|
+| Average FPS | 47.7 | 45.7 (−4.0%) | 45.8 (−3.9%) | 44.4 (−6.9%) |
+| 10% low FPS | 44 | 36 | 37 | 31 |
+| Recording CPU | | 18% | **16%** | 27% |
+| Extra gamescope CPU | | **0%** | +1.5% | +4.5% |
+| Recording + gamescope | | 18% | 17% | 32% |
+
+**SDR**, where Steam's recording was not measured:
 
 | | Not recording | KMS | PipeWire |
 |---|---|---|---|
-| SDR: average FPS | 46.9 | 45.4 (**−3.4%**) | 44.9 (−4.3%) |
-| SDR: 1% low FPS | 32 | 31 | 31 |
-| SDR: recording CPU | | 15% | **13%** |
-| SDR: extra gamescope CPU | | **0%** | +1% |
-| HDR: average FPS | 46.4 | 44.5 (−4.2%) | 44.5 (−4.5%) |
-| HDR: 1% low FPS | 32 | 31 | 30 |
-| HDR: recording CPU | | 15% | **13%** |
-| HDR: extra gamescope CPU | | **0%** | +1% |
+| Average FPS | 47.9 | 46.6 (**−2.7%**) | 45.9 (−4.0%) |
+| 10% low FPS | 44 | **40** | 38 |
+| Recording CPU | | 18% | **16%** |
+| Extra gamescope CPU | | **0%** | +1.5% |
+| Recording + gamescope | | 18% | 17% |
 
-Each run's change is taken against the not-recording runs just before and after it ([How It Was Measured](#how-it-was-measured)), so the same average FPS can show a slightly different change, as KMS and PipeWire do in HDR.
+The 10% low is the frame rate that 90% of the frames reach. The 1% low was 30 FPS in every state, with or without a recording.
 
 ### Placid Plastic Duck Simulator
 
@@ -47,11 +64,11 @@ A light game that runs at the display's 90 Hz. Measured for 30 seconds at a time
 | | Not recording | KMS | PipeWire | Steam recording |
 |---|---|---|---|---|
 | Average FPS | 90 | 90 | 90 | 90 |
-| 1% low FPS | 78 | 77 | 77 | 78 |
-| APU power | 7.6 W | **+0.4 W** | **+0.5 W** | +1.0 W |
-| Recording CPU | | **14%** | **14%** | 30% |
-| Extra gamescope CPU | | **+0.5%** | +3.0% | +9.0% |
-| Recording + gamescope | | **14.5%** | 17% | 39% |
+| 1% low FPS | 79 | 79 | 80 | 80 |
+| APU power | 8.4 W | **+0.5 W** | +0.7 W | +1.0 W |
+| Recording CPU | | **15%** | **15%** | 25% |
+| Extra gamescope CPU | | **+0.4%** | +3.8% | +10.9% |
+| Recording + gamescope | | **15%** | 18% | 36% |
 
 ## Synthetic Loads
 
@@ -59,31 +76,66 @@ These are steadier than games, so smaller differences show. `vkmark` kept the GP
 
 | | KMS | PipeWire | Steam recording |
 |---|---|---|---|
-| GPU full: FPS | **−4.3%** | −5.5% | −10.7% |
-| GPU full: 1% low FPS | **−6.9%** | −10.0% | −17.3% |
-| GPU and CPU full: FPS | **−4.7%** | −6.1% | −11.8% |
-| GPU and CPU full: 1% low FPS | −8.3% | −4.6% | −8.9% |
-| GPU and CPU full: CPU work done | **−2.8%** | −3.4% | −8.6% |
-| Recording CPU | **11–13%** | 13–15% | 24–29% |
-| Extra gamescope CPU | **+0.2–0.6%** | +2.6–2.9% | +9.3–12.1% |
-| Recording + gamescope | **12–13%** | 16–18% | 36–38% |
+| GPU full: FPS | **−4.3%** | −7.2% | −10.6% |
+| GPU full: 1% low FPS | **−8.8%** | −12.9% | −17.2% |
+| GPU and CPU full: FPS | **−4.2%** | −10.0% | −15.9% |
+| GPU and CPU full: CPU work done | −3.3% | −2.8% | −6.2% |
+| Recording CPU | 12–14% | 12–15% | 22–27% |
+| Extra gamescope CPU | **+0.4–0.6%** | +2.2–2.8% | +9.0–9.4% |
+| Recording + gamescope | **12–15%** | 14–18% | 31–36% |
 
-With both the GPU and the CPU full, 1% lows changed by up to 3% from run to run, so their differences there are not marked.
+With both the GPU and the CPU full, the frame rate moved by up to 4% from run to run, so that load was measured twice and the table has the average. Its 1% lows moved too much to compare.
 
-## HDR Recording
+## HEVC, HDR and Instant Replay
+
+What the options of KMS cost, next to recording in H.264 without them.
+
+With the GPU full (`vkmark`):
+
+| | FPS | Recording CPU |
+|---|---|---|
+| H.264 | −4.3% | 14% |
+| HEVC | −3.9% | 14% |
+| Instant Replay only (H.264) | −4.3% | 15% |
+| HEVC, with Instant Replay on | −3.9% | 17% |
+
+In Cyberpunk 2077 HDR:
+
+| | FPS | Recording CPU |
+|---|---|---|
+| Convert to SDR (H.264) | −4.0% | 18% |
+| Record in HDR (HEVC) | −3.5% | 19% |
+| Record in HDR, with Instant Replay on | −3.3% | 22% |
+
+- **HEVC and HDR** cost the GPU no more than H.264 does, although an HDR recording has 25% more bitrate.
+- **Instant Replay** costs as much as a normal recording. A recording begun while it is on is made from the same capture, so nothing is captured or encoded twice. It was set to 5 minutes, kept on the SSD.
+- **Steam's background recording**, the counterpart of Instant Replay, cost as much as its manual one: −10.7% with the GPU full and 24% CPU. Leaving Steam's manual recording turned on without recording cost nothing.
+
+## HDR Video
 
 An HDR video (30 FPS) played while a GPU job ran in the background. The job's throughput stands in for a game's frame rate.
 
-| | KMS | PipeWire | Steam recording |
-|---|---|---|---|
-| Background GPU job | −2.6% | −3.1% | −5.2% |
-| APU power | +0.7 W | +0.5 W | +0.7 W |
-| Recording CPU | 13% | **11%** | about 31% |
-| Extra gamescope CPU | **0%** | +0.9% | +3.3% |
-| Recording + gamescope | 13% | **12%** | about 35% |
+| | KMS, converted to SDR | KMS, recorded in HDR | PipeWire | Steam recording |
+|---|---|---|---|---|
+| Background GPU job | −2.8% | −3.0% | −2.9% | −5.6% |
+| APU power | +0.8 W | +0.5 W | +0.5 W | +0.8 W |
+| Recording CPU | 14% | 14% | **10%** | 28% |
+| Extra gamescope CPU | **+0.4%** | **+0.4%** | +1.1% | +3.3% |
+| Recording + gamescope | 14% | 14% | **11%** | 32% |
 
-- **KMS** reads the game's HDR picture and converts it to SDR on the GPU, following the plugin's HDR settings.
+- **KMS** reads the game's HDR picture. It either converts it to SDR on the GPU, following the plugin's HDR settings, or keeps it as HDR10.
 - **PipeWire and Steam recording** get a picture that gamescope has already converted to SDR.
+
+## Performance Overlay
+
+From SteamOS 3.10, PipeWire recordings show the performance overlay, and drawing it into them costs more. Everything else in this report was measured with it on.
+
+| | Overlay on | Overlay off |
+|---|---|---|
+| KMS, GPU full: FPS | −4.5% | −3.7% |
+| KMS, GPU full: 1% low FPS | −8.5% | −2.9% |
+| PipeWire, GPU full: FPS (measured with 1.1.0) | −7.6% | −5.4% |
+| KMS recording in HDR: background GPU job | −2.8% | −2.2% |
 
 ## Repeated Frames
 
@@ -91,85 +143,84 @@ A 60 FPS video played on the 90 Hz display, and each recording (10 seconds, thre
 
 | | KMS | PipeWire | Steam recording |
 |---|---|---|---|
-| SDR | **0%** | 0–0.2% | 0.4–45% |
-| HDR | **0%** | 0–0.2% | 0–51% |
+| SDR | **0%** | 0–0.2% | 0–51% |
+| HDR | **0%** | **0%** | 0–15% |
 
-Steam's recording often showed one frame twice and then skipped the next, depending on when the recording started. Its files also have uneven frame times: in the HDR test, 24–216 of the gaps between frames were more than 1.5 frames long. KMS and PipeWire had none.
+Steam's recording could show one frame twice and then skip the next, depending on when the recording started. Its files also have uneven frame times: each recording made under the loads above had hundreds of gaps longer than 20 ms, where an even 60 FPS has 16.7 ms. KMS and PipeWire had none.
 
 ## Memory
 
-The system's used memory (total minus available) and the GPU memory that the driver reports, averaged over each run and compared with not recording. From the synthetic loads and Placid Plastic Duck Simulator:
+The system's used memory (total minus available) and the GPU memory that the driver reports, averaged over each run and compared with not recording. From the synthetic loads, the HDR video and Placid Plastic Duck Simulator:
 
 | | KMS | PipeWire | Steam recording |
 |---|---|---|---|
-| System memory | +86–105 MiB | +108–127 MiB | **+24–55 MiB** |
-| GPU memory in system RAM (GTT) | +17–19 MiB | +29–32 MiB | **+5–10 MiB** |
+| System memory | +45–67 MiB | +69–89 MiB | **+18–34 MiB** |
+| GPU memory in system RAM (GTT) | +17 MiB | +30–32 MiB | **+4–7 MiB** |
 
-- Video memory (VRAM) did not change beyond measurement error.
-- In Cyberpunk 2077 the system memory moved by about 150 MiB between runs, more than any recording uses, so it is left out.
-- Steam records inside its client, which is running anyway. The plugin starts its own processes for the picture and the sound.
-- Memory does not grow during long recordings (checked over 30 minutes for system memory and over 5 minutes for GPU memory).
+- The process that records takes 55–62 MiB with KMS and 64–70 MiB with PipeWire, counting its share of the memory it has in common with others. With Instant Replay on as well it is still one process, and takes no more. While not recording, the plugin takes about 45 MiB.
+- Video memory (VRAM) rose by about 25–45 MiB with KMS and 5–22 MiB with PipeWire. It moved by about as much between runs, so take this as a rough figure.
+- In Cyberpunk 2077 the system memory moved more between runs than any recording uses, so it is left out.
+- Steam records inside its client, which is running anyway. The plugin starts its own process for the picture and the sound.
+- Memory does not grow during long recordings (checked over 30-minute recordings, and over 3 hours of Instant Replay).
 
 ## Where the Cost Comes From
 
-**KMS** reads the layers that the display hardware shows (the game, and overlays such as Steam's menus and the performance overlay) and combines them on the GPU for the recording only. It does this when a new frame of the game reaches the screen, so each game frame is recorded once. gamescope keeps handing the game straight to the display, as it does when nothing records. Some rare pictures, such as video in the NV12 format, cannot be read this way. Then KMS turns on gamescope's forced composition and keeps it on until the recording ends, even after that picture is gone. Forced composition combines every frame on the GPU and costs about as much as KMS did in 0.13.0.
+**KMS** reads the layers that the display hardware shows (the game, and overlays such as Steam's menus and the performance overlay) and combines them on the GPU for the recording only. It does this when a new frame of the game reaches the screen, so each game frame is recorded once. gamescope keeps handing the game straight to the display, as it does when nothing records. Some rare pictures, such as video in the NV12 format, cannot be read this way. Then KMS turns on gamescope's forced composition and keeps it on until the recording ends, even after that picture is gone. Forced composition combines every frame on the GPU. By itself it cost 7.2% of the frame rate with the GPU full (measured with 0.13.0).
 
 **PipeWire and Steam recording** leave the screen as it is, but gamescope draws a second copy of every frame for the recording, which shows in gamescope's CPU and GPU use. PipeWire hands that copy straight to the GPU's encoder. Steam's recording encodes it inside the `steam` process.
 
-## Compared with 0.13.0
+## Compared with Earlier Versions
 
-The same device and the same tests, measured with 0.13.0 on 2026-12-12. Each value is the change from not recording in the same session.
+1.1.1 was measured with the same tests on the same system, right before 1.2.0. **Nothing changed beyond measurement error.**
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="performance-compare-en-dark.svg">
-  <img src="performance-compare-en-light.svg" alt="Two bar charts comparing 0.13.0 and 1.0.0. CPU used by recording in a light game: KMS 10% to 14%, PipeWire 26% to 14%. Frame rate lost in Cyberpunk 2077 SDR: KMS 6.7% to 3.4%, PipeWire 7.0% to 4.3%.">
-</picture>
+<details>
+<summary>1.1.1 and 1.2.0 side by side</summary>
 
-| | KMS<br>0.13.0 | KMS<br>1.0.0 | PipeWire<br>0.13.0 | PipeWire<br>1.0.0 |
+| | KMS<br>1.1.1 | KMS<br>1.2.0 | PipeWire<br>1.1.1 | PipeWire<br>1.2.0 |
 |---|---|---|---|---|
-| Cyberpunk 2077 SDR: FPS | −6.7% | **−3.4%** | −7.0% | **−4.3%** |
-| Cyberpunk 2077 HDR: FPS | −6.3% | **−4.2%** | −6.5% | **−4.5%** |
-| GPU full: FPS | −7.6% | **−4.3%** | −10.6% | **−5.5%** |
-| GPU full: 1% low FPS | −24% | **−6.9%** | −18% | **−10.0%** |
-| GPU and CPU full: FPS | −8.4% | **−4.7%** | −11.6% | **−6.1%** |
-| GPU and CPU full: CPU work done | −2.8% | −2.8% | −5.6% | **−3.4%** |
-| HDR: background GPU job | −4.0% | **−2.6%** | −5.6% | **−3.1%** |
-| Light game: APU power | +0.5 W | +0.4 W | +0.8 W | **+0.5 W** |
-| Recording CPU: light game | **10%** | 14% | 26% | **14%** |
-| Recording CPU: Cyberpunk 2077 SDR | **11%** | 15% | 25% | **13%** |
-| Recording CPU: HDR | 15% | 13% | 27% | **11%** |
-| Extra gamescope CPU: light game | +1.6% | **+0.5%** | +8.2% | **+3.0%** |
-| Repeated frames (60 FPS video, 90 Hz) | about 20% (SDR)<br>0 or about 50% (HDR) | **0%** | 3–12% | **0–0.2%** |
+| Cyberpunk 2077 SDR: FPS | −2.9% | −2.7% | −4.6% | −4.0% |
+| Cyberpunk 2077 HDR: FPS | −4.1% | −4.0% | −4.3% | −3.9% |
+| GPU full: FPS | −4.3% | −4.3% | −7.2% | −7.2% |
+| GPU and CPU full: FPS | −3.9% | −4.2% | −11.0% | −10.0% |
+| GPU and CPU full: CPU work done | −3.2% | −3.3% | −2.7% | −2.8% |
+| HDR video: background GPU job | −3.1% | −2.8% | −2.9% | −2.9% |
+| Recording CPU: GPU full | 14% | 14% | 15% | 15% |
+| Recording CPU: Cyberpunk 2077 HDR | 19% | 18% | 16% | 16% |
+| System memory: GPU full | +58 MiB | +59 MiB | +76 MiB | +69 MiB |
 
-**What changed**
+</details>
 
-- **KMS no longer turns on forced composition.** In 0.13.0 most of its cost was forced composition: turning on just that cost 7.2% under the GPU-full load, against 7.6% for KMS. KMS now costs less than forced composition alone did.
-- **KMS records when the game's frame changes.** 0.13.0 read the screen on a steady 60 Hz timer. On a 90 Hz display that timer drifts against the game's frames, so it read some frames twice and skipped others.
-- **PipeWire no longer copies frames through the CPU.** That halved its CPU use and lowered gamescope's extra work.
-- **KMS uses a little more CPU for SDR.** 0.13.0 recorded SDR with FFmpeg's screen capture, which fed the hardware encoder directly. The plugin now combines the layers itself. In exchange gamescope no longer combines every frame, and the frame rate loses less.
-- Versions up to 0.12.1 copied each KMS HDR frame through the CPU. In the same HDR test with 0.13.0, that way cost 12.5% of the background job and 34% CPU.
+Since the [report for 1.0.0-beta.1](https://github.com/gomburger/decky-screen-recorder/blob/v1.1.1/docs/performance.md), which compares it with 0.13.0:
 
-**Differences in the conditions**
-
-- SteamOS 3.9.8 → 3.9.9, a newer Steam client beta, and GE-Proton11-18 → 11-19 for the games. The kernel, Mesa, gamescope and FFmpeg were the same.
-- Without recording, the games ran as before (Cyberpunk 2077 46.7 → 46.9 FPS in SDR, 46.5 → 46.4 in HDR, Duck 90 → 90). `vkmark` ran about 2% faster, so only changes from not recording are compared, not frame rates.
-- Steam's recording, which did not change, measured nearly the same both times: GPU full −10.5 → −10.7%, GPU and CPU full −12.1 → −11.8%, HDR −5.3 → −5.2%, light game +0.9 → +1.0 W.
-- In 0.13.0, Steam's recording was measured in a separate session. This time all the methods were measured together.
+- **Recording uses less memory.** It was 86–105 MiB with KMS and 108–127 MiB with PipeWire. From 1.1.0 the picture and the sound are recorded in one process.
+- **PipeWire loses more with the GPU full** (5.5% before), because SteamOS 3.10 draws the performance overlay into its recordings.
+- **Recording CPU is a little higher in Cyberpunk 2077** (15% before with KMS, 13% with PipeWire). In a short test with the GPU full, 1.1.0 used 1–2% more than 1.0.1, as the plugin now records the sound itself.
+- That report was made with SteamOS 3.9 and another version of Proton, so compare only the changes from not recording, not the frame rates.
 
 ## How It Was Measured
 
-- **Device and software**: Steam Deck OLED, built-in display at 90 Hz, 1280×800, plugged in. SteamOS 3.9.9 (kernel 7.2.15, Mesa 26.1.2), gamescope 3.16.30.2, Steam client beta. The games ran on GE-Proton11-19.
-- **Recording settings**: 60 FPS, quality Ultra (12 Mbps), no maximum height, sound in AAC at 160 kbps. Steam's recording used the same quality and frame rate in manual mode.
-- **Runs**: 4 without recording and 3 of each recording method, in mixed order. Each change is against the runs without recording before and after it, so slow changes in heat or scene matter less. One KMS run of Placid Plastic Duck Simulator was left out because a notification appeared.
-- **Length**: 30 seconds per run for the synthetic loads and Placid Plastic Duck Simulator. The Cyberpunk 2077 benchmark takes 65 seconds.
+Each recording method was measured at least three times, in turns with not recording, and compared with the runs without recording just before and after it.
+
+<details>
+<summary>Device, settings and method in full</summary>
+
+- **When**: 2026-12-29 and 30, each version after a restart.
+- **Device and software**: Steam Deck OLED, built-in display at 90 Hz, 1280×800, Steam's HDR on, plugged in. SteamOS 3.10.3 (kernel 7.3.9, Mesa 26.1.2), gamescope 3.17.2, FFmpeg 9.0.2, Steam client beta. The games ran on GE-Proton11-20.
+- **Recording settings**: 60 FPS, quality Ultra (12 Mbps, 15 Mbps when recording in HDR), no maximum height, H.264 except where noted, sound in AAC at 160 kbps, no microphone. Steam's recording used the same quality and frame rate, in manual mode except where noted.
+- **Runs**: at least 4 without recording and 3 of each recording method, in mixed order. Each change is against the runs without recording before and after it, so slow changes in heat or scene matter less.
+- **Length**: 30 seconds per run for the synthetic loads, the HDR video and Placid Plastic Duck Simulator. The Cyberpunk 2077 benchmark takes 65 seconds.
 - **Frame rate**: for Cyberpunk 2077, the frame times its benchmark saves. For the rest, a MangoHud log with the overlay made invisible.
-- **CPU**: the sum of the recording's processes. Steam records inside the `steam` process, so its figure is that process's increase. The sound server's increase is left out. The extra gamescope CPU is measured the same way, as the gamescope processes' increase over the runs without recording.
+- **CPU**: the sum of the recording's processes and the plugin. Steam records inside the `steam` process, so its figure is that process's increase. The sound server's increase is left out. The extra gamescope CPU is measured the same way, as the gamescope processes' increase over the runs without recording.
 - **Memory**: read every 0.25 seconds.
-- **Cyberpunk 2077**: 1280×800, FSR upscaling (OptiScaler), frame generation and VSync off.
+- **Cyberpunk 2077**: 1280×800 with FSR upscaling. Ray tracing, frame generation and VSync were off. Run with `RADV_EXPERIMENTAL=transfer_queue`, with and without a recording. Without this option the benchmark now and then stalls for half a second, because the GPU driver misses a completion signal. It did not change the average frame rate (47.1 FPS with it, 47.0 without), and no run of this measurement stalled.
+- **Placid Plastic Duck Simulator**: lowest graphics settings, cinematic camera off.
+
+</details>
 
 ## Limitations
 
 - One device, its built-in display and two games. External displays and battery life were not measured.
-- The Cyberpunk 2077 benchmark stalled for about half a second 11 times in 10 of 20 runs. It also happened without recording, and each time the kernel log showed the GPU driver missing a completion signal. Average FPS and 1% lows leave the stalls out.
-- In HDR, the first run of each state (one without recording, one KMS, one PipeWire) had about 35 frames slower than 40 ms. The HDR 1% lows leave those three runs out.
+- Steam's recording was not measured in Cyberpunk 2077 in SDR.
+- SteamOS 3.9 was not measured with this version.
+- In Placid Plastic Duck Simulator the last 4 of 21 runs are left out. The game itself had slowed to about 80 FPS by then, without a recording too. That leaves two runs of Steam's recording.
 - KMS with forced composition, used only for the rare pictures above, was not measured again.

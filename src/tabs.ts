@@ -135,7 +135,7 @@ export function foldTabs(row: any, fold: number) {
 // (cover, the room between it and the card, less what has folded), where what
 // scrolls up would show.
 // pin: scrolls them up to where they stay, for focus on them while pinned.
-// news: what is new behind a tab, by the tab: it has a dot.
+// news: what is new behind a tab, by the tab: it has a dot (DottedIcon's label and color).
 export function TabRow({ tab, onTab, news = {}, stickAt = null, stuck = false, cover = 0, rowRef, pin }: any) {
     const [drawnAt] = useState(Date.now);
     const onFocus = (id: string) => {
@@ -166,6 +166,6 @@ export function TabRow({ tab, onTab, news = {}, stickAt = null, stuck = false, c
         onActivate: () => onTab(id),
         onClick: () => onTab(id),
     },
-        news[id] ? h(DottedIcon, { shapes: ICONS[id], label: news[id] }) : h(LineIcon, { shapes: ICONS[id] }),
+        news[id] ? h(DottedIcon, { shapes: ICONS[id], ...news[id] }) : h(LineIcon, { shapes: ICONS[id] }),
         h("div", { className: "sr-tab-label" }, t(`tab.${id}`)))))));
 }

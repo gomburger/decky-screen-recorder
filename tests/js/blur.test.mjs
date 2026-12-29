@@ -21,8 +21,8 @@ const { holdMenuBlur } = await import("../../src/steam-internals.ts");
 const watch = await import("../../src/watch.ts");
 
 // As watch_state() in main.py sends it.
-const tell = (status, method, compare_step = "") => watch.stateTold({
-    status, compare_step, method, finished: 0, error: "", error_count: 0, last_file: "" });
+const tell = (status, method) => watch.stateTold({
+    status, method, finished: 0, error: "", error_count: 0, last_file: "" });
 
 beforeEach(() => {
     tell("idle", "kms");
@@ -42,24 +42,20 @@ test("held from a KMS recording's start to its stop", () => {
 
 test("an answer, which has the method among its prefs, keeps it held", async () => {
     tell("starting", "kms");
-    answers.get_state = async () => ({ status: "recording", compare_step: "", prefs: { method: "kms" },
+    answers.get_state = async () => ({ status: "recording", prefs: { method: "kms" },
         finished: 0, error: "", error_count: 0, last_file: "" });
     await watch.checkRecording();
     assert.equal(store.m_bForceSuppressBlur, true);
 });
 
-test("PipeWire leaves Steam's menu alone, also within a comparison", () => {
+test("PipeWire leaves Steam's menu alone", () => {
     tell("recording", "pw");
     assert.equal(store.m_bForceSuppressBlur, false);
-    tell("recording", "kms", "pw");
-    assert.equal(store.m_bForceSuppressBlur, false);
-    tell("recording", "pw", "kms");
-    assert.equal(store.m_bForceSuppressBlur, true);
 });
 
 test("held while the replay keeps what KMS captures, unless the screen is to be left as it is", () => {
     const kept = (replay, changes = {}) => {
-        watch.stateTold({ status: "idle", compare_step: "", method: "kms", original_colors: "auto", replay, finished: 0, error: "", error_count: 0, last_file: "", ...changes });
+        watch.stateTold({ status: "idle", method: "kms", original_colors: "auto", replay, finished: 0, error: "", error_count: 0, last_file: "", ...changes });
         return store.m_bForceSuppressBlur;
     };
     assert.deepEqual(["starting", "on", "waiting", "on", "off"].map((state) => kept(state)), [true, true, false, true, false]);

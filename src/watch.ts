@@ -5,7 +5,7 @@ import { Focusable, Navigation } from "@decky/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { eventsHeard, getState, saveReplay, stopRecording } from "./backend";
 import { basename } from "./pure";
-import { DOT, LineIcon, REPLAY_ICON, h, shutter, t } from "./shared";
+import { DOT, DottedIcon, LineIcon, NEW_COLOR, REPLAY_ICON, h, shutter, t } from "./shared";
 import { holdMenuBlur, holdSystemButtons, playRecordingSound, takeSteamFocus } from "./steam-internals";
 
 const WATCH_MS = 2000;
@@ -39,12 +39,20 @@ let iconSeq = 0;
 let iconHeader: Header | null = null;
 let watchSeq = 0;
 
+// The plugin's new version, "" for none, for the icon in Decky's list, told along with the
+// header's. An answer has it in one (update_view), an event by itself.
+const versionOf = (s: any): string => s?.update?.version ?? s?.update ?? "";
+let newVersion = "";
+const versionListeners = new Set<(version: string) => void>();
+
 export function notifyHeader(state: any) {
     if (state?.seq < iconSeq) return;
     iconSeq = state?.seq ?? iconSeq;
     const header = headerOf(state);
     iconHeader = header;
     headerListeners.forEach((listener) => listener(header));
+    newVersion = versionOf(state);
+    versionListeners.forEach((listener) => listener(newVersion));
 }
 
 function useHeader() {
@@ -100,9 +108,18 @@ export function HeaderIcon() {
         h(LineIcon, { shapes: REPLAY_ICON }));
 }
 
-// The same while recording: Steam's header, above the list, tells that.
+// The same while recording: Steam's header, above the list, tells that. With a dot while
+// there is a new version of the plugin.
 export function PluginListIcon() {
-    return h("span", { style: { display: "flex" } }, h(LineIcon, { shapes: shutter(), size: "1em" }));
+    const [version, setVersion] = useState(newVersion);
+    useEffect(() => {
+        versionListeners.add(setVersion);
+        setVersion(newVersion);
+        return () => { versionListeners.delete(setVersion); };
+    }, []);
+    return h("span", { style: { display: "flex" } }, version
+        ? h(DottedIcon, { shapes: shutter(), size: "1em", color: NEW_COLOR, label: t("update.new", { version }) })
+        : h(LineIcon, { shapes: shutter(), size: "1em" }));
 }
 
 function toast(title: string, body: string, silent = false) {
@@ -120,12 +137,6 @@ let backendSends = false;
 let watchIdleSince = 0;
 let seenFinished: number | null = null;
 let seenErrorCount: number | null = null;
-// A comparison saves several recordings; their toasts wait for the end and
-// become one (the failure toast, if any step failed).
-let comparing = false;
-let compareSaved = 0;
-let compareError = "";
-
 let seenEnded: number | null = null;
 let seenShortcutStarts: number | null = null;
 let seenReplayRequests: number | null = null;
@@ -133,12 +144,12 @@ let seenReplaysSaved: number | null = null;
 
 // The replay goes on for hours, and tells of itself with events: it is asked about only
 // while a clip is saved, or where there are no events.
-export const busy = (s: any) => s.status !== "idle" || !!s.compare_step || replaySaving(s)
+export const busy = (s: any) => s.status !== "idle" || replaySaving(s)
     || (["starting", "on"].includes(replayState(s)) && !(eventsHeard() && backendSends));
-// From before the first frame. A comparison goes through the methods one by one.
+// From before the first frame.
 // An answer has the method among its prefs, an event by itself (watch_state).
 const recordsKms = (s: any) => ["starting", "recording"].includes(s.status)
-    && (s.compare_step || s.method || s.prefs?.method) === "kms";
+    && (s.method || s.prefs?.method) === "kms";
 // Not with the original colors off, which leaves the screen as it is: for as long as the
 // replay goes on, that is Steam's blur too.
 const keepsKms = (s: any) => ["starting", "on"].includes(replayState(s)) && (s.method || s.prefs?.method) === "kms"
@@ -169,25 +180,17 @@ function observe(s: any, quiet: boolean) {
     seenReplaysSaved = s.replays_saved;
     // Only one saved as asked can go untold.
     const told = (s.saved_toast ?? s.prefs?.saved_toast) !== false;
-    if (clips && told) toast(t("toast.replay"), basename(s.last_file), sounds.replay);
-    const saved = seenFinished !== null ? Math.max(s.finished - seenFinished - clips, 0) : 0;
     const newError = seenErrorCount !== null && s.error && s.error_count > seenErrorCount;
     const replayFailed = newError && s.error.startsWith("replay_");
-    if (replayFailed) toast(t("toast.replay.failed"), t(`err.${s.error}`));
+    // Saved, but not where it was to be: that instead of its name.
+    const elsewhere = replayFailed && s.error === "replay_elsewhere";
+    if (elsewhere) toast(t("toast.replay"), t(`err.${s.error}`), sounds.replay && !!clips);
+    else if (clips && told) toast(t("toast.replay"), basename(s.last_file), sounds.replay);
+    // One that had waited for its drive is no clip of clips, and is told just now.
+    const saved = seenFinished !== null ? Math.max(s.finished - seenFinished - (clips || Number(elsewhere)), 0) : 0;
+    if (replayFailed && !elsewhere) toast(t("toast.replay.failed"), t(`err.${s.error}`));
     const failed = newError && !replayFailed;
-    if (s.compare_step || comparing) {
-        compareSaved += saved;
-        if (failed) compareError = s.error;
-        comparing = !!s.compare_step;
-        if (!comparing) {
-            if (quiet) { /* nothing to tell */ }
-            else if (compareError) toast(t("toast.failed"), t(`err.${compareError}`));
-            else if (compareSaved) toast(t("toast.compared"), t("toast.compared.body", { count: compareSaved }));
-            compareSaved = 0;
-            compareError = "";
-        }
-    }
-    else if (!quiet) {
+    if (!quiet) {
         // The stop sound has just said it.
         // A sleep's recording is saved as any other, with why it ended instead of its name.
         const slept = failed && s.error === "slept";

@@ -27,23 +27,25 @@ globalThis.localStorage = { getItem: (key) => stored[key] ?? null, setItem: (key
 const { ButtonGlyph, DottedIcon, LineIcon } = await import("../../src/shared.ts");
 const focus = await import("../../src/focus.ts");
 const { App } = await import("../../src/panel.ts");
-const { ReplaySaveButton, StoreNote, StoreSlider, storeAdvice } = await import("../../src/replay.ts");
+const { LengthMarks, ReplaySaveButton, StoreNote, StoreSlider, storeAdvice } = await import("../../src/replay.ts");
 const { openRemoveDrive } = await import("../../src/player.ts");
 const { TAB_FOLD_PX, TAB_GAP_FOLD_PX, TABS, TabPage, TabRow, foldTabs, useTab } = await import("../../src/tabs.ts");
+const { UpdateCard } = await import("../../src/update.ts");
 const { rememberState } = await import("../../src/watch.ts");
 
 const all = (node) => (Array.isArray(node) ? node.flatMap(all)
     : node && typeof node === "object" ? [node, ...all(node.children ?? []), ...all(node.props.children ?? [])] : []);
 const state = (changes = {}, prefs = {}) => ({
-    status: "idle", capturing: false, elapsed: 0, error: "", compare_step: "", original_color: "pale", planes_usable: true,
-    hdr_settings: true, buttons: ["steam", "menu"], preview_kbps: { 800: 1, 1080: 1 }, max_heights: [0, 720], audio_codecs: ["aac", "opus"], audio_kbps_choices: [160, 128], output_dir: "/v",
+    status: "idle", capturing: false, elapsed: 0, error: "", original_color: "pale", planes_usable: true,
+    hdr_settings: true, buttons: ["steam", "menu"], preview_kbps: { 800: 1, 1080: 1 }, max_heights: [0, 720], video_codecs: ["h264", "hevc"], hdr_games_choices: ["sdr", "hdr"], audio_codecs: ["aac", "opus"], audio_kbps_choices: [160, 128], output_dir: "/v",
     output_dir_custom: true, free_gb: 1, latest_file: "/v/a.mp4", recordings: 512, recordings_bytes: 10.9 * 1024 ** 3, transfer: null,
     replay: { state: "off", saving: false, seconds: [30, 60, 90, 120, 150, 180, 210, 240, 270, 300], size: [1280, 800], bytes: 46 * 1024 ** 2,
         suits: { memory: "good", ssd: "possible", auto: "good" }, auto_place: "memory", memory_seconds: 30, ssd_room: 2.9 * 1024 ** 3, clip_room: 0, ssd_hour: 5.5 * 1024 ** 3 },
-    defaults: { method: "kms", original_colors: "auto", quality: "preset_default", max_height: 0, fps: 60, audio_codec: "aac", audio_kbps: 160 },
+    update: { installed: "1.2.0", version: "", checked: 1, step: "", check_error: "", error: "", busy: false },
+    defaults: { method: "kms", original_colors: "auto", quality: "preset_default", max_height: 0, fps: 60, video_codec: "h264", hdr_games: "sdr", audio_codec: "aac", audio_kbps: 160 },
     prefs: { method: "kms", original_colors: "auto", quality: "custom", custom_mbps: 10, max_height: 0, fps: 60, hdr_paper_white: 203,
-        audio_codec: "aac", audio_kbps: 160, mic: false, mic_mode: "mix", shortcut: true, shortcut_buttons: ["steam", "menu"], tools: true, sounds: { start: true, stop: true, replay: true },
-        replay: false, replay_seconds: 30, replay_store: "auto", replay_shortcut: false, replay_shortcut_buttons: ["steam", "r5"], ...prefs },
+        video_codec: "h264", hdr_games: "sdr", audio_codec: "aac", audio_kbps: 160, mic: false, mic_mode: "mix", shortcut: true, shortcut_buttons: ["steam", "menu"], tools: true, sounds: { start: true, stop: true, replay: true },
+        replay: false, replay_seconds: 30, replay_store: "auto", replay_shortcut: false, replay_shortcut_buttons: ["steam", "r5"], update_check: true, ...prefs },
     ...changes });
 // The status card, which is the record button, drawn.
 const recordCard = (nodes) => {
@@ -62,12 +64,12 @@ const slots = (tab, given) => {
 beforeEach(() => { cells = []; at = 0; effects = []; layoutEffects = []; });
 
 test("each tab has its own controls, in order", () => {
-    assert.deepEqual(slots("display", state()).ids, ["method", "original", "quality", "customMbps", "maxHeight", "fps", "hdrPeak", "hdrPaperWhite"]);
+    assert.deepEqual(slots("display", state()).ids, ["method", "original", "videoCodec", "quality", "customMbps", "maxHeight", "fps", "hdrGames", "hdrPeak", "hdrPaperWhite"]);
     assert.deepEqual(slots("audio", state()).ids, ["audioCodec", "audioKbps", "mic", "micMono", "micMode"]);
-    assert.deepEqual(slots("options", state()).ids, ["closeOnStart", "sounds", "savedToast", "shortcut", "shortcutButtons", "tools", "log"]);
+    assert.deepEqual(slots("options", state()).ids, ["closeOnStart", "sounds", "savedToast", "shortcut", "shortcutButtons", "tools", "log", "updateCheck", "updateAuto"]);
     assert.deepEqual(slots("replay", state()).ids, ["replay", "replaySeconds", "replayShortcut", "replayButtons", "replayStore"]);
     const buttons = slots("options", state()).nodes.filter((node) => node.type === "ButtonItem");
-    assert.deepEqual(buttons.slice(2).map((node) => node.children[0].children?.[0] ?? node.children[0]), ["View Log", "Show Color Test Pattern", "Compare PipeWire and KMS"]);
+    assert.deepEqual(buttons.slice(2, -1).map((node) => node.children[0].children?.[0] ?? node.children[0]), ["View Log", "Show Color Test Pattern"]);
     assert.deepEqual(slots("saved", state()).ids, ["last", "recordings", "change"]);
     // The first where none, or one no longer there, is kept.
     assert.equal(slots("gone", state()).ids[0], "method");
@@ -132,7 +134,7 @@ test("while the replay holds a game's last moments, only the microphone can be c
     // A recording says so too: the microphone only where it can be.
     const every = "Cannot be changed while recording", mic = "Only the mic can change while recording";
     for (const [changes, told] of [[{ status: "starting" }, mic], [{ status: "recording", mic_switchable: true }, mic],
-        [{ status: "recording" }, every], [{ status: "starting", compare_step: "pw" }, every], [{ status: "saving" }, every]]) {
+        [{ status: "recording" }, every], [{ status: "saving" }, every]]) {
         const recording = { capturing: changes.status === "recording", size: [1, 1], ...changes };
         assert.deepEqual(look("display", "paused", recording).told, [every]);
         assert.deepEqual(look("audio", "off", recording).told, [told]);
@@ -154,6 +156,7 @@ test("the record card shows the microphone at the end of what is recorded", () =
     const recording = { status: "recording", capturing: true, size: [1280, 800], kbps: 12000, fps: 60, hdr: "" };
     assert.deepEqual(lines({ ...recording, mic_recorded: true }, { mic: true }), ["1280x800 · 12 Mbps", "60 FPS SDR (mic)"]);
     assert.deepEqual(lines({ ...recording, hdr: "external", mic_recorded: true }, { mic: true }), ["1280x800 · 12 Mbps", "60 FPS HDR → SDR", "HDR10 display (mic)"]);
+    assert.deepEqual(lines({ ...recording, hdr: "external", hdr10: true, mic_recorded: true }, { mic: true }), ["1280x800 · 12 Mbps", "60 FPS HDR (mic)"]);
     // Folded, the lines gone, beside the title or the timer, as far as it is folded.
     const folded = (changes, prefs) => {
         const nodes = all(recordCard(slots("saved", state(changes, prefs)).nodes));
@@ -165,23 +168,32 @@ test("the record card shows the microphone at the end of what is recorded", () =
     assert.deepEqual(folded({}, { mic: true }), ["Start Recording", "sr-record-mic"]);
     assert.deepEqual(folded({}, { mic: false }), ["Start Recording"]);
     assert.equal(folded({ ...recording, mic_recorded: true }, { mic: true })[1], "sr-record-mic");
-    for (const changes of [{ ...recording, mic_recorded: false }, { status: "saving" }, { compare_step: "pw" }]) {
+    for (const changes of [{ ...recording, mic_recorded: false }, { status: "saving" }]) {
         assert.equal(folded(changes, { mic: true }).length, 1);
     }
     // On, but it has no device or failed.
     assert.deepEqual(lines({ ...recording, mic_recorded: false }, { mic: true }), ["1280x800 · 12 Mbps", "60 FPS SDR"]);
 });
 
-test("the tools unfold under a button at the end of the settings", async () => {
+test("original colors always tells how the replay has them, while it is on", () => {
+    const told = (prefs) => slots("display", state({}, prefs)).nodes.flatMap((node) => node.children)
+        .find((child) => typeof child === "string" && /original colors/.test(child));
+    const always = "Always records games in their original colors. Your screen may look paler while recording";
+    assert.equal(told({ original_colors: "always" }), always);
+    assert.equal(told({ original_colors: "always", replay: true }), `${always}. While only a replay is recorded, it works like Auto`);
+    for (const original_colors of ["auto", "off"]) assert.doesNotMatch(told({ original_colors, replay: true }), /replay/);
+});
+
+test("the tools unfold under a button after the settings", async () => {
     const shown = (tools, changes) => {
         const { ids, nodes, named } = slots("options", state(changes, { tools }));
         const button = named.find((node) => node.props.id === "tools").children[0];
         return { ids, open: button.children[0].props.open, button, patterns: nodes.filter((node) => node.children?.[0] === "Show Color Test Pattern").length };
     };
     const folded = shown(false);
-    assert.deepEqual([folded.ids.at(-1), folded.open, folded.patterns], ["tools", false, 0]);
+    assert.deepEqual([folded.ids.slice(-3), folded.open, folded.patterns], [["tools", "updateCheck", "updateAuto"], false, 0]);
     const open = shown(true);
-    assert.deepEqual([open.ids.at(-1), open.open, open.patterns], ["log", true, 1]);
+    assert.deepEqual([open.ids.slice(-4), open.open, open.patterns], [["tools", "log", "updateCheck", "updateAuto"], true, 1]);
     // Also while recording.
     const told = [];
     answers.set_tools = (value) => { told.push(value); return new Promise(() => {}); };
@@ -232,6 +244,87 @@ test("a recording made by a fallback has a dot on the way to the log view", () =
     assert.deepEqual(icon.find((node) => node.type === LineIcon).props.shapes, dotted.props.shapes);
 });
 
+test("a new version of the plugin has a card, and a dot on the way to it", () => {
+    const found = { installed: "1.2.0", version: "1.2.1", checked: 1, step: "", check_error: "", error: "", busy: false };
+    const shown = (changes) => {
+        const { nodes } = slots("options", state(changes));
+        const row = nodes.find((node) => node.type === TabRow);
+        const dots = all(row.type(row.props)).filter((node) => node.props.role === "tab").flatMap((tab) =>
+            all(tab).filter((node) => node.type === DottedIcon).map((node) => [tab.props.key, node.props.label, all(DottedIcon(node.props)).find((dot) => dot.props.role === "img").props.style.background]));
+        const page = all(nodes.find((node) => node.type === TabPage)).filter((node) => node.type === "PanelSectionRow");
+        return { dots, first: page[0].children[0].type === UpdateCard, cards: nodes.filter((node) => node.type === UpdateCard).length };
+    };
+    assert.deepEqual(shown({}), { dots: [], first: false, cards: 0 });
+    assert.deepEqual(shown({ update: found }), { dots: [["options", "New Version 1.2.1", "#1a9fff"]], first: true, cards: 1 });
+    // What went wrong comes first.
+    assert.deepEqual(shown({ update: found, fallback_unseen: true }).dots, [["options", "Fallback method", "#ffc107"]]);
+});
+
+test("a new version is looked for as the panel comes up, and when asked", () => {
+    const told = [];
+    answers.check_update = (...given) => { told.push(["check", ...given]); return new Promise(() => {}); };
+    answers.set_update_check = (...given) => { told.push(["auto", ...given]); return new Promise(() => {}); };
+    const { named } = slots("options", state({ status: "recording", capturing: true, size: [1, 1] }));
+    // Without the panel's timers, which would go on after the test.
+    const { setInterval } = globalThis;
+    globalThis.setInterval = () => 0;
+    try { for (const run of effects) try { run(); } catch { /* those of what is not drawn here */ } }
+    finally { globalThis.setInterval = setInterval; }
+    assert.deepEqual(told, [["check", false]]);
+    named.at(-2).children[0].props.onClick();
+    const auto = named.at(-1).children[0].props;
+    assert.equal(auto.checked, true);
+    auto.onChange(false);
+    assert.deepEqual(told.slice(1), [["check", true], ["auto", false]]);
+    delete answers.check_update;
+    delete answers.set_update_check;
+});
+
+test("while a new version is looked for, another press asks for nothing", async () => {
+    const answer = [];
+    answers.check_update = () => new Promise((done, fail) => answer.push([done, fail]));
+    const { named } = slots("options", state());
+    const press = named.at(-2).children[0].props.onClick;
+    press();
+    press();
+    assert.equal(answer.length, 1);
+    for (const at of [0, 1]) {
+        answer.at(-1)[at](state());  // told, then not
+        await new Promise(setImmediate);
+        press();
+        press();
+        assert.equal(answer.length, at + 2);
+    }
+    delete answers.check_update;
+});
+
+test("a new version that was asked for has the focus on its card", async () => {
+    const found = { installed: "1.2.0", version: "1.2.1", checked: 1, step: "", check_error: "", error: "", busy: false };
+    const focused = [];
+    const pressed = async (update, onButton = true) => {
+        answers.check_update = async () => state({ update });
+        effects = [];
+        const { nodes, named } = slots("options", state());
+        focus.slotElements.updateCheck = { querySelector: (what) => (what === ".gpfocus" && onButton ? {} : null) };
+        focus.slotElements.update = { querySelector: () => null, focus: () => focused.push("update") };
+        const step = () => effects.filter((run) => String(run).includes("slotElements.update)")).forEach((run) => run());
+        step();  // as the panel comes up
+        named.at(-2).children[0].props.onClick();
+        await new Promise(setImmediate);
+        effects = []; at = 0;
+        const cards = all(App()).filter((node) => node.type === UpdateCard).length;
+        step();
+        return [cards, focused.splice(0).length];
+    };
+    assert.deepEqual(await pressed(found), [1, 1]);
+    assert.deepEqual(await pressed({ ...found, version: "" }), [0, 0]);
+    assert.deepEqual(await pressed({ ...found, check_error: "unreachable" }), [1, 0]);  // from before
+    assert.deepEqual(await pressed(found, false), [1, 0]);  // gone on meanwhile
+    delete answers.check_update;
+    delete focus.slotElements.updateCheck;
+    delete focus.slotElements.update;
+});
+
 test("the last recording, the list and the save folder are buttons that tell what they are", () => {
     const saved = (changes) => {
         const { ids, nodes, named } = slots("saved", state(changes));
@@ -251,7 +344,7 @@ test("the last recording, the list and the save folder are buttons that tell wha
     };
     assert.deepEqual(press(idle), [true, ["list_drives"]]);
     // Looks the same, but a press does nothing, while something runs.
-    for (const busy of [{ status: "recording", capturing: true, size: [1, 1] }, { compare_step: "pw" }]) {
+    for (const busy of [{ status: "recording", capturing: true, size: [1, 1] }, { status: "saving" }]) {
         const shown = saved({ ...changes, ...busy });
         assert.deepEqual([shown.ids, shown.told], [idle.ids, idle.told]);
         assert.deepEqual(press(shown), [false, []]);
@@ -267,13 +360,13 @@ test("the last recording, the list and the save folder are buttons that tell wha
 
 test("the shortcut's buttons can be chosen while it is off", () => {
     const { ids, named } = slots("options", state({}, { shortcut: false, tools: false }));
-    assert.equal(ids.at(-2), "shortcutButtons");
-    assert.equal(!!named.at(-2).children[0].props.disabled, false);
+    assert.equal(ids.at(-4), "shortcutButtons");
+    assert.equal(!!named.at(-4).children[0].props.disabled, false);
     // Its note shows STEAM and ⋯ as their pictures.
-    const note = all(named.at(-3).children[0].props.description).filter((node) => node.type === ButtonGlyph);
+    const note = all(named.at(-5).children[0].props.description).filter((node) => node.type === ButtonGlyph);
     assert.deepEqual(note.map((node) => [node.props.name, node.props.inline]), [["steam", true], ["qam", true]]);
     // Not where they cannot be read.
-    assert.deepEqual(slots("options", state({ buttons: [] }, { tools: false })).ids, ["closeOnStart", "sounds", "savedToast", "tools"]);
+    assert.deepEqual(slots("options", state({ buttons: [] }, { tools: false })).ids, ["closeOnStart", "sounds", "savedToast", "tools", "updateCheck", "updateAuto"]);
     assert.deepEqual(slots("replay", state({ buttons: [] })).ids, ["replay", "replaySeconds", "replayStore"]);
 });
 
@@ -323,7 +416,6 @@ test("the record card's icon is what a press does, and it does nothing without o
     assert.deepEqual(icon({ status: "starting", capturing: true, size }), ["", true, "square, faint"]);
     assert.deepEqual(icon({ status: "recording", capturing: true, size }), ["stop", false, "square"]);
     assert.deepEqual(icon({ status: "saving" }), ["", true, "square, faint"]);
-    assert.deepEqual(icon({ compare_step: "pw" }), ["", true, ""]);
     // A press does something only with a sign that says what.
     const presses = (changes) => {
         const card = slots("saved", state(changes)).nodes.find((node) => node.type?.name === "RecordCard");
@@ -468,7 +560,7 @@ test("a drive is removed from the Saved tab, while nothing uses it", () => {
     asked.length = 0;
     button({}).props.onClick();
     assert.deepEqual(asked, ["removable_drives"]);
-    for (const busy of [{ status: "saving" }, { compare_step: "pw" },
+    for (const busy of [{ status: "saving" },
         { transfer: { running: true, mode: "copy", total: 1, index: 1, percent: 0 } }]) assert.equal(button(busy).props.disabled, true);
 });
 
@@ -511,6 +603,55 @@ test("up and down in the recordings list keep to the column", async () => {
     assert.equal(rows.length, 33 + 1);
     for (const row of rows) assert.equal(row.props.navEntryPreferPosition, 2);
     delete answers.list_recordings;
+});
+
+test("the list comes back on the recording shown last in HDR, with the player where that did not work", async () => {
+    const { openLastRecording } = await import("../../src/recordings.ts");
+    const opened = [];
+    globalThis.DFL.showModal = (node) => opened.push(node);
+    const items = Array.from({ length: 250 }, (_, i) => ({ name: `r${i}.mp4`, size: 1, mtime: i }));
+    answers.list_recordings = () => Promise.resolve({ items, recovering: [], base_url: "" });
+    answers.start_viewer = async () => ({ exe: "x", options: "y" });
+    // Steam, as viewer.test.mjs has it: here only what is needed to run and end at once.
+    let tell;
+    globalThis.appStore = { GetAppOverviewByAppID: () => ({ display_name: "Screen Recorder" }) };
+    // Hidden, it stays: one that is not is tried to be removed for 12 s, and the tests end only then.
+    globalThis.collectionStore = { SetAppsAsHidden() {}, BIsHidden: () => true };
+    globalThis.SteamClient = {
+        Apps: { AddShortcut: async () => 7, SetShortcutName() {}, SetShortcutExe() {}, SetShortcutLaunchOptions() {},
+            RegisterForAppDetails: (app, told) => { setTimeout(() => told({ strDisplayName: "Screen Recorder", strShortcutLaunchOptions: "y" })); return { unregister() {} }; },
+            RunGame: () => tell({ unAppID: 7, bRunning: false }) },
+        GameSessions: { RegisterForAppLifetimeNotifications: (told) => { tell = told; return { unregister() {} }; } },
+    };
+    openLastRecording("/v/r0.mp4");
+    await new Promise(setImmediate);
+    const { onWatch } = opened.pop().props;
+    for (const [error, playing] of [["", false], ["broken", true]]) {
+        answers.viewer_ended = async () => ({ name: "r205.mp4", error });
+        let closed = 0;
+        onWatch(items[0], 0, () => closed++);
+        await new Promise((done) => setTimeout(done, 30));
+        assert.deepEqual([closed, opened.length], [1, 1]);
+        const { type: List, props } = opened.pop();
+        cells = []; at = 0; effects = []; layoutEffects = [];
+        const draw = () => { at = 0; return all(List({ ...props, closeModal() {} })); };
+        const title = draw().find((node) => node.props.className === "sr-head").props.ref;
+        const focused = [];
+        title.current = { offsetWidth: 573, ownerDocument: { defaultView: { getComputedStyle: () => ({ overflowY: "" }) } },
+            parentNode: { querySelector: (what) => ({ querySelector: () => null, focus: () => focused.push(what) }) } };
+        layoutEffects.forEach((run) => run());
+        effects.filter((run) => String(run).includes("takeSteamFocus")).forEach((run) => run());
+        // The third page of 99, whose cards are named for it to be found by.
+        const cards = draw().filter((node) => node.type?.name === "AlbumCard");
+        assert.deepEqual([cards.length, cards[7].props.item.name], [52, "r205.mp4"]);
+        assert.equal(cards[7].type(cards[7].props).props["data-name"], "r205.mp4");
+        await new Promise((done) => setTimeout(done, 80));
+        assert.deepEqual(focused, ['[data-name="r205.mp4"]']);
+        assert.deepEqual(opened.splice(0).map((node) => [node.type.name, node.props.index]), playing ? [["PlayerModal", 205]] : []);
+    }
+    for (const name of ["list_recordings", "start_viewer", "viewer_ended"]) delete answers[name];
+    delete globalThis.collectionStore;
+    toasts.length = 0;
 });
 
 test("a drive is named before it is removed, and how it ended is told", async () => {
@@ -697,6 +838,107 @@ test("focus coming up to the tabs unfolds their names, a touch below them does n
     assert.deepEqual(scrolled, [120]);
 });
 
+test("opened again further down, the panel scrolls focus on the tabs to where their names show", () => {
+    // Steam keeps the menu's scroller where it was while the panel is built anew: the tabs
+    // are stuck from the start (at 50 + 42 + 12), 12 px over where the room under the card
+    // ends, as they rest. They pin at 22 px.
+    const scrolled = [];
+    const scroller = { scrollTop: 300, scrollHeight: 2000, clientHeight: 500, getBoundingClientRect: () => ({ top: 0 }),
+        style: { setProperty() {} }, addEventListener() {}, removeEventListener() {}, scrollTo: (to) => scrolled.push(to.top) };
+    const view = { getComputedStyle: (node) => ({ overflowY: node === scroller ? "auto" : "visible" }) };
+    const top = { offsetHeight: 114, ownerDocument: { defaultView: view }, parentElement: scroller, querySelector: () => null };
+    const folds = [];
+    const row = { offsetHeight: 40, style: { position: "sticky", setProperty: (name, value) => folds.push(value) },
+        getBoundingClientRect: () => ({ top: row.style.position === "static" ? 126 - scroller.scrollTop : Math.max(126 - scroller.scrollTop, 104) }) };
+    const room = { getBoundingClientRect: () => ({ bottom: 138 - scroller.scrollTop }) };
+    cells = []; at = 0;
+    rememberState(state());
+    App();
+    cells[cells.findIndex((value) => value === null)] = 50;
+    const refs = cells.filter((value) => typeof value === "object" && value !== null && value.current === null);
+    refs[0].current = top;
+    refs[1].current = row;
+    refs[2].current = room;
+    at = 0; layoutEffects = [];
+    const pin = all(App()).find((node) => node.type === TabRow).props.pin;
+    const check = () => layoutEffects.filter((run) => /check\.current\(\)/.test(run) && !/shownTab/.test(run)).forEach((run) => run());
+    // Not shown yet: where things are says nothing.
+    const shown = [row.getBoundingClientRect, room.getBoundingClientRect];
+    top.offsetHeight = row.offsetHeight = 0;
+    row.getBoundingClientRect = room.getBoundingClientRect = () => ({ top: 0, bottom: 0 });
+    check();
+    [top.offsetHeight, row.offsetHeight] = [114, 40];
+    [row.getBoundingClientRect, room.getBoundingClientRect] = shown;
+    check();
+    assert.equal(row.style.position, "sticky");
+    // Back to the top (resetPanelScroll), and Steam puts focus on the tabs before the
+    // scrolling is told.
+    scroller.scrollTop = 0;
+    pin();
+    assert.deepEqual(scrolled, [22]);
+    // There their names show whole.
+    scroller.scrollTop = 22;
+    check();
+    assert.equal(folds.at(-1), "0");
+});
+
+test("behind another of the menu's side tabs nothing is measured, and it is once the panel shows", () => {
+    // Without a layout there, everything is at 0; drawn all the same, twice a second while
+    // recording. Scrolled to 300, where the card and the tabs' names are folded away.
+    let hidden = true, block, resized;
+    const given = {};
+    const style = () => ({ position: "sticky", setProperty: (name, value) => { given[name] = value; } });
+    const place = (shown) => () => (hidden ? { top: 0, bottom: 0 } : shown());
+    const line = (height, inner) => ({ get offsetHeight() { return hidden ? 0 : height; }, firstElementChild: inner });
+    const laid = (height, rest) => Object.defineProperty(rest, "offsetHeight", { get: () => (hidden ? 0 : height) });
+    const scroller = { get scrollTop() { return hidden ? 0 : 300; }, scrollHeight: 2000, clientHeight: 500, style: style(),
+        getBoundingClientRect: place(() => ({ top: 0 })), addEventListener() {}, removeEventListener() {}, scrollTo() {} };
+    const view = { getComputedStyle: (node) => ({ overflowY: node === scroller ? "auto" : "visible" }),
+        ResizeObserver: class { constructor(told) { resized = told; } observe() {} disconnect() { resized = null; } } };
+    const card = { querySelector: (name) => (name === ".sr-record-title" ? line(24) : line(0, line(34))) };
+    const top = laid(114, { ownerDocument: { defaultView: view }, parentElement: scroller, querySelector: () => card,
+        getBoundingClientRect: place(() => ({ top: 50 - 300 })) });
+    const row = laid(40, { style: style(), getBoundingClientRect: place(() => ({ top: row.style.position === "static" ? 126 - 300 : 104 })) });
+    const room = { getBoundingClientRect: place(() => ({ bottom: 138 - 300 })) };
+    const draw = () => {
+        at = 0; effects = []; layoutEffects = [];
+        const nodes = App().children;
+        [block] = nodes;
+        block.props.ref.current = top;
+        nodes[1].props.ref.current = room;
+        nodes.find((node) => node?.type === TabRow).props.rowRef.current = row;
+        layoutEffects.filter((run) => /check\.current\(\)/.test(run) && !/shownTab/.test(run)).forEach((run) => run());
+        effects.filter((run) => run.name === "measurePin").forEach((run) => run());
+    };
+    rememberState(state());
+    // Built there: not pinned at 0, under Decky's title.
+    draw();
+    const leave = effects.find((run) => /ResizeObserver/.test(run))();
+    draw();
+    assert.equal(block.props.style, undefined);
+    hidden = false;
+    resized();
+    draw();
+    assert.equal(block.props.style.paddingTop, "50px");
+    const folded = { ...given };
+    assert.deepEqual([folded["--sr-card-fold"], folded["--sr-fold"]], ["1", "1"]);
+    // Gone there and back: as they were left, and told anew before the panel is drawn.
+    hidden = true;
+    resized();
+    draw();
+    assert.deepEqual(given, folded);
+    given["--sr-card-fold"] = "";
+    hidden = false;
+    resized();
+    assert.deepEqual(given, folded);
+    // Its height changes as the card folds: nothing to do then.
+    given["--sr-card-fold"] = "";
+    resized();
+    assert.equal(given["--sr-card-fold"], "");
+    leave();
+    assert.equal(resized, null);
+});
+
 test("another tab from further down starts its page at once, ending a smooth scroll begun", () => {
     // L1 focuses the new tab first, and its unfolding starts Steam's smooth scroll up:
     // a scroll that is not smooth ends it (Steam's own scrollTo on the scroller).
@@ -734,7 +976,7 @@ test("leaving the panel gives the scroller back the scroll padding it had", () =
     const scroller = { scrollTop: 0, scrollHeight: 2000, clientHeight: 500, getBoundingClientRect: () => ({ top: 0 }),
         style: { scrollPaddingTop: "8px", setProperty() {} }, addEventListener() {}, removeEventListener() {}, scrollTo() {} };
     const view = { getComputedStyle: (node) => ({ overflowY: node === scroller ? "auto" : "visible" }) };
-    const top = { ownerDocument: { defaultView: view }, parentElement: scroller, querySelector: () => null };
+    const top = { offsetHeight: 114, ownerDocument: { defaultView: view }, parentElement: scroller, querySelector: () => null };
     const row = { offsetHeight: 40, style: { setProperty() {} }, getBoundingClientRect: () => ({ top: 230 - scroller.scrollTop }) };
     const room = { getBoundingClientRect: () => ({ bottom: 218 - scroller.scrollTop }) };
     cells = []; at = 0;
@@ -768,6 +1010,50 @@ test("the audio tab's codec and bit rate are off only while recording", () => {
     assert.equal(codec.selectedOption, "opus");
     assert.deepEqual(kbps.rgOptions.map((option) => option.label), ["160 kbps", "128 kbps"]);
     assert.equal(kbps.selectedOption, 160);
+});
+
+test("the video codec is shown where there is one to choose, with what it means under it", () => {
+    const { nodes, named } = slots("display", state({}, { video_codec: "hevc" }));
+    const menu = named.find((node) => node.props.id === "videoCodec").children[0].props;
+    assert.deepEqual(menu.rgOptions, [{ data: "h264", label: "H.264" }, { data: "hevc", label: "HEVC" }]);
+    assert.equal(menu.selectedOption, "hevc");
+    assert.equal(menu.bottomSeparator, "none");
+    const rows = nodes.filter((node) => node.type === "PanelSectionRow");
+    const at = rows.findIndex((row) => all(row).some((node) => node.props.id === "videoCodec"));
+    const note = all(rows[at + 1]).find((node) => node.props.divider !== undefined);
+    assert.equal(note.children[0], "Smaller files at the same quality. Older devices and some video editors may not open them");
+    const only = slots("display", state({ video_codecs: ["h264"] }));
+    assert.equal(only.ids.includes("videoCodec"), false);
+    // H.264 has nothing to tell: the line comes right under it, then the quality.
+    const plain = slots("display", state());
+    const plainRows = plain.nodes.filter((node) => node.type === "PanelSectionRow");
+    const h264 = plainRows.findIndex((row) => all(row).some((node) => node.props.id === "videoCodec"));
+    assert.equal(plain.named.find((node) => node.props.id === "videoCodec").children[0].props.bottomSeparator, "standard");
+    assert.equal(all(plainRows[h264 + 1]).some((node) => node.props.id === "quality"), true);
+});
+
+test("HDR games are converted or kept, where both can be, with what goes with it", () => {
+    const shown = (given) => {
+        const { nodes, named, ids } = slots("display", given);
+        const rows = nodes.filter((node) => node.type === "PanelSectionRow");
+        const under = (id) => all(rows[rows.findIndex((row) => all(row).some((node) => node.props.id === id)) + 1]).find((node) => node.props.divider !== undefined);
+        return { ids: ids.slice(ids.indexOf("fps") + 1), under, menu: named.find((node) => node.props.id === "hdrGames")?.children[0].props };
+    };
+    const converted = shown(state());
+    assert.deepEqual(converted.menu.rgOptions, [{ data: "sdr", label: "Convert to SDR" }, { data: "hdr", label: "Record in HDR" }]);
+    assert.deepEqual(converted.ids, ["hdrGames", "hdrPeak", "hdrPaperWhite"]);
+    assert.match(converted.under("hdrGames").children[0], /^Colors look right/);
+    assert.match(converted.under("hdrPeak").children[0], /eased off/);
+    const kept = shown(state({}, { hdr_games: "hdr" }));
+    assert.deepEqual(kept.ids, ["hdrGames", "hdrPeak"]);
+    assert.equal(kept.menu.selectedOption, "hdr");
+    assert.match(kept.under("hdrGames").children[0], /Saved in HEVC/);
+    assert.match(kept.under("hdrPeak").children[0], /written in the file/);
+    assert.equal(kept.under("hdrPeak").props.divider, false);  // the tab's end
+    assert.deepEqual(shown(state({ hdr_games_choices: ["sdr"] })).ids, ["hdrPeak", "hdrPaperWhite"]);
+    assert.deepEqual(shown(state({ hdr_games_choices: undefined })).ids, ["hdrPeak", "hdrPaperWhite"]);
+    assert.deepEqual(shown(state({}, { method: "pw" })).ids, []);
+    assert.equal(shown(state({ status: "recording", capturing: true, size: [1, 1] })).menu.disabled, true);
 });
 
 test("no tab ends with a line under its last control", () => {
@@ -852,11 +1138,11 @@ test("the default is marked in each list that opens, and not on the button", () 
     const marked = (label) => typeof label === "string" && /\u00a0\(Default/.test(label);
     const drawn = menus(state({}, { original_colors: "always", quality: "preset_ultra", fps: 30, audio_kbps: 128 }));
     assert.deepEqual(drawn.map(([, props]) => props.rgOptions.filter((option) => marked(option.label)).map((option) => option.label)),
-        [["KMS\u00a0(Default,\u00a0Recommended)"], ["Auto\u00a0(Default)"], ["High\u00a0(Default)"], ["No Limit\u00a0(Default)"], ["60 FPS\u00a0(Default)"],
+        [["KMS\u00a0(Default,\u00a0Recommended)"], ["Auto\u00a0(Default)"], ["H.264\u00a0(Default)"], ["High\u00a0(Default)"], ["No Limit\u00a0(Default)"], ["60 FPS\u00a0(Default)"], ["Convert to SDR\u00a0(Default)"],
             ["AAC\u00a0(Default)"], ["160 kbps\u00a0(Default)"]]);
     // The button draws the chosen one's own name, default or not.
     assert.deepEqual(drawn.map(([, props]) => props.renderButtonValue("x").children[0]),
-        ["KMS", "Always", "Ultra", "No Limit", "30 FPS", "AAC", "128 kbps"]);
+        ["KMS", "Always", "H.264", "Ultra", "No Limit", "30 FPS", "Convert to SDR", "AAC", "128 kbps"]);
     // PipeWire chosen, KMS is still the one recommended.
     assert.deepEqual(menus(state({}, { method: "pw" }))[0][1].rgOptions.map((option) => option.label), ["KMS\u00a0(Default,\u00a0Recommended)", "PipeWire"]);
     for (const [given, props] of drawn) assert.equal(given.rgOptions.length, props.rgOptions.length);
@@ -871,7 +1157,7 @@ test("the dropdowns are lower than Steam's and marked like the lists of buttons"
     const { MENU_STYLE } = await import("../../src/panel.ts");
     const { Chevron } = await import("../../src/shared.ts");
     const menus = ["display", "audio"].flatMap((tab) => slots(tab, state()).named.filter((node) => node.props.menu));
-    assert.deepEqual(menus.map((node) => node.props.id), ["method", "original", "quality", "maxHeight", "fps", "audioCodec", "audioKbps"]);
+    assert.deepEqual(menus.map((node) => node.props.id), ["method", "original", "videoCodec", "quality", "maxHeight", "fps", "hdrGames", "audioCodec", "audioKbps"]);
     for (const slot of menus) {
         // The slot is what the style finds the row and the button by.
         assert.equal(focus.Slot(slot.props).props.className, "sr-menu");
@@ -890,6 +1176,8 @@ test("the dropdowns are lower than Steam's and marked like the lists of buttons"
     assert.match(MENU_STYLE, /\.sr-menu > div \{ padding-top: 8px !important; padding-bottom: 8px !important; \}/);
     assert.match(MENU_STYLE, /\.sr-menu \[role="combobox"\] \{ padding: 6px 12px !important; \}/);
     assert.match(MENU_STYLE, /\.sr-menu \[role="combobox"\] > div > svg \{ display: none; \}/);
+    // Steam keeps the button to half the row, which cut the mark off a long choice (Convert to SDR).
+    assert.match(MENU_STYLE, /\.sr-menu > div > :has\(\[role="combobox"\]\) \{ max-width: none !important; \}/);
     const page = slots("display", state()).nodes.find((node) => node.type === TabPage);
     assert.equal(page.children[0].children[0], MENU_STYLE);
 });
@@ -903,8 +1191,13 @@ test("the replay's button is beside the record card while there is something to 
         return { button: button && button.type(button.props), note: note[1] };
     };
     const text = (button) => all(button).flatMap((node) => node.children).filter((child) => typeof child === "string").join();
-    for (const [replay, changes] of [["off"], ["waiting"], ["paused", { status: "recording", capturing: true, size: [1, 1] }], ["on", { status: "saving" }], ["on", { compare_step: "pw" }]]) {
+    for (const [replay, changes] of [["off"], ["waiting"], ["paused", { status: "recording", capturing: true, size: [1, 1] }]]) {
         assert.equal(drawn({ state: replay }, changes).button, undefined, replay);
+    }
+    // Beside a recording made of it as well, from its start until it is saved.
+    for (const changes of [{}, { status: "starting" }, { status: "recording", capturing: true, size: [1, 1] }, { status: "saving" }]) {
+        const { button } = drawn({ state: "on" }, changes);
+        assert.deepEqual([text(button), button.props.style.width], ["Save", "48px"], changes.status);
     }
     assert.equal(drawn({ state: "waiting" }).note, "Ready · KMS · 60 FPS");
     const { button, note } = drawn({ state: "on" });
@@ -920,6 +1213,8 @@ test("the replay's button is beside the record card while there is something to 
     context.mock.timers.tick(1000);
     assert.deepEqual(presses({ state: "on" }), ["save_replay"]);
     assert.deepEqual(presses({ state: "starting" }), []);
+    drawn({ state: "on" }, { status: "recording", capturing: true, size: [1, 1] }).button.props.onActivate();
+    assert.deepEqual(asked, ["save_replay"]);
     assert.deepEqual(presses({ state: "on", saving: true }), []);
     assert.equal(text(drawn({ state: "on", saving: true }).button), "Saving");
     // Nor an echoed press as the panel shows, as the record card's.
@@ -937,19 +1232,27 @@ test("both shortcuts say what they do and how to keep the game from getting the 
     }
 });
 
-test("the replay's settings: the length in half minutes", async (context) => {
+test("the replay's settings: the length in half minutes, then in whole ones", async (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
-    const { named } = slots("replay", state({}, { replay_seconds: 90 }));
-    const length = named.find((node) => node.props.id === "replaySeconds").children[0].props;
-    assert.deepEqual([length.min, length.max, length.step, length.value], [30, 300, 30, 90]);
+    const seconds = [30, 60, 90, 120, 150, 180, 210, 240, 270, 300, ...Array.from({ length: 15 }, (_, n) => 360 + n * 60)];
+    const at = (kept) => slots("replay", state({ replay: { ...state().replay, seconds } }, { replay_seconds: kept }))
+        .named.find((node) => node.props.id === "replaySeconds").children[0].props;
+    const length = at(90);
+    // By their place, as they are not all as far apart.
+    assert.deepEqual([length.min, length.max, length.step, length.value], [0, 24, 1, 2]);
+    assert.deepEqual([at(300).value, at(360).value, at(1200).value, at(77).value], [9, 10, 24, 0]);
+    // The marks: where the handle is at that length, 12px from either end; the one chosen is lit.
+    const marks = LengthMarks(at(600).description.props).children;
+    assert.deepEqual(marks.map((mark) => [mark.children[1].children[0], Number(mark.props.style.left.match(/\* ([\d.]+)\)$/)[1]), mark.props.style.color]),
+        [["30 s", 0, undefined], ["5 min", 0.375, undefined], ["10 min", 0.5833, "#fff"], ["15 min", 0.7917, undefined], ["20 min", 1, undefined]]);
     assert.ok(all(length.label).some((node) => node.children[0] === "1 min 30 s"));
     const told = [];
     answers.set_replay_seconds = (value) => { told.push(value); return new Promise(() => {}); };
-    length.onChange(120);
-    length.onChange(150);
+    length.onChange(3);
+    length.onChange(11);
     assert.deepEqual(told, []);
     context.mock.timers.tick(300);
-    assert.deepEqual(told, [150]);
+    assert.deepEqual(told, [420]);
     delete answers.set_replay_seconds;
     // The switch is what was asked for; its note is what is going on.
     const notes = ["off", "waiting", "starting", "on", "paused"].map((now) => {
@@ -958,7 +1261,34 @@ test("the replay's settings: the length in half minutes", async (context) => {
         return description;
     });
     assert.equal(new Set(notes).size, 5);
-    assert.equal(notes[3], "Recording · Saves up to the last 30 s");
+    assert.equal(notes[3], "Recording · Saves up to 30 s");
+});
+
+test("a slider shows what the backend kept, also where that is not what it was set to", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    const at = (tab, id, given) => slots(tab, given).named.find((node) => node.props.id === id).children[0].props;
+    const given = (changes, prefs) => state({ hdr_peak_range: [400, 1000], hdr_peak: 1000, ...changes }, { hdr_peak: null, ...prefs });
+    globalThis.DFL.findSP = () => null;
+    // The top follows the display: kept as none, and lower on another one.
+    answers.set_hdr_peak = () => Promise.resolve(given());
+    at("display", "hdrPeak", given()).onChange(1000);
+    context.mock.timers.tick(300);
+    await new Promise(setImmediate);
+    assert.equal(at("display", "hdrPeak", given({ hdr_peak_range: [400, 600], hdr_peak: 600 })).value, 600);
+    // Being recorded by then: refused.
+    answers.set_custom_mbps = () => Promise.resolve(given());
+    at("display", "customMbps", given()).onChange(40);
+    assert.equal(at("display", "customMbps", given()).value, 10);
+    context.mock.timers.tick(300);
+    await new Promise(setImmediate);
+    rememberState(given());
+    assert.equal(at("display", "customMbps", given()).value, 10);
+    delete answers.set_hdr_peak;
+    delete answers.set_custom_mbps;
+});
+
+test("the microphone's switch follows the backend, which may find none", () => {
+    assert.equal(slots("audio", state()).named.find((node) => node.props.id === "mic").children[0].props.controlled, true);
 });
 
 test("where the replay is kept is colored by how it suits, and said why", () => {
@@ -995,6 +1325,14 @@ test("where the replay is kept is colored by how it suits, and said why", () => 
     // What a change does is said only while something is kept.
     const lines = (now) => StoreNote({ replay: { ...state().replay, state: now }, prefs: state().prefs }).children.filter(Boolean).map((node) => node.children[0]);
     assert.deepEqual(lines("waiting"), ["About 46 MB · 1280×800, 30 s", "Recommended: using memory now"]);
+    const last = (now, status) => slots("replay", state({ status, capturing: status === "recording", size: [1, 1], replay: { ...state().replay, state: now } }))
+        .nodes.filter((node) => node.type === StoreNote).map((node) => node.type(node.props).children.filter(Boolean).at(-1).children[0])[0];
+    assert.equal(last("on", "idle"), "Changing the length or the storage clears what is held and starts recording anew");
+    // The recording made of it is not cut short for that.
+    for (const status of ["recording", "saving"]) {
+        assert.equal(last("on", status), "Changing the length or the storage clears what is held and starts anew once the recording ends");
+    }
+    assert.equal(last("paused", "recording"), "Recommended: using memory now");
     const room = (store, clip_room) => StoreNote({ replay: { ...state().replay, state: "waiting", clip_room }, prefs: { ...state().prefs, replay_store: store } })
         .children.filter(Boolean).map((node) => node.children[0]).filter((line) => line.startsWith("Saving a replay needs"));
     for (const store of ["memory", "auto"]) {
@@ -1003,4 +1341,7 @@ test("where the replay is kept is colored by how it suits, and said why", () => 
     }
     assert.deepEqual(room("ssd", short.clip_room), []);
     assert.equal(lines("on").length, 3);
+    // A clip that may not fit the save folder: said where it is kept.
+    const fat = StoreNote({ replay: { ...state().replay, state: "waiting", fat32: true }, prefs: state().prefs }).children.filter(Boolean).at(-1);
+    assert.deepEqual([fat.props.style.color, fat.children[0].startsWith("The save folder's drive is FAT32")], [caution, true]);
 });

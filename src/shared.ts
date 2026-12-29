@@ -11,6 +11,7 @@ export const RECORDING_COLOR = "#ff6b6b";
 export const IDLE_COLOR = "#9aa4ae";
 export const ERROR_COLOR = "#ff7a7a";
 export const WARN_COLOR = "#ffc83d";
+export const NEW_COLOR = "#1a9fff";
 export const NOTE = { fontSize: "12px", lineHeight: "16px", color: "#b8bcbf", whiteSpace: "pre-line" };
 export const FILE_NAME = { fontSize: "12px", lineHeight: "16px", color: "#d6dade", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" };
 export const CARD = {
@@ -26,7 +27,7 @@ export const CARD = {
 export const FOLDER_PICKER = 1;
 export const DOT = { width: "10px", height: "10px", borderRadius: "50%", flexShrink: 0 };
 
-const LANG = pickLang(steamLocale());
+export const LANG = pickLang(steamLocale());
 
 export function t(key: string, values?: Record<string, string | number>): string {
     return translate(STRINGS, LANG, key, values);
@@ -62,16 +63,26 @@ export function LineIcon({ shapes, size = 20 }: any) {
         shapes.map(([shape, props]: any, key: number) => h(shape, { key, ...props })));
 }
 
+// Steam's HDR badge, as its quick settings draw it (2026-12-27).
+const HDR_BADGE = {
+    background: "linear-gradient(136deg, #81399a 8%, #0094a2 90.05%)", borderRadius: "4px", padding: "2px 8px", color: "#ffffff",
+    fontSize: "12px", lineHeight: "20px", fontWeight: 800, letterSpacing: "1px",
+};
+
+export function HdrBadge() {
+    return h("div", { style: HDR_BADGE }, "HDR");
+}
+
 // LineIcon with something new to see behind it, which label names: a dot over its corner.
 // Its lines are cut away 2 px around the dot, whatever is behind them: a tab, a button,
-// or either in focus.
-const DOT_CUT = "radial-gradient(circle 5px at 19.5px 3px, transparent 95%, #000)";
-
-export function DottedIcon({ shapes, label }: any) {
+// or either in focus. size: a CSS length, of which the dot is a share.
+export function DottedIcon({ shapes, label, color = "#ffc107", size = "20px" }: any) {
+    const share = (of20: number) => `calc(${size} * ${of20 / 20})`;
+    const cut = `radial-gradient(circle ${share(5)} at ${share(19.5)} ${share(3)}, transparent 95%, #000)`;
     return h("div", { style: { position: "relative", display: "flex", flex: "none" } },
-        h("div", { style: { display: "flex", maskImage: DOT_CUT, WebkitMaskImage: DOT_CUT } }, h(LineIcon, { shapes })),
+        h("div", { style: { display: "flex", maskImage: cut, WebkitMaskImage: cut } }, h(LineIcon, { shapes, size })),
         h("div", { role: "img", "aria-label": label, style: {
-            position: "absolute", left: "16.5px", top: 0, width: "6px", height: "6px", borderRadius: "50%", background: "#ffc107",
+            position: "absolute", left: share(16.5), top: 0, width: share(6), height: share(6), borderRadius: "50%", background: color,
         } }));
 }
 

@@ -32,6 +32,8 @@ const clearError = callable("clear_error");
 const remountSaveFolder = callable("remount_save_folder");
 const retryRgb10 = callable("retry_rgb10");
 const setMethod = callable("set_method");
+const setVideoCodec = callable("set_video_codec");
+const setHdrGames = callable("set_hdr_games");
 const setQuality = callable("set_quality");
 const setCustomMbps = callable("set_custom_mbps");
 const setHdrPeak = callable("set_hdr_peak");
@@ -59,12 +61,19 @@ const setReplayStore = callable("set_replay_store");
 const setReplayShortcut = callable("set_replay_shortcut");
 const setReplayShortcutButtons = callable("set_replay_shortcut_buttons");
 const setTools = callable("set_tools");
+const checkUpdate = callable("check_update");
+const setUpdateCheck = callable("set_update_check");
+const getUpdateNotes = callable("get_update_notes");
+const prepareUpdate = callable("prepare_update");
+const handOverUpdate = callable("hand_over_update");
 const getLog = callable("get_log");
 const startRecording = callable("start");
 const stopRecording = callable("stop");
-const startComparison = callable("compare");
 const setOutputDir = callable("set_output_dir");
 const listRecordings = callable("list_recordings");
+const viewerUsable = callable("viewer_usable");
+const startViewer = callable("start_viewer");
+const viewerEnded = callable("viewer_ended");
 const deleteLeftover = callable("delete_leftover");
 const deleteRecording = callable("delete_recording");
 const transferRecordings = callable("transfer_recordings");
@@ -152,7 +161,7 @@ function aboutSize(bytes) {
 function sizeLabel(bytes) {
     return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
 }
-// A recording's size and set frame rate from the backend's meta: "2560×1440 · 60 FPS".
+// A recording's size and set frame rate from the backend's meta: "2560×1440 · 60 FPS", and "HDR".
 // 59.94 shows as 60, as Steam and the panel do; a missing part is left out.
 function videoLabel(info) {
     const parts = [];
@@ -160,7 +169,16 @@ function videoLabel(info) {
         parts.push(`${info.width}×${info.height}`);
     if (info?.fps > 0)
         parts.push(`${Math.round(info.fps)} FPS`);
+    if (info?.hdr)
+        parts.push("HDR");
     return parts.join(" · ");
+}
+// The font size at which a text of that width at size loses what it runs over by, in
+// quarters of a pixel and with one to spare: widths are told in whole pixels.
+function fittingSize(size, width, over, least) {
+    if (over <= 0 || width <= 0)
+        return size;
+    return Math.max(least, Math.floor(size * (width - over - 1) / width * 4) / 4);
 }
 // The line for a copy or move that runs, as a string key and its values; null
 // when none runs. index counts from 1 and stops at total.
@@ -175,8 +193,6 @@ function transferLine(view) {
 }
 // The list shows at most this many recordings at a time; the player steps through all.
 const PAGE_SIZE = 100;
-// Whole rows of so many columns, up to PAGE_SIZE: 100 in three columns left one
-// card alone on the last row (99 instead; 96 in six, 98 in seven).
 // How far the pinned tabs' names are folded away, 0 to 1: as far as the panel is
 // scrolled past where the tabs were pinned, over the names' height.
 function tabsFold(scrollTop, pinnedAt, height) {
@@ -195,6 +211,8 @@ function cardFold(scrollTop, full, folded) {
 function pageRoom(needed, scrollHeight, clientHeight, room) {
     return Math.max(Math.ceil(needed - (scrollHeight - room - clientHeight)), 0);
 }
+// Whole rows of so many columns, up to PAGE_SIZE: 100 in three columns left one
+// card alone on the last row (99 instead; 96 in six, 98 in seven).
 function pageSize(columns) {
     return Math.max(columns, Math.floor(PAGE_SIZE / columns) * columns);
 }
@@ -352,6 +370,65 @@ function skipPast(at, duration, last) {
         return null;
     return { target, tries };
 }
+// A release's notes, as they are on GitHub: English, then a line across and Korean after
+// an anchor of its own, with a link to it at the top. Those of one language; all of them
+// where there is no such anchor.
+const KOREAN_NOTES = '<a name="korean"></a>';
+function notesIn(notes, lang) {
+    const at = notes.indexOf(KOREAN_NOTES);
+    if (at < 0)
+        return notes;
+    if (lang === "ko")
+        return notes.slice(at + KOREAN_NOTES.length);
+    return notes.slice(0, at).trimEnd().replace(/\n-{3,}$/, "").replace(/^\s*\[[^\]\n]*\]\(#korean\)/, "");
+}
+// Pictures only from this plugin's own releases.
+const NOTE_IMAGE = /^!\[([^\]]*)\]\((https:\/\/raw\.githubusercontent\.com\/gomburger\/decky-screen-recorder\/v[\w./-]+)\)$/;
+// The words of a line: bold is kept, links are their words, pictures and HTML tags none.
+function noteParts(line) {
+    const words = line.replace(/!\[[^\]]*\]\([^)]*\)/g, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/<[^>]*>/g, "");
+    return words.split(/\*\*(.+?)\*\*/).map((text, at) => ({ text: text.replace(/`/g, "").replace(/\\([\\~*_`|[\]<>#-])/g, "$1"), bold: at % 2 === 1 }))
+        .filter(({ text }) => text);
+}
+// As much of Markdown as the notes use: headings, lists of two levels, tables, pictures
+// and text, by the line.
+function parseNotes(notes) {
+    const blocks = [];
+    let rows = null;
+    for (const line of notes.split("\n")) {
+        const text = line.trim();
+        if (text.startsWith("|")) {
+            const cells = text.replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
+            if (cells.every((cell) => /^:?-+:?$/.test(cell)))
+                continue;
+            if (!rows)
+                blocks.push({ kind: "table", rows: rows = [] });
+            rows.push(cells.map(noteParts));
+            continue;
+        }
+        rows = null;
+        const image = NOTE_IMAGE.exec(text);
+        if (image) {
+            if (!image[2].includes(".."))
+                blocks.push({ kind: "image", url: image[2], alt: image[1] });
+            continue;
+        }
+        if (/^-{3,}$/.test(text))
+            continue;
+        const heading = /^#+\s+(.*)/.exec(text);
+        const item = /^[-*]\s+(.*)/.exec(text);
+        const parts = noteParts((heading ?? item)?.[1] ?? text);
+        if (!parts.some((part) => part.text.trim()))
+            continue;
+        if (heading)
+            blocks.push({ kind: "heading", parts });
+        else if (item)
+            blocks.push({ kind: "item", deep: /^\s/.test(line), parts });
+        else
+            blocks.push({ kind: "text", parts });
+    }
+    return blocks;
+}
 
 // Layer 3: where the plugin reaches into Steam beyond Decky's public API, and what
 // happens when a Steam update breaks each: the place to look first after one.
@@ -375,16 +452,26 @@ function skipPast(at, duration, last) {
 //   inside one of Steam's modules, found with DFL.findVar (holdMenuBlur): the game is
 //   blurred behind the Steam menu on Deck's screen, so gamescope composites meanwhile
 //   and the recording goes on as the colors option says.
-// - /sounds/recording_start.wav and recording_stop.wav on steamloopback.host
-//   (playRecordingSound): recordings start and stop in silence.
+// - /sounds/recording_start.wav, recording_stop.wav and recording_highlight.wav on
+//   steamloopback.host (playRecordingSound): recordings start and stop, and the replay is
+//   saved, in silence.
 // - SteamUIStore.GamepadUIAudio.PlayNavSound (playTabSound): L1 and R1 change the
 //   panel's tab in silence.
+// - SteamClient.Input's RegisterForControllerAnalogInputMessages, and
+//   EnableControllerAnalogInputMessages, which Steam's own keyboard turns on and off
+//   (onStickScroll): the right stick does not scroll the release notes.
 // - The header's component, found with DFL.findVar by its quickAccessHeader prop, the
 //   battery in what it draws, by its neverShowBatteryPercent, and React's fibers of the
 //   headers already up (addHeaderIcon): no recording icon in the header.
 // - FocusNavController.m_rgGamepadInputSources, and OnSystemButtonPress of the one that
 //   hears STEAM and Quick Access (holdSystemButtons): a recording shortcut with STEAM
 //   in it also opens the Steam menu.
+// - SteamClient.Apps' shortcuts (AddShortcut, SetShortcut..., RegisterForAppDetails, RunGame,
+//   RemoveShortcut), GameSessions.RegisterForAppLifetimeNotifications and appStore
+//   (addShortcut, runShortcut, removeShortcut): an HDR recording is not shown in HDR, which
+//   a toast tells, or its shortcut stays in the library.
+// - collectionStore.SetAppsAsHidden and BIsHidden (hideShortcut): its shortcut is made for
+//   each one watched, and removed again after.
 // - /steaminputglyphs/*.svg on steamloopback.host (ButtonGlyph in shared.ts): the
 //   shortcut's buttons, and L1 and R1 beside the panel's tabs, show by name.
 //
@@ -397,7 +484,8 @@ function skipPast(at, duration, last) {
 //
 // Steam's DOM
 // - The dialog around the player and the list: its scrolling ancestor and the
-//   DialogContent class, 660 px wide (fitPlayerDialog, narrowDialog): Steam's own size and padding.
+//   DialogContent class, 660 px wide (fitPlayerDialog, fitDialogHeight,
+//   narrowDialog): Steam's own size and padding, and half the screen for the release notes.
 // - .deckyFilePicker and .Panel in Decky's folder picker (fitFilePicker): the picker
 //   keeps its height, and on Deck's screen its top and bottom may be cut off.
 // - findSP()'s page (guardOpenEcho in focus.ts; panel.ts; test-pattern.ts;
@@ -414,6 +502,12 @@ function skipPast(at, duration, last) {
 // - The Quick Access scroller, found by its overflow style, and .gpfocus
 //   (findScroller, resetPanelScroll in focus.ts; panel.ts): the panel may open
 //   scrolled, and the record card and the tabs are not pinned or folded.
+//
+// Decky beyond @decky/api
+// - DeckyBackend.call("utilities/install_plugin") (installThroughDecky), what Decky's own
+//   store calls: the new version's zip goes to the Downloads folder to be installed by hand.
+// - DeckyPluginLoader.deckyState's activePlugin and closeActivePlugin (closePluginPage):
+//   after an update the panel stays as the old version drew it until Back is pressed.
 //
 // @decky/ui props its types do not list
 // - Focusable's scrollIntoViewWhenChildFocused and fnScrollIntoViewHandler (TopGroup
@@ -443,6 +537,55 @@ function playTabSound(changed) {
     }
     catch {
         // Steam changed: no sound.
+    }
+}
+// The right stick, until the function this returns is called: moved is told how far it
+// scrolls since the last time, down as more than 0, by Steam's count (about 4500 a second
+// pushed all the way). Steam tells how far in all, some 500 times a second, and only while
+// it is asked to; that goes on changing untold while the stick is let go. Steam counts who
+// asks, and tells below 0 too: each true needs its one false, and no more.
+const STICK_SCROLL = 47; // GAMEPAD_ANALOG_SCROLL
+const STICK_LET_GO_MS = 100;
+function onStickScroll(moved) {
+    let registration, from, heard = 0, by;
+    try {
+        const input = SteamClient.Input;
+        registration = input.RegisterForControllerAnalogInputMessages((pad, what, _down, _x, y) => {
+            if (what !== STICK_SCROLL)
+                return;
+            const now = Date.now();
+            if (pad === by && now - heard < STICK_LET_GO_MS)
+                moved(y - from);
+            [by, from, heard] = [pad, y, now];
+        });
+        input.EnableControllerAnalogInputMessages(true);
+        return () => {
+            registration.unregister();
+            input.EnableControllerAnalogInputMessages(false);
+        };
+    }
+    catch {
+        // Steam changed: the stick does nothing.
+        registration?.unregister();
+        return () => { };
+    }
+}
+// Decky's window for installing a plugin: asks, takes the old version out and puts this
+// one in, checking its hash. Fails where Decky cannot be asked. 2: as an update.
+const DECKY_UPDATE = 2;
+async function installThroughDecky({ path, name, version, sha256 }) {
+    await window.DeckyBackend.call("utilities/install_plugin", `file://${path}`, name, version, sha256, DECKY_UPDATE);
+}
+// Back to Decky's plugin list, if the page that is open is this plugin's: Decky goes on
+// showing the one of the version that was taken out.
+function closePluginPage(name) {
+    try {
+        const state = window.DeckyPluginLoader?.deckyState;
+        if (state?.publicState().activePlugin?.name === name)
+            state.closeActivePlugin();
+    }
+    catch {
+        // Decky changed: the page stays until it is left.
     }
 }
 function steamLocale() {
@@ -544,6 +687,104 @@ function takeSteamFocus(element) {
         break;
     }
     target.focus?.();
+}
+const SHORTCUT_SET_MS = 1000;
+// A shortcut in Steam's library that runs nothing yet; its app id.
+async function addShortcut(name) {
+    const app = Number(await SteamClient.Apps.AddShortcut(name, "/usr/bin/true", "", ""));
+    if (!app)
+        throw new Error("Steam made no shortcut");
+    SteamClient.Apps.SetShortcutName(app, name);
+    // Until then it cannot be hidden, nor told from another's.
+    for (const until = Date.now() + SHORTCUT_SET_MS; !hasShortcut(app, name) && Date.now() < until;)
+        await new Promise((done) => setTimeout(done, 20));
+    return app;
+}
+// Whether the library has it. Only one of that name: the id may be another's by now.
+function hasShortcut(app, name) {
+    return window.appStore?.GetAppOverviewByAppID?.(app)?.display_name === name;
+}
+function shortcutRuns(app) {
+    return !!window.SteamUIStore?.RunningApps?.some?.((running) => running.appid === app);
+}
+// Into the library's Hidden, and so out of Home's recent games too. Steam keeps that on this
+// device alone, as for any shortcut.
+function hideShortcut(app) {
+    try {
+        if (!shortcutHidden(app))
+            window.collectionStore?.SetAppsAsHidden?.([app], true);
+    }
+    catch {
+        // It runs all the same, and is not kept.
+    }
+}
+function shortcutHidden(app) {
+    return window.collectionStore?.BIsHidden?.(app) === true;
+}
+// Takes it out again; false where that is for later, as Steam does not know it yet or it
+// still runs.
+function removeShortcut(app, name) {
+    if (!window.appStore?.GetAppOverviewByAppID?.(app) || shortcutRuns(app))
+        return false;
+    if (hasShortcut(app, name)) {
+        // Steam would keep its number in there.
+        if (shortcutHidden(app))
+            window.collectionStore.SetAppsAsHidden([app], false);
+        SteamClient.Apps.RemoveShortcut(app);
+    }
+    return true;
+}
+const SHORTCUT_START_MS = 15000;
+// Runs a command as that shortcut, and resolves once it has ended. starting: called right
+// before. Steam goes to the shortcut's page to run it, which is left as soon as it is there:
+// it would come up afterwards, or once a game under this ends.
+async function runShortcut(app, name, exe, options, starting) {
+    let details = null;
+    await new Promise((done) => {
+        const timer = setTimeout(done, SHORTCUT_SET_MS);
+        details = SteamClient.Apps.RegisterForAppDetails(app, (now) => {
+            if (now?.strShortcutLaunchOptions !== options || now.strDisplayName !== name)
+                return;
+            clearTimeout(timer);
+            done();
+        });
+        SteamClient.Apps.SetShortcutExe(app, `"${exe}"`);
+        SteamClient.Apps.SetShortcutLaunchOptions(app, options);
+    });
+    details?.unregister?.();
+    const game = String((BigInt(app) << 32n) | 0x02000000n);
+    let sessions = null;
+    let leaving = 0;
+    const leave = () => {
+        const page = window.SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance?.m_history?.location?.pathname;
+        if (!page?.startsWith?.(`/library/app/${app}`))
+            return;
+        clearInterval(leaving);
+        DFL.Navigation?.NavigateBack?.();
+    };
+    try {
+        await new Promise((done, fail) => {
+            const timer = setTimeout(() => {
+                SteamClient.Apps.TerminateApp(game, false);
+                fail(new Error("Steam did not start it"));
+            }, SHORTCUT_START_MS);
+            sessions = SteamClient.GameSessions.RegisterForAppLifetimeNotifications((told) => {
+                if (told?.unAppID !== app)
+                    return;
+                clearTimeout(timer);
+                if (!told.bRunning)
+                    done();
+            });
+            starting();
+            leaving = setInterval(leave, 20);
+            SteamClient.Apps.RunGame(game, "", -1, 100);
+        });
+    }
+    finally {
+        sessions?.unregister?.();
+        clearInterval(leaving);
+        leave();
+    }
 }
 // Decky's folder picker is taller than game mode's screen (file list fixed at
 // 320 px, 560 px in all for 534): the path bar and "use this folder" were cut off.
@@ -679,6 +920,33 @@ function fitPlayerDialog(inner, frameOf, onFit) {
             if (savedWidth !== null)
                 dialog.style.width = savedWidth;
         },
+    };
+}
+// Lets `part`, which scrolls, be as tall as makes its dialog the height of the player's,
+// and keeps it so while the rest of the dialog or the scroller changes, until the function
+// it returns is called.
+function fitDialogHeight(part) {
+    const dialog = part.closest(".DialogContent");
+    const view = part.ownerDocument.defaultView;
+    let scroller = dialog?.parentElement;
+    while (scroller && view.getComputedStyle(scroller).overflowY !== "auto")
+        scroller = scroller.parentElement;
+    if (!scroller)
+        return undefined;
+    const saved = [scroller.style.paddingTop, scroller.style.paddingBottom];
+    scroller.style.paddingTop = scroller.style.paddingBottom = `${PLAYER_GAP}px`;
+    const fit = () => {
+        // 1: the parts of a pixel these leave out, which would have the scroller scroll.
+        const rest = dialog.offsetHeight - part.offsetHeight + 1;
+        part.style.maxHeight = `${scroller.clientHeight - 2 * PLAYER_GAP - rest}px`;
+    };
+    fit();
+    const observer = new view.ResizeObserver(fit);
+    observer.observe(scroller);
+    observer.observe(dialog);
+    return () => {
+        observer.disconnect();
+        [scroller.style.paddingTop, scroller.style.paddingBottom] = saved;
     };
 }
 // Keeps Steam from answering its own two buttons, STEAM and Quick Access, while the
@@ -931,11 +1199,16 @@ const STRINGS = {
         "original.screen.oled.plain": "Your screen may show panel unevenness while recording",
         "original.screen.vivid": "Your screen may look more vivid while recording",
         "original.screen.pale": "Your screen may look paler while recording",
+        "original.replay": "While only a replay is recorded, it works like Auto",
         "original.warn.hdr_narrow": "On this monitor, SDR content (non-HDR games, Steam UI) records in different colors while HDR is on. Turn off HDR to record original colors",
         "original.warn.hdr_narrow.game": "This HDR game records in its original colors. Only SDR layers over it, such as the Steam overlay and notifications, record in different colors on this monitor",
         "original.warn.open": "Open HDR Settings",
         "hdr.external": "HDR10 display",
         "hdr.external_sdr": "HDR10 display",
+        "video.codec": "Video Codec",
+        "video.codec.h264": "H.264",
+        "video.codec.hevc": "HEVC",
+        "video.note.hevc": "Smaller files at the same quality. Older devices and some video editors may not open them",
         "quality": "Quality",
         "preset_low": "Low",
         "preset_medium": "Medium",
@@ -966,7 +1239,13 @@ const STRINGS = {
         "height.note": "Width is set automatically to preserve the screen's aspect ratio. The video is never larger than the screen",
         "fps": "Frame Rate",
         "fps.note": "30 FPS lowers the load while recording. The bitrate stays the same",
+        "hdr.games": "HDR Games",
+        "hdr.games.sdr": "Convert to SDR",
+        "hdr.games.hdr": "Record in HDR",
+        "hdr.games.sdr.note": "Colors look right on screens and in apps without HDR too",
+        "hdr.games.hdr.note": "As bright and vivid as the game on an HDR screen. Saved in HEVC. Colors may look pale in apps without HDR support",
         "hdr.peak": "HDR Peak Brightness",
+        "hdr.peak.hdr.note": "Set it to the game's own HDR peak brightness. It is written in the file, for TVs and players to adjust their brightness to",
         "hdr.note": "For HDR games recorded with KMS. Set it to the game's own HDR peak brightness. Anything brighter than white is eased off instead of clipped",
         "hdr.white": "Keep HDR Highlights",
         "hdr.white.203.note": "Most scenes record about as bright as the game shows them (paper white 203)",
@@ -993,6 +1272,11 @@ const STRINGS = {
         "player.seek": "Seek 5s",
         "player.step": "Previous/Next",
         "player.back": "Back",
+        "viewer.play": "Play",
+        "viewer.pause": "Pause",
+        "viewer.previous": "Previous",
+        "viewer.next": "Next",
+        "viewer.close": "Close",
         "player.fullscreen": "Full Screen",
         "player.error": "Could not play this recording",
         "player.skipped": "Skipped a damaged part of this recording",
@@ -1012,6 +1296,8 @@ const STRINGS = {
         "page.count": "{page} / {pages}",
         "play": "Play",
         "options": "Options",
+        "watch_hdr": "Watch in HDR",
+        "watch_hdr.failed": "Could not play this recording in HDR",
         "ok": "OK",
         "drive.title": "Choose a Drive",
         "drive.internal": "Internal Drive",
@@ -1054,13 +1340,10 @@ const STRINGS = {
         "err.transfer_no_space": "Not enough free space in that folder",
         "err.transfer_too_large": "Recordings over 4 GB cannot be copied or moved to a FAT32 drive",
         "err.output_invalid": "Can't save to that folder",
-        "compare": "Compare PipeWire and KMS",
-        "compare.note": "Records the same screen with PipeWire, then with KMS, 5 seconds each. Closes this menu first",
-        "compare.step": "Comparison {index}/{steps} · {method}",
         "pattern": "Show Color Test Pattern",
         "pattern.note": "Full screen over the Steam UI. Tap the screen or wait 60 seconds to close it. Not visible while a game is running",
         "tools": "Tools",
-        "tools.note": "Test pattern · Comparison · Log",
+        "tools.note": "Log · Test pattern",
         "length.s": "{s} s",
         "length.m": "{m} min",
         "length.ms": "{m} min {s} s",
@@ -1068,7 +1351,7 @@ const STRINGS = {
         "replay.off": "Keeps recording while you play, holding only the latest moments, to save when you want",
         "replay.waiting": "Recording starts when you run a game",
         "replay.starting": "Starting…",
-        "replay.on": "Recording · Saves up to the last {length}",
+        "replay.on": "Recording · Saves up to {length}",
         "replay.paused": "Starts again when the recording ends",
         "replay.length": "Replay Length",
         "replay.shortcut": "Save Shortcut",
@@ -1098,7 +1381,9 @@ const STRINGS = {
         "locked.recording.mic": "Only the mic can change while recording",
         "locked.replay": "Cannot be changed during a replay",
         "locked.replay.mic": "Only the mic can change during a replay",
+        "replay.fat32": "The save folder's drive is FAT32: replays over 4\u00a0GB are saved on the internal drive",
         "replay.anew": "Changing the length or the storage clears what is held and starts recording anew",
+        "replay.anew.later": "Changing the length or the storage clears what is held and starts anew once the recording ends",
         "replay.save": "Save",
         "replay.saving": "Saving",
         "replay.save.clip": "Save Replay",
@@ -1162,14 +1447,42 @@ const STRINGS = {
         "err.replay_stopped": "Instant replay was turned off because of a problem. Try turning it on again",
         "err.replay_waits": "The save folder's drive was not found. Connect it again to save the replay",
         "err.replay_not_saved": "Could not save the replay",
+        "err.replay_elsewhere": "Over 4 GB, so it was saved on the internal drive",
+        "update": "Update",
+        "update.new": "New Version {version}",
+        "update.current": "Current: {version}",
+        "update.failed": "Couldn't update",
+        "update.check": "Check for Updates",
+        "update.latest": "Up to date",
+        "update.unchecked": "Not checked yet",
+        "update.checking": "Checking…",
+        "update.check.unreachable": "Couldn't connect to GitHub",
+        "update.check.limited": "GitHub is busy. Try again later",
+        "update.check.invalid": "Couldn't read the release",
+        "update.auto": "Automatic Update Check",
+        "update.auto.note": "Checks GitHub once a day",
+        "update.later": "Later",
+        "update.again": "Try Again",
+        "update.page": "View on GitHub",
+        "update.getting": "Getting…",
+        "update.locked": "You can update after the recording ends",
+        "update.locked.transfer": "You can update after the copy or move ends",
+        "update.replay": "Updating clears the replay being recorded",
+        "update.err.unreachable": "Couldn't connect to GitHub. Check the internet connection",
+        "update.err.limited": "GitHub is limiting requests. Try again later",
+        "update.err.invalid": "The download did not pass the check, so nothing was updated",
+        "update.err.space": "There is not enough free space on the internal drive",
+        "update.err.changed": "A newer version is out. Its release notes are shown now",
+        "update.err.withdrawn": "This version is no longer available",
+        "update.err.unknown": "Couldn't update",
+        "update.err.decky": "Couldn't update. Install the ZIP in your Downloads folder from Developer in Decky's settings",
+        "update.err.nowhere": "Couldn't update. Download the ZIP from GitHub and install it from Developer in Decky's settings",
         "dismiss": "Dismiss",
         "remount": "Mount Again",
         "toast.saved": "Recording saved",
         "toast.failed": "Recording problem",
         "toast.replay": "Replay saved",
         "toast.replay.failed": "Replay problem",
-        "toast.compared": "Comparison saved",
-        "toast.compared.body": "{count} recordings saved",
     },
     ko: {
         "status.loading": "불러오는 중…",
@@ -1243,11 +1556,16 @@ const STRINGS = {
         "original.screen.oled.plain": "대신 녹화하는 동안 패널 얼룩이 보일 수 있습니다",
         "original.screen.vivid": "대신 녹화하는 동안 화면 색이 진해 보일 수 있습니다",
         "original.screen.pale": "대신 녹화하는 동안 화면 색이 흐려 보일 수 있습니다",
+        "original.replay": "리플레이만 녹화할 때는 '자동'과 같습니다",
         "original.warn.hdr_narrow": "이 모니터는 HDR을 켜면 SDR 화면(HDR이 아닌 게임, Steam UI)이 원본과 다른 색으로 녹화됩니다. 원본 색으로 녹화하려면 HDR을 끄세요",
         "original.warn.hdr_narrow.game": "HDR 게임 화면은 원본 색으로 녹화됩니다. 이 모니터에서는 그 위의 Steam 오버레이와 알림 같은 SDR 화면만 다른 색으로 녹화됩니다",
         "original.warn.open": "HDR 설정 열기",
         "hdr.external": "HDR10 화면",
         "hdr.external_sdr": "HDR10 화면",
+        "video.codec": "영상 코덱",
+        "video.codec.h264": "H.264",
+        "video.codec.hevc": "HEVC",
+        "video.note.hevc": "같은 화질에서 용량이 더 작습니다. 오래된 기기나 일부 편집 프로그램에서는 열리지 않을 수 있습니다",
         "quality": "녹화 품질",
         "preset_low": "낮음",
         "preset_medium": "중간",
@@ -1278,7 +1596,13 @@ const STRINGS = {
         "height.note": "가로 길이는 화면 비율에 맞게 자동으로 정해집니다. 화면보다 크게 녹화하지 않습니다",
         "fps": "프레임 레이트",
         "fps.note": "30 FPS는 녹화 부담이 줄어듭니다. 비트레이트는 같습니다",
+        "hdr.games": "HDR 게임",
+        "hdr.games.sdr": "SDR로 변환",
+        "hdr.games.hdr": "HDR로 녹화",
+        "hdr.games.sdr.note": "HDR을 지원하지 않는 화면과 앱에서도 색이 제대로 보입니다",
+        "hdr.games.hdr.note": "HDR 화면에서 게임처럼 밝고 선명합니다. HEVC로 저장되며, HDR을 지원하지 않는 앱에서는 색이 옅게 보일 수 있습니다",
         "hdr.peak": "HDR 최대 밝기",
+        "hdr.peak.hdr.note": "게임의 HDR 최대 밝기 설정과 같게 맞추세요. TV와 플레이어가 밝기를 맞출 때 참고하도록 파일에 적힙니다",
         "hdr.note": "KMS로 HDR 게임을 녹화할 때 쓰입니다. 게임의 HDR 최대 밝기 설정과 같게 맞추세요. 흰색보다 밝은 부분은 잘리지 않고 부드럽게 줄어듭니다",
         "hdr.white": "HDR 하이라이트 보존",
         "hdr.white.203.note": "대부분의 장면이 게임 화면과 비슷한 밝기로 녹화됩니다 (페이퍼화이트 203)",
@@ -1305,6 +1629,11 @@ const STRINGS = {
         "player.seek": "5초 이동",
         "player.step": "이전/다음",
         "player.back": "뒤로",
+        "viewer.play": "재생",
+        "viewer.pause": "일시정지",
+        "viewer.previous": "이전",
+        "viewer.next": "다음",
+        "viewer.close": "닫기",
         "player.fullscreen": "전체 화면",
         "player.error": "이 녹화를 재생하지 못했습니다",
         "player.skipped": "이 녹화의 손상된 부분을 건너뛰었습니다",
@@ -1324,6 +1653,8 @@ const STRINGS = {
         "page.count": "{page} / {pages}",
         "play": "재생",
         "options": "옵션",
+        "watch_hdr": "HDR로 보기",
+        "watch_hdr.failed": "이 녹화를 HDR로 재생하지 못했습니다",
         "ok": "확인",
         "drive.title": "드라이브 선택",
         "drive.internal": "내장 드라이브",
@@ -1366,13 +1697,10 @@ const STRINGS = {
         "err.transfer_no_space": "그 폴더에 남은 공간이 부족합니다",
         "err.transfer_too_large": "FAT32 드라이브에는 4GB가 넘는 녹화를 복사하거나 이동할 수 없습니다",
         "err.output_invalid": "그 폴더에는 저장할 수 없습니다",
-        "compare": "PipeWire·KMS 비교 녹화",
-        "compare.note": "같은 화면을 PipeWire, KMS 순서로 5초씩 녹화합니다. 먼저 이 메뉴를 닫습니다",
-        "compare.step": "비교 녹화 {index}/{steps} · {method}",
         "pattern": "색상 테스트 패턴 표시",
         "pattern.note": "Steam 화면 위에 전체 화면으로 표시합니다. 화면을 탭하거나 60초가 지나면 닫힙니다. 게임 실행 중에는 보이지 않습니다",
         "tools": "도구",
-        "tools.note": "테스트 패턴 · 비교 녹화 · 로그",
+        "tools.note": "로그 · 테스트 패턴",
         "length.s": "{s}초",
         "length.m": "{m}분",
         "length.ms": "{m}분 {s}초",
@@ -1410,7 +1738,9 @@ const STRINGS = {
         "locked.recording.mic": "녹화 중에는 마이크만 바꿀 수 있습니다",
         "locked.replay": "리플레이 녹화 중에는 바꿀 수 없습니다",
         "locked.replay.mic": "리플레이 녹화 중에는 마이크만 바꿀 수 있습니다",
+        "replay.fat32": "저장 위치가 FAT32라 4GB가 넘으면 내장 저장소에 저장합니다",
         "replay.anew": "길이나 위치를 바꾸면 임시 저장된 장면을 지우고 새로 녹화합니다",
+        "replay.anew.later": "길이나 위치를 바꾸면 녹화가 끝난 뒤 장면을 지우고 새로 녹화합니다",
         "replay.save": "저장",
         "replay.saving": "저장 중",
         "replay.save.clip": "리플레이 저장",
@@ -1474,14 +1804,42 @@ const STRINGS = {
         "err.replay_stopped": "문제가 생겨 인스턴트 리플레이가 꺼졌습니다. 다시 켜 보세요",
         "err.replay_waits": "저장 위치 드라이브를 찾을 수 없습니다. 다시 연결하면 최근 장면을 저장합니다",
         "err.replay_not_saved": "최근 장면을 저장하지 못했습니다",
+        "err.replay_elsewhere": "4GB가 넘어 내장 저장소에 저장했습니다",
+        "update": "업데이트",
+        "update.new": "새 버전 {version}",
+        "update.current": "현재 {version}",
+        "update.failed": "업데이트하지 못했습니다",
+        "update.check": "업데이트 확인",
+        "update.latest": "최신 버전입니다",
+        "update.unchecked": "아직 확인하지 않음",
+        "update.checking": "확인하는 중…",
+        "update.check.unreachable": "확인하지 못함 · 인터넷 연결 확인",
+        "update.check.limited": "GitHub가 바쁨 · 나중에 다시 시도",
+        "update.check.invalid": "릴리스 정보를 읽지 못함",
+        "update.auto": "업데이트 자동 확인",
+        "update.auto.note": "하루 한 번 GitHub에서 확인합니다",
+        "update.later": "나중에",
+        "update.again": "다시 시도",
+        "update.page": "GitHub에서 보기",
+        "update.getting": "받는 중…",
+        "update.locked": "녹화가 끝나면 업데이트할 수 있습니다",
+        "update.locked.transfer": "복사나 이동이 끝나면 업데이트할 수 있습니다",
+        "update.replay": "업데이트하면 녹화 중인 리플레이 장면이 지워집니다",
+        "update.err.unreachable": "GitHub에 연결하지 못했습니다. 인터넷 연결을 확인하세요",
+        "update.err.limited": "GitHub의 요청 한도를 넘었습니다. 나중에 다시 시도하세요",
+        "update.err.invalid": "받은 파일이 검증을 통과하지 못해 업데이트하지 않았습니다",
+        "update.err.space": "내장 저장소의 빈 공간이 부족합니다",
+        "update.err.changed": "더 새로운 버전이 나와 그 릴리스 노트를 표시합니다",
+        "update.err.withdrawn": "이 버전은 더 이상 받을 수 없습니다",
+        "update.err.unknown": "업데이트하지 못했습니다",
+        "update.err.decky": "업데이트하지 못했습니다. 다운로드 폴더의 ZIP을 Decky 설정의 '개발자' 메뉴에서 설치하세요",
+        "update.err.nowhere": "업데이트하지 못했습니다. GitHub에서 ZIP을 받아 Decky 설정의 '개발자' 메뉴에서 설치하세요",
         "dismiss": "닫기",
         "remount": "다시 마운트",
         "toast.saved": "녹화 저장 완료",
         "toast.failed": "녹화 문제 발생",
         "toast.replay": "최근 장면 저장 완료",
         "toast.replay.failed": "리플레이 문제 발생",
-        "toast.compared": "비교 녹화 저장 완료",
-        "toast.compared.body": "녹화 {count}개 저장",
     },
 };
 
@@ -1493,6 +1851,7 @@ const RECORDING_COLOR = "#ff6b6b";
 const IDLE_COLOR = "#9aa4ae";
 const ERROR_COLOR = "#ff7a7a";
 const WARN_COLOR = "#ffc83d";
+const NEW_COLOR = "#1a9fff";
 const NOTE = { fontSize: "12px", lineHeight: "16px", color: "#b8bcbf", whiteSpace: "pre-line" };
 const FILE_NAME = { fontSize: "12px", lineHeight: "16px", color: "#d6dade", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" };
 const CARD = {
@@ -1534,13 +1893,22 @@ const REPLAY_ICON = [["path", { d: "M3.4 11.4A8.6 8.6 0 1 1 5.61 17.75", strokeW
 function LineIcon({ shapes, size = 20 }) {
     return h("svg", { viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", overflow: "visible" } }, shapes.map(([shape, props], key) => h(shape, { key, ...props })));
 }
+// Steam's HDR badge, as its quick settings draw it (2026-12-27).
+const HDR_BADGE = {
+    background: "linear-gradient(136deg, #81399a 8%, #0094a2 90.05%)", borderRadius: "4px", padding: "2px 8px", color: "#ffffff",
+    fontSize: "12px", lineHeight: "20px", fontWeight: 800, letterSpacing: "1px",
+};
+function HdrBadge() {
+    return h("div", { style: HDR_BADGE }, "HDR");
+}
 // LineIcon with something new to see behind it, which label names: a dot over its corner.
 // Its lines are cut away 2 px around the dot, whatever is behind them: a tab, a button,
-// or either in focus.
-const DOT_CUT = "radial-gradient(circle 5px at 19.5px 3px, transparent 95%, #000)";
-function DottedIcon({ shapes, label }) {
-    return h("div", { style: { position: "relative", display: "flex", flex: "none" } }, h("div", { style: { display: "flex", maskImage: DOT_CUT, WebkitMaskImage: DOT_CUT } }, h(LineIcon, { shapes })), h("div", { role: "img", "aria-label": label, style: {
-            position: "absolute", left: "16.5px", top: 0, width: "6px", height: "6px", borderRadius: "50%", background: "#ffc107",
+// or either in focus. size: a CSS length, of which the dot is a share.
+function DottedIcon({ shapes, label, color = "#ffc107", size = "20px" }) {
+    const share = (of20) => `calc(${size} * ${of20 / 20})`;
+    const cut = `radial-gradient(circle ${share(5)} at ${share(19.5)} ${share(3)}, transparent 95%, #000)`;
+    return h("div", { style: { position: "relative", display: "flex", flex: "none" } }, h("div", { style: { display: "flex", maskImage: cut, WebkitMaskImage: cut } }, h(LineIcon, { shapes, size })), h("div", { role: "img", "aria-label": label, style: {
+            position: "absolute", left: share(16.5), top: 0, width: share(6), height: share(6), borderRadius: "50%", background: color,
         } }));
 }
 // The mark on a button that opens a list.
@@ -1888,7 +2256,7 @@ function Card({ entry, shown }) {
     const when = `${["today", "yesterday"].includes(day) ? t(`log.${day}`) : day} ${clock}`;
     const recording = entry.kind === "recording";
     const about = recording ? [`${entry.width}×${entry.height}`, `${entry.fps} FPS`,
-        entry.hdr && entry.hdr !== "external_sdr" ? "HDR → SDR" : "SDR", durationLabel(entry.seconds)].filter(Boolean).join(" · ") : "";
+        entry.hdr10 ? "HDR" : entry.hdr && entry.hdr !== "external_sdr" ? "HDR → SDR" : "SDR", durationLabel(entry.seconds)].filter(Boolean).join(" · ") : "";
     return h(DFL.Focusable, { className: "sr-log", focusable: true, style: { borderLeftColor: shown.color } }, h("div", { style: { display: "flex", justifyContent: "space-between", gap: "12px", fontSize: "14px", lineHeight: "20px" } }, h("div", { style: { color: "#fff" } }, when + (recording ? ` · ${t(`method.${entry.method}`)}` : "")), h("div", { style: { color: shown.color, textAlign: "right" } }, shown.state)), about ? h("div", { style: NOTE }, about) : null, entry.file ? h("div", { style: { ...FILE_NAME, color: NOTE.color } }, entry.file) : null, ...shown.lines.map((line, key) => h("div", { key, style: { ...NOTE, color: "#dcdedf", marginTop: key ? 0 : "4px", overflowWrap: "anywhere" } }, line)));
 }
 function LogModal({ data, closeModal }) {
@@ -2083,17 +2451,22 @@ function TransferModal({ closeModal }) {
             : t("transfer.count", { done: job.done, total: job.total });
     return h(DFL.ModalRoot, { closeModal }, h("div", { className: DFL.staticClasses.Title, style: MODAL_TITLE }, title), h("div", { style: { ...NOTE, fontVariantNumeric: "tabular-nums", color: job.failed && !job.running ? ERROR_COLOR : NOTE.color } }, detail), h("div", { style: { height: "8px", borderRadius: "4px", background: "#3d4450", overflow: "hidden", margin: "10px 0" } }, h("div", { style: { height: "100%", width: `${percent}%`, background: "#1a9fff" } })), h("div", { style: { ...NOTE, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, t("transfer.folder", { folder: job.folder })), h(DFL.Focusable, { "flow-children": "row", style: { display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "16px" } }, job.running ? h(DFL.DialogButton, { style: PLAYER_BUTTON, onClick: () => { cancelTransfer().catch(() => { }); } }, t("transfer.cancel")) : null, h(DFL.DialogButton, { style: PLAYER_BUTTON, onClick: () => closeModal?.() }, job.running ? t("transfer.hide") : t("ok"))));
 }
-// Copy, move or delete the recording the player shows: copy as two sheets, move as
-// an arrow into a folder, delete as a bin; the button that opens it, the menu sign in a box.
+// Watch in HDR, copy, move or delete the recording the player shows: a screen, copy as two sheets, move as
+// an arrow into a folder, delete as a bin.
 const OPTIONS_WIDTH = 280;
 const OPTION_ICONS = {
+    watch_hdr: [["rect", { x: 2.5, y: 4, width: 19, height: 13, rx: 2 }], ["path", { d: "M8 20.5h8" }], ["path", { d: "M10.3 7.8v5.4l4.5-2.7z", fill: "currentColor", strokeWidth: 1 }]],
     copy: [["rect", { x: 8.5, y: 8.5, width: 12.5, height: 12.5, rx: 2 }], ["path", { d: "M15.5 8.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8.5a2 2 0 0 0 2 2h3.5" }]],
     move: [["path", { d: "M3 6.5a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" }], ["path", { d: "M8.5 13.5h7M12.5 10.5l3 3-3 3" }]],
     delete: [["path", { d: "M4 7h16M9.5 7V4.5h5V7M6 7l1 12.2A2 2 0 0 0 9 21h6a2 2 0 0 0 2-1.8L18 7M10 11v6M14 11v6" }]],
-    options: [["rect", { x: 3, y: 3, width: 18, height: 18, rx: 3.5 }], ["path", { d: "M7.5 8.5h9M7.5 12h9M7.5 15.5h9" }]],
 };
 const ICON_LABEL = { display: "flex", alignItems: "center", justifyContent: "center", gap: "9px" };
-function OptionsModal({ onChoose, canDelete, busy, closeModal }) {
+// What opens it: the menu sign on a badge as high as the HDR one beside it. A unit is a pixel of
+// Deck's screen (24 px are 36), which its lines keep to: between two they came out blurred.
+function MenuBadge() {
+    return h("svg", { viewBox: "0 0 54 36", width: 36, height: 24, style: { display: "block", background: "#3d4450", borderRadius: "4px" } }, ...[9, 16, 23].map((y) => h("rect", { x: 17, y, width: 20, height: 3, rx: 1.5, fill: "#ffffff" })));
+}
+function OptionsModal({ onChoose, canWatch, canDelete, busy, closeModal }) {
     SP_REACT.useEffect(markModalShown, []);
     const title = SP_REACT.useRef(null);
     SP_REACT.useLayoutEffect(() => narrowDialog(title.current, OPTIONS_WIDTH), []);
@@ -2104,7 +2477,7 @@ function OptionsModal({ onChoose, canDelete, busy, closeModal }) {
     const button = (action, disabled = false) => h(DFL.DialogButton, {
         style: { marginBottom: "8px" }, disabled, onClick: () => choose(action),
     }, h("div", { style: ICON_LABEL }, h(LineIcon, { shapes: OPTION_ICONS[action] }), h("span", null, t(action))));
-    return h(DFL.ModalRoot, { closeModal }, h("div", { ref: title, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("options")), h(DFL.Focusable, { "flow-children": "column" }, button("copy", busy), button("move", busy), canDelete ? button("delete") : null), busy ? h("div", { style: NOTE }, t("err.transfer_busy")) : null);
+    return h(DFL.ModalRoot, { closeModal }, h("div", { ref: title, className: DFL.staticClasses.Title, style: MODAL_TITLE }, t("options")), h(DFL.Focusable, { "flow-children": "column" }, canWatch ? button("watch_hdr") : null, button("copy", busy), button("move", busy), canDelete ? button("delete") : null), busy ? h("div", { style: NOTE }, t("err.transfer_busy")) : null);
 }
 // With state events the job's progress comes twice a second; without them, or
 // when they stop, it is asked for this often while the job runs.
@@ -2141,6 +2514,7 @@ function useTransferState() {
 // take from the screen, measured on Deck (534 px tall). Only until the player
 // has measured what it really has: at 1500x844 it was 235.
 const PLAYER_CHROME = 222;
+const MARK_STYLE = ".sr-mark.gpfocus > * { outline: 2px solid #ffffff; outline-offset: 3px; }";
 const PLAYER_BUTTON = { width: "auto", minWidth: "80px", flex: "0 0 auto" };
 // The player's buttons, drawn as Steam draws them, each with what it does.
 const PLAYER_KEYS = [
@@ -2150,11 +2524,16 @@ const PLAYER_KEYS = [
 function PlayerKeys() {
     return h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: "14px", rowGap: "2px" } }, ...PLAYER_KEYS.map(([names, key]) => h("span", { key, style: { display: "inline-flex", alignItems: "center", gap: "4px", whiteSpace: "nowrap" } }, ...names.map((name) => h(ButtonGlyph, { key: name, name, height: 18 })), h("span", null, t(key)))));
 }
+// What follows the date in the title, smaller where it is too long for the line: a clip made
+// with PipeWire, or a recovered one, beside a counter of three digits.
+const INFO_SIZE = 16;
+const INFO_LEAST_SIZE = 11;
 // Plays items[index]; L1 and R1 step to the previous and next recording in the
 // album's order (newest first), stopping at either end. onDelete(item, deleted)
 // asks first and calls deleted once the file is gone: the player stays open on
-// the next recording (indexAfterDelete).
-function PlayerModal({ items: given, index: startIndex, baseUrl, infos: shared = {}, onDelete, closeModal }) {
+// the next recording (indexAfterDelete). onWatch(item, seconds, close) shows it in HDR, in a
+// window of its own, and closes the player for that.
+function PlayerModal({ items: given, index: startIndex, baseUrl, infos: shared = {}, onDelete, onWatch, closeModal }) {
     SP_REACT.useEffect(markModalShown, []);
     const video = SP_REACT.useRef(null);
     const holder = SP_REACT.useRef(null);
@@ -2198,7 +2577,6 @@ function PlayerModal({ items: given, index: startIndex, baseUrl, infos: shared =
     }, [index, items]);
     // The date in the title's size; the method goes with the size and frame rate.
     const [date, method] = recordingName(item).split(" · ");
-    const infoText = [method, videoLabel(infos[item.name])].filter(Boolean).join(" · ");
     const step = (by) => {
         const next = index + by;
         if (next < 0 || next >= items.length)
@@ -2334,6 +2712,32 @@ function PlayerModal({ items: given, index: startIndex, baseUrl, infos: shared =
             setIndex(next);
         });
     };
+    // An HDR recording can be watched in HDR where the backend says so.
+    const isHdr = !!infos[item.name]?.hdr;
+    const [usable, setUsable] = SP_REACT.useState(null);
+    SP_REACT.useEffect(() => {
+        if (isHdr && onWatch)
+            viewerUsable().then((can) => setUsable(can === true)).catch(() => setUsable(false));
+    }, [isHdr]);
+    const canWatch = isHdr && !!usable && !!onWatch;
+    // HDR is told by the badge under the video, and here only where there is none.
+    const infoText = [method, videoLabel({ ...infos[item.name], hdr: isHdr && (!onWatch || usable === false) })].filter(Boolean).join(" · ");
+    const titleLine = SP_REACT.useRef(null);
+    const infoPart = SP_REACT.useRef(null);
+    SP_REACT.useLayoutEffect(() => {
+        const line = titleLine.current, info = infoPart.current;
+        if (!line || !info)
+            return;
+        info.style.fontSize = `${INFO_SIZE}px`;
+        info.style.fontSize = `${fittingSize(INFO_SIZE, info.offsetWidth, line.scrollWidth - line.clientWidth, INFO_LEAST_SIZE)}px`;
+    }, [date, infoText, index, items.length, boxMax]);
+    const watch = () => {
+        const element = video.current;
+        element?.pause();
+        // From here on, or anew where this had come to its end.
+        const { currentTime = 0, duration = 0 } = element ?? {};
+        onWatch(item, duration - currentTime > 1 ? currentTime : 0, () => closeModal?.());
+    };
     // Copy or move this recording. A move that went through closes the player,
     // as its file has left the save folder; the list behind it follows.
     const transferState = useTransferState();
@@ -2345,9 +2749,10 @@ function PlayerModal({ items: given, index: startIndex, baseUrl, infos: shared =
             return;
         guardOpenEcho();
         DFL.showModal(h(OptionsModal, {
+            canWatch,
             canDelete: !!onDelete,
             busy: !!transfer?.running,
-            onChoose: (action) => (action === "delete" ? remove() : startTransfer(action)),
+            onChoose: (action) => (action === "watch_hdr" ? watch() : action === "delete" ? remove() : startTransfer(action)),
         }));
     };
     const startTransfer = (mode) => {
@@ -2401,11 +2806,21 @@ function PlayerModal({ items: given, index: startIndex, baseUrl, infos: shared =
             element.load();
         });
     }, [box]);
+    // A picture that is pressed itself, as Steam's badge: no button around it, but room for a
+    // finger, beyond the row's end too.
+    const mark = (label, press, picture) => h(DFL.Focusable, {
+        className: `sr-mark sr-mark-${label}`, role: "button", "aria-label": t(label), noFocusRing: true,
+        style: { padding: "8px", margin: "0 -8px", cursor: "pointer" },
+        onActivate: press, onClick: press, onOKActionDescription: t(label),
+        // L1 and R1 step from here too, as from the video.
+        onButtonDown,
+    }, picture);
     return h(DFL.ModalRoot, { closeModal }, 
     // One line on Deck's screen: Steam's Title class is 22 px, and at that size the
     // date, method, size, frame rate and counter (606 px) did not fit its 573 px.
-    // Anything still too long ends in an ellipsis instead of a second line.
-    h("div", { className: DFL.staticClasses.Title, style: { ...MODAL_TITLE, marginBottom: "6px", display: "flex", alignItems: "center", gap: "12px", fontSize: "20px" } }, h("span", { style: { flex: "1 1 auto", minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, date, infoText ? h("span", { style: { color: "#8b929a", fontSize: "16px" } }, ` · ${infoText}`) : null), h("span", { style: { color: "#8b929a", flex: "0 0 auto", fontVariantNumeric: "tabular-nums" } }, `${index + 1} / ${items.length}`)), h(DFL.Focusable, {
+    // Longer ones get smaller, and end in an ellipsis where that is not enough. No line
+    // height of their own: smaller, they made the line higher and the video less so.
+    h("div", { className: DFL.staticClasses.Title, style: { ...MODAL_TITLE, marginBottom: "6px", display: "flex", alignItems: "center", gap: "12px", fontSize: "20px" } }, h("span", { ref: titleLine, style: { flex: "1 1 auto", minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, date, infoText ? h("span", { ref: infoPart, style: { color: "#8b929a", fontSize: `${INFO_SIZE}px`, lineHeight: 0 } }, ` · ${infoText}`) : null), h("span", { style: { color: "#8b929a", flex: "0 0 auto", fontVariantNumeric: "tabular-nums" } }, `${index + 1} / ${items.length}`)), h(DFL.Focusable, {
         onActivate: toggle,
         onGamepadDirection: onDirection,
         onButtonDown,
@@ -2436,15 +2851,108 @@ function PlayerModal({ items: given, index: startIndex, baseUrl, infos: shared =
     // Hidden but kept while full: removing it shortened the modal, which
     // moved the video up and down while Steam's focus ring stayed where it
     // was. Up and down are blocked while full, so focus cannot reach it.
-    h(DFL.DialogButton, {
-        // An icon alone, the menu sign in a box: with "Options" beside it, the
-        // hint wrapped onto a second line in English.
-        style: { ...PLAYER_BUTTON, minWidth: "64px", paddingLeft: "14px", paddingRight: "14px", visibility: full ? "hidden" : "visible" },
-        "aria-label": t("options"),
-        onClick: options,
-        // L1 and R1 step from here too, as from the video.
-        onButtonDown,
-    }, h("div", { style: ICON_LABEL }, h(LineIcon, { shapes: OPTION_ICONS.options })))));
+    h(DFL.Focusable, { "flow-children": "row", style: { display: "flex", alignItems: "center", gap: "16px", flex: "0 0 auto", visibility: full ? "hidden" : "visible" } }, h("style", null, MARK_STYLE), canWatch ? mark("watch_hdr", watch, h(HdrBadge)) : null, 
+    // The sign alone: with "Options" beside it, the hint wrapped onto a second
+    // line in English.
+    mark("options", options, h(MenuBadge)))));
+}
+
+// Layer 5: an HDR recording in HDR, in a window of its own (viewer.py), which Steam runs
+// as it does a game: for a shortcut, which is made once and stays, hidden.
+const NAME = "Screen Recorder";
+// The shortcuts there may be in the library: the one used each time, as Steam keeps a little
+// of every one there ever was, and any that are to go: those it cannot hide, a second one.
+const KEPT = "screen-recorder.viewer";
+const STILL_RUNS_MS = 3000;
+const TRIES = 5;
+let watching = false;
+let current = 0; // the shortcut of the one being watched
+// What its bar calls the buttons.
+const words = () => ({
+    play: t("viewer.play"), pause: t("viewer.pause"), seek: t("player.seek"),
+    previous: t("viewer.previous"), next: t("viewer.next"), close: t("viewer.close"),
+});
+function keptShortcuts() {
+    try {
+        return [].concat(JSON.parse(localStorage.getItem(KEPT) || "[]"));
+    }
+    catch {
+        return [];
+    }
+}
+function keepShortcuts(apps) {
+    if (apps.length)
+        localStorage.setItem(KEPT, JSON.stringify(apps));
+    else
+        localStorage.removeItem(KEPT);
+}
+// Takes out of the library all but the one being watched, or else a hidden one for the next,
+// and those that are not to be yet (removeShortcut) after a while: Steam may take one for
+// running a moment longer. loading: as the plugin loads, when Steam may not know yet what is
+// hidden, so that the others go at the last try.
+function tidyViewers(loading = false, tries = TRIES) {
+    let left = keptShortcuts();
+    let stays = current;
+    try {
+        stays ||= left.find((app) => hasShortcut(app, NAME) && shortcutHidden(app)) ?? 0;
+        left = left.filter((app) => app === stays || loading && tries > 1 || !removeShortcut(app, NAME));
+        keepShortcuts(left);
+    }
+    catch {
+        // As those that are not to be yet: this is also called as the plugin loads.
+    }
+    if (tries > 1 && left.some((app) => app !== stays))
+        setTimeout(() => tidyViewers(loading, tries - 1), STILL_RUNS_MS);
+}
+// As the plugin goes, for good or for another version: none is left behind.
+function removeViewers() {
+    try {
+        keepShortcuts(keptShortcuts().filter((app) => !removeShortcut(app, NAME)));
+    }
+    catch {
+        // Left for the next load.
+    }
+}
+async function viewerShortcut() {
+    const kept = keptShortcuts().find((app) => hasShortcut(app, NAME));
+    for (const until = Date.now() + STILL_RUNS_MS; kept && shortcutRuns(kept) && Date.now() < until;)
+        await new Promise((done) => setTimeout(done, 50));
+    const app = kept && !shortcutRuns(kept) ? kept : await addShortcut(NAME);
+    current = app;
+    keepShortcuts([app, ...keptShortcuts().filter((left) => left !== app)]);
+    hideShortcut(app);
+    return app;
+}
+// Shows the recording from at seconds on. close: Steam's own windows, which would be over
+// it. Resolves as it is closed, with the recording shown last and why none was, or ""; or
+// with null when it has not come to that, and nothing was closed.
+async function watchInHdr(name, at, close) {
+    if (watching)
+        return null;
+    watching = true;
+    let closed = false;
+    let ended = { name, error: "" };
+    try {
+        const app = await viewerShortcut();
+        const command = await startViewer(name, at, app, words());
+        if (!command)
+            throw new Error("not possible here");
+        await runShortcut(app, NAME, command.exe, command.options, () => {
+            closed = true;
+            close();
+        });
+        const told = await viewerEnded();
+        ended = { name: told?.name || name, error: told?.error ?? "" };
+    }
+    catch (error) {
+        ended.error = String(error);
+    }
+    watching = false;
+    current = 0;
+    tidyViewers();
+    if (ended.error)
+        toaster?.toast?.({ title: t("watch_hdr"), body: t("watch_hdr.failed") });
+    return closed ? ended : null;
 }
 
 // Layer 6: the recordings list, and the ways into the player.
@@ -2454,6 +2962,14 @@ function openRecordings() {
         guardOpenEcho();
         DFL.showModal(h(RecordingsModal, { data }));
     }).catch(() => { });
+}
+// Shows a recording in HDR, in a window of its own, then the list again on the one shown
+// last there, or the player over it where that did not work.
+function watch(item, at, close) {
+    watchInHdr(item.name, at, close).then((ended) => ended && listRecordings().then((data) => {
+        guardOpenEcho();
+        DFL.showModal(h(RecordingsModal, { data, at: ended.name, playing: !!ended.error }));
+    })).catch(() => { });
 }
 // The player straight away, with the whole list for L1/R1. A recording that is
 // no longer in the save folder (deleted, or the folder changed) opens the list.
@@ -2477,9 +2993,13 @@ function openLastRecording(path) {
         DFL.showModal(h(PlayerModal, {
             items, baseUrl: data.base_url ?? "", index,
             onDelete: (item, deleted) => confirmDelete(item, () => deleted()),
+            onWatch: watch,
         }));
     }).catch(() => { });
 }
+// How often, and for how long, the card to begin on is looked for.
+const BEGIN_LOOK_MS = 50;
+const BEGIN_LIMIT_MS = 3000;
 const ALBUM_CSS = `
 .sr-card { box-sizing: border-box; border-radius: 6px; padding: 4px; outline: 2px solid transparent; }
 .sr-card.gpfocus { outline-color: #ffffff; background: rgba(255, 255, 255, 0.08); }
@@ -2520,6 +3040,7 @@ function AlbumCard({ item, baseUrl, columns, infos, selecting, selected, onOpen,
     const [date, method] = recordingName(item).split(" · ");
     return h(DFL.Focusable, {
         className: selected ? "sr-card sr-selected" : "sr-card",
+        "data-name": item.name,
         // The cards and the gaps between them fill the row exactly, so it stays
         // centered; a last row that is short keeps the same card size.
         style: { flex: `0 0 calc((100% - ${(columns - 1) * ALBUM_GAP}px) / ${columns})` },
@@ -2552,7 +3073,8 @@ function RecoveringCard({ item, columns, onCancel, onButtonDown, onDelete }) {
         onButtonDown,
     }, h("div", { className: "sr-thumb sr-recovering", style: failed ? { color: ERROR_COLOR } : undefined }, label), h("div", { className: "sr-caption" }, date || item.name, h("br"), h("span", null, label)));
 }
-function RecordingsModal({ data, closeModal }) {
+// at: the recording to begin on, and playing, to play at once.
+function RecordingsModal({ data, at, playing, closeModal }) {
     const [items, setItems] = SP_REACT.useState(data?.items ?? []);
     const [recovering, setRecovering] = SP_REACT.useState(data?.recovering ?? []);
     const baseUrl = data?.base_url ?? "";
@@ -2574,7 +3096,8 @@ function RecordingsModal({ data, closeModal }) {
     });
     const play = (item) => {
         guardOpenEcho();
-        DFL.showModal(h(PlayerModal, { items, baseUrl, infos, index: items.indexOf(item), onDelete: remove }));
+        DFL.showModal(h(PlayerModal, { items, baseUrl, infos, index: items.indexOf(item), onDelete: remove,
+            onWatch: (shown, seconds, close) => watch(shown, seconds, () => { close(); closeModal?.(); }) }));
     };
     const endSelection = () => {
         setSelecting(false);
@@ -2678,12 +3201,31 @@ function RecordingsModal({ data, closeModal }) {
     }, [moved]);
     SP_REACT.useEffect(markModalShown, []);
     const title = SP_REACT.useRef(null);
+    const first = at ? items.findIndex((item) => item.name === at) : -1;
     // As wide as the player, then as many columns as fit cards of Deck's size.
     SP_REACT.useLayoutEffect(() => {
         const count = () => setColumns(albumColumns(title.current.offsetWidth));
         const fit = fitPlayerDialog(title.current, undefined, count);
         count();
+        if (first >= 0)
+            setPage(Math.floor(first / pageSize(albumColumns(title.current.offsetWidth))));
         return fit?.restore;
+    }, []);
+    // Focus on it once its card is there, after Steam's own on the first one.
+    SP_REACT.useEffect(() => {
+        if (first < 0)
+            return;
+        const until = Date.now() + BEGIN_LIMIT_MS;
+        const timer = setInterval(() => {
+            const card = title.current?.parentNode?.querySelector(`[data-name="${at}"]`);
+            if (!card && Date.now() < until)
+                return;
+            clearInterval(timer);
+            takeSteamFocus(card);
+            if (playing)
+                play(items[first]);
+        }, BEGIN_LOOK_MS);
+        return () => clearInterval(timer);
     }, []);
     // Rows of cards, so up/down and left/right move like a grid. Up or down, into the
     // card nearest across: Steam otherwise went to the row's first or last focused one.
@@ -2724,7 +3266,7 @@ function RecordingsModal({ data, closeModal }) {
 }
 
 // Layer 6: the instant replay in the panel: the button beside the record card that saves
-// it, where it is kept, and what main.py says of that (replay_view).
+// it, the marks of its lengths, where it is kept, and what main.py says of that (replay_view).
 
 const REPLAY_STORES = ["memory", "auto", "ssd"];
 // How each place suits what is to be kept, in main.py's words (replay_places).
@@ -2741,6 +3283,21 @@ const STORE_STYLE = `.sr-replay-store [role="slider"] .SliderTrack { background:
 ${NOTCHES} > * > :last-child { font-size: 12px; line-height: 14px; white-space: nowrap; letter-spacing: 0; text-transform: none; }
 ${NOTCHES} > :first-child > :last-child { transform: translateX(5px); }
 ${REPLAY_STORES.map((_, at) => notchStyle(at)).join("\n")}`;
+// Under the length's slider, where its handle is for the shortest and each 5 minutes: the
+// lengths are closer together up to 5 minutes, which Steam's own notches cannot be.
+const HANDLE_IN = 12; // the middle of the handle from the track's end, at either end
+function LengthMarks({ seconds, kept }) {
+    const marks = seconds.filter((length, at) => !at || length % 300 === 0);
+    return h("div", { className: "sr-length-marks", style: { position: "relative", height: "19px", fontSize: "11px", lineHeight: "13px", color: "#b8bcbf" } }, ...marks.map((length) => h("div", {
+        key: length,
+        style: {
+            position: "absolute", top: 0, transform: "translateX(-50%)", whiteSpace: "nowrap",
+            left: `calc(${HANDLE_IN}px + (100% - ${2 * HANDLE_IN}px) * ${(seconds.indexOf(length) / (seconds.length - 1)).toFixed(4)})`,
+            display: "flex", flexDirection: "column", alignItems: "center", gap: "2px",
+            ...(length === kept ? { color: "#fff" } : {}),
+        },
+    }, h("div", { style: { width: "2px", height: "4px", background: length === kept ? "#1a9fff" : "#8b929a" } }), h("span", null, replayLength(length)))));
+}
 function StoreSlider({ suits, store, onChange }) {
     const colors = REPLAY_STORES.map((name) => SUIT_COLORS[suits[name]]);
     const at = Math.max(REPLAY_STORES.indexOf(store), 0);
@@ -2779,12 +3336,12 @@ function storeAdvice(replay, store) {
         why: suits.auto === "good" ? (place === "ssd" ? [t("replay.ssd.good", aboutSize(replay.ssd_hour))] : []) : [why.memory(), ...(full ? [why.ssd()] : [])],
     };
 }
-function StoreNote({ replay, prefs }) {
+function StoreNote({ replay, prefs, recording = false }) {
     const { color, head, why } = storeAdvice(replay, prefs.replay_store);
     const [width, height] = replay.size;
     return h("div", { style: NOTE }, h("div", null, t("replay.size", { ...aboutSize(replay.bytes), width, height, length: replayLength(prefs.replay_seconds) })), h("div", { style: { color, fontWeight: "bold" } }, head), ...why.map((line) => h("div", { key: line }, line)), 
     // Kept on the SSD, it would not start with so little: that is said already.
-    replay.clip_room && prefs.replay_store !== "ssd" ? h("div", { key: "room", style: { color: WARN_COLOR } }, t("replay.room", aboutSize(replay.clip_room))) : null, ["on", "starting"].includes(replay.state) ? h("div", { key: "anew" }, t("replay.anew")) : null);
+    replay.clip_room && prefs.replay_store !== "ssd" ? h("div", { key: "room", style: { color: WARN_COLOR } }, t("replay.room", aboutSize(replay.clip_room))) : null, replay.fat32 ? h("div", { key: "fat32", style: { color: WARN_COLOR } }, t("replay.fat32")) : null, ["on", "starting"].includes(replay.state) ? h("div", { key: "anew" }, t(recording ? "replay.anew.later" : "replay.anew")) : null);
 }
 // The button beside the record card, as tall as the card and folding with it, to its
 // icon alone (the panel's --sr-card-fold). It has the card's edge in focus too. Faint
@@ -2805,7 +3362,7 @@ function ReplaySaveButton({ ready, saving, onPress }) {
         onClick: press,
         style: {
             display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", boxSizing: "border-box",
-            width: "68px", height: "100%", borderRadius: "8px", color: "#ffffff",
+            width: "48px", height: "100%", borderRadius: "8px", color: "#ffffff",
             background: "rgba(26, 159, 255, 0.32)", "--sr-edge": "#66c0f4", "--sr-edge-faint": "rgba(102, 192, 244, 0.3)",
         },
     }, h("div", { style: { display: "flex", opacity: ready && !saving ? 1 : 0.4 } }, h(LineIcon, { shapes: REPLAY_ICON, size: 24 })), h("div", { style: {
@@ -3041,7 +3598,7 @@ function foldTabs(row, fold) {
 // (cover, the room between it and the card, less what has folded), where what
 // scrolls up would show.
 // pin: scrolls them up to where they stay, for focus on them while pinned.
-// news: what is new behind a tab, by the tab: it has a dot.
+// news: what is new behind a tab, by the tab: it has a dot (DottedIcon's label and color).
 function TabRow({ tab, onTab, news = {}, stickAt = null, stuck = false, cover = 0, rowRef, pin }) {
     const [drawnAt] = SP_REACT.useState(Date.now);
     const onFocus = (id) => {
@@ -3070,7 +3627,7 @@ function TabRow({ tab, onTab, news = {}, stickAt = null, stuck = false, cover = 
         onGamepadFocus: () => onFocus(id),
         onActivate: () => onTab(id),
         onClick: () => onTab(id),
-    }, news[id] ? h(DottedIcon, { shapes: ICONS[id], label: news[id] }) : h(LineIcon, { shapes: ICONS[id] }), h("div", { className: "sr-tab-label" }, t(`tab.${id}`)))))));
+    }, news[id] ? h(DottedIcon, { shapes: ICONS[id], ...news[id] }) : h(LineIcon, { shapes: ICONS[id] }), h("div", { className: "sr-tab-label" }, t(`tab.${id}`)))))));
 }
 
 // Layer 6: the color test pattern.
@@ -3138,6 +3695,201 @@ function showTestPattern() {
     DFL.Navigation?.CloseSideMenus?.();
 }
 
+// Layer 6: a new version of the plugin: its card in the Settings tab, and the window with
+// its release notes, from which it is updated. The backend finds, downloads and checks it
+// (find_update and prepare_update in main.py), and Decky asks once more and installs it.
+
+const ASK_MS = 1000;
+const RULE = "1px solid rgba(255, 255, 255, 0.12)";
+const UPDATE_ICON = [["path", { d: "M12 3v11.5M7 10l5 5 5-5" }], ["path", { d: "M4 16.5v2.5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2.5" }]];
+// The button in Steam's blue; focused, it is white as any of Steam's.
+const CARD_CSS = `.sr-update-open { display: flex !important; align-items: center; justify-content: center; gap: 7px; width: 100% !important; min-width: 0 !important; height: 32px; min-height: 0 !important; margin-top: 8px !important; padding: 0 12px !important; font-size: 14px !important; line-height: 20px !important; }
+.sr-update-open:not(.gpfocus):not(:hover) { background: #1a9fff !important; color: #ffffff !important; }`;
+// At the top of the Settings tab while there is a new version. Open to a press while
+// recording too: its notes can be read then.
+function UpdateCard({ s }) {
+    return h("div", { style: { margin: "4px 0 10px", padding: "10px 12px", borderRadius: "4px", background: "rgba(26, 159, 255, 0.14)" } }, h("style", null, CARD_CSS), h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "8px", fontSize: "14px", lineHeight: "20px", fontWeight: 600, color: "#ffffff" } }, t("update.new", { version: s.update.version }), h("span", { style: { ...NOTE, fontWeight: 400 } }, t("update.current", { version: s.update.installed }))), s.update.error ? h("div", { style: { ...NOTE, marginTop: "2px", color: ERROR_COLOR } }, t("update.failed")) : null, h(Slot, { id: "update", menu: true }, h(DFL.DialogButton, { className: "sr-update-open", onClick: () => openUpdate(s) }, h(LineIcon, { shapes: UPDATE_ICON, size: 16 }), h("span", null, t("update")))));
+}
+// What the button that looks for one says under its name.
+function updateLine(update) {
+    if (update.step === "checking")
+        return t("update.checking");
+    if (update.check_error)
+        return t(`update.check.${update.check_error}`);
+    if (update.version)
+        return t("update.new", { version: update.version });
+    return t(update.checked ? "update.latest" : "update.unchecked");
+}
+const inline = (parts) => parts.map(({ text, bold }, key) => (bold ? h("b", { key, style: { color: "#ffffff" } }, text) : text));
+// Gone where it does not load: the notes say the same in words.
+function NoteImage({ url, alt }) {
+    const [failed, setFailed] = SP_REACT.useState(false);
+    return failed ? null : h("img", { src: url, alt, style: { display: "block", width: "100%", borderRadius: "4px", marginBottom: "14px" }, onError: () => setFailed(true) });
+}
+// Drawn as text throughout: nothing in the notes gets into Steam's page as HTML.
+function noteBlock(block, key) {
+    if (block.kind === "image")
+        return h(NoteImage, { key: block.url, url: block.url, alt: block.alt });
+    if (block.kind === "heading") {
+        return h("div", { key, style: { fontSize: "16px", lineHeight: "22px", fontWeight: 700, color: "#ffffff", margin: key ? "14px 0 6px" : "0 0 6px" } }, inline(block.parts));
+    }
+    if (block.kind === "item") {
+        return h("div", { key, style: { display: "flex", gap: "8px", marginLeft: block.deep ? "18px" : 0, marginBottom: "6px" } }, h("span", { style: { color: "#8b929a" } }, block.deep ? "◦" : "•"), h("div", { style: { flex: 1, minWidth: 0 } }, inline(block.parts)));
+    }
+    if (block.kind === "table") {
+        const columns = Math.max(...block.rows.map((row) => row.length));
+        return h("div", { key, style: { display: "grid", gridTemplateColumns: `1.6fr repeat(${columns - 1}, 1fr)`, margin: "4px 0 10px", fontSize: "13px", lineHeight: "18px" } }, block.rows.flatMap((row, line) => Array.from({ length: columns }, (_, at) => h("div", {
+            key: `${line}-${at}`, style: { padding: "4px 8px 4px 0", borderBottom: RULE, color: line ? "#dcdedf" : "#8b929a" },
+        }, inline(row[at] ?? [])))));
+    }
+    return h("div", { key, style: { marginBottom: "8px" } }, inline(block.parts));
+}
+const BUTTON = { width: "auto", minWidth: "150px", height: "40px", minHeight: 0, flex: "none", padding: "0 18px" };
+const STICK_SPEED = 0.25; // of Steam's count: about 1100 pixels a second at most
+// The notes' scroll bar, which is white while they have the focus: up and down scroll them
+// then. Steam hides every scroll bar in game mode.
+const NOTES_CSS = `.sr-notes { border-top: ${RULE}; border-bottom: ${RULE}; max-height: 50vh; scrollbar-width: auto !important; }
+.sr-notes::-webkit-scrollbar { display: block !important; width: 4px; }
+.sr-notes::-webkit-scrollbar-track { display: block !important; margin: 4px 0; border-radius: 2px; background: rgba(255, 255, 255, 0.08); }
+.sr-notes::-webkit-scrollbar-thumb { border: 0; border-radius: 2px; background: rgba(255, 255, 255, 0.3); }
+.sr-notes:has(.gpfocus)::-webkit-scrollbar-track { background: rgba(255, 255, 255, 0.2); }
+.sr-notes:has(.gpfocus)::-webkit-scrollbar-thumb { background: #ffffff; }`;
+// notes: get_update_notes'. s: the panel's last state, until this has asked for its own.
+// error: why the last try did not go through, where the window comes back for that.
+function UpdateModal({ notes: opened, s: known, error: failed = "", closeModal }) {
+    const [notes, setNotes] = SP_REACT.useState(opened);
+    const [s, setS] = SP_REACT.useState(known);
+    const [error, setError] = SP_REACT.useState(failed);
+    const [getting, setGetting] = SP_REACT.useState(false);
+    // Closed while it was downloaded: Decky is not asked then.
+    const open = SP_REACT.useRef(true);
+    SP_REACT.useEffect(() => {
+        markModalShown();
+        open.current = true;
+        const ask = () => getState().then((next) => { if (open.current)
+            setS(next); }).catch(() => { });
+        ask();
+        const timer = setInterval(ask, ASK_MS);
+        return () => { open.current = false; clearInterval(timer); };
+    }, []);
+    // The right stick scrolls the notes too, wherever the focus is.
+    const text = SP_REACT.useRef(null);
+    SP_REACT.useEffect(() => {
+        let top = 0;
+        return onStickScroll((by) => {
+            const box = text.current?.closest(".sr-notes");
+            if (!box)
+                return;
+            // The box keeps whole pixels only: slow pushes add up here.
+            if (Math.abs(box.scrollTop - top) > 1)
+                top = box.scrollTop;
+            top = Math.max(0, Math.min(box.scrollHeight - box.clientHeight, top + by * STICK_SPEED));
+            box.scrollTop = top;
+        });
+    }, []);
+    // As tall as the player's window, so that the buttons stay on the screen however long
+    // the notes are.
+    SP_REACT.useLayoutEffect(() => {
+        const box = text.current?.closest(".sr-notes");
+        return box ? fitDialogHeight(box) : undefined;
+    }, [notes.version]);
+    // Notes that all fit have no scroll bar to show the focus with, and nothing to do with
+    // it. Pictures come in later, and what the window says takes room from them.
+    const [scrolls, setScrolls] = SP_REACT.useState(true);
+    SP_REACT.useEffect(() => {
+        const box = text.current?.closest(".sr-notes");
+        if (!box)
+            return;
+        const look = () => setScrolls(box.scrollHeight > box.clientHeight);
+        const sizes = new box.ownerDocument.defaultView.ResizeObserver(look);
+        sizes.observe(box);
+        sizes.observe(text.current);
+        look();
+        return () => sizes.disconnect();
+    }, [notes.version]);
+    // They have the focus as the window opens, to be read first; from notes that cannot
+    // keep it, it goes on to Update, or Later while that is locked.
+    const buttons = SP_REACT.useRef(null);
+    SP_REACT.useEffect(() => {
+        const box = text.current?.closest(".sr-notes");
+        if (scrolls || !box)
+            return;
+        const held = box.closest(".DialogContent")?.querySelector(".gpfocus");
+        if (!held || box.contains(held))
+            takeSteamFocus(buttons.current?.querySelectorAll("button")[locked ? 1 : 0]);
+    }, [scrolls]);
+    const locked = !!s.update.busy && !getting;
+    const busy = getting || s.update.step === "getting";
+    const update = async () => {
+        if (busy || locked)
+            return;
+        setGetting(true);
+        setError("");
+        try {
+            const got = await prepareUpdate(notes.version);
+            if (!open.current)
+                return;
+            if (got.error === "changed") {
+                // The notes to read are another version's now, or it was taken back.
+                const next = await getUpdateNotes();
+                if (next.version)
+                    setNotes(next);
+                setError(next.version ? "changed" : "withdrawn");
+            }
+            else if (got.error === "busy")
+                setS(await getState()); // begun just now: locked, which says so
+            else if (got.error)
+                setError(got.error);
+            else {
+                closeModal?.();
+                await askDecky(got, notes, s);
+            }
+        }
+        catch {
+            setError("unknown");
+        }
+        finally {
+            setGetting(false);
+        }
+    };
+    // Why the button is off first, then what the last try came to.
+    const say = locked ? t(s.transfer?.running ? "update.locked.transfer" : "update.locked")
+        : error ? t(`update.err.${error}`)
+            : s.replay?.state === "on" ? t("update.replay") : "";
+    const quiet = locked || !error || error === "changed";
+    return h(DFL.ModalRoot, { closeModal }, h("div", { style: { display: "flex", alignItems: "baseline", gap: "10px", marginBottom: "12px" } }, h("div", { className: DFL.staticClasses.Title, style: { ...MODAL_TITLE, marginBottom: 0, paddingLeft: 0 } }, t("update.new", { version: notes.version })), h("div", { style: { fontSize: "14px", color: "#8b929a" } }, t("update.current", { version: s.update.installed }))), h("style", null, NOTES_CSS), 
+    // Up and down scroll it, and leave it at its ends, while something in it has the
+    // focus and not itself: its whole text, as one.
+    h(DFL.ScrollPanelGroup, { key: notes.version, className: "sr-notes", focusable: false, scrollStepPercent: 50, style: { overflowY: "auto" } }, h(DFL.Focusable, { ref: text, className: "sr-notes-text", focusable: scrolls, autoFocus: !failed, noFocusRing: true, style: {
+            padding: "12px 10px 4px 0", fontSize: "14px", lineHeight: "20px", color: "#dcdedf", overflowWrap: "anywhere",
+        } }, parseNotes(notesIn(notes.notes, LANG)).map(noteBlock))), say ? h("div", { style: { marginTop: "10px", fontSize: "13px", lineHeight: "18px", color: quiet ? NOTE.color : ERROR_COLOR } }, say) : null, h(DFL.Focusable, { ref: buttons, "flow-children": "row", style: { display: "flex", gap: "10px", marginTop: "12px" } }, 
+    // Not disabled while it works, which would take the focus from it.
+    h(DFL.DialogButton, { autoFocus: !!failed, style: { ...BUTTON, ...(busy ? { opacity: 0.6 } : {}) }, disabled: locked, onClick: update }, t(busy ? "update.getting" : error && !quiet ? "update.again" : "update")), h(DFL.DialogButton, { style: BUTTON, onClick: () => closeModal?.() }, t("update.later")), h("div", { style: { flex: 1 } }), h(DFL.DialogButton, { style: BUTTON, onClick: () => {
+            closeModal?.();
+            DFL.Navigation?.CloseSideMenus?.();
+            DFL.Navigation?.NavigateToExternalWeb?.(notes.page);
+        } }, t("update.page"))));
+}
+// Decky's own window comes up, asks, and installs it. Where Decky cannot be asked, the
+// zip goes where the user can install it from, and the window comes back to say so.
+async function askDecky(got, notes, s) {
+    try {
+        await installThroughDecky(got);
+    }
+    catch {
+        const { path } = await handOverUpdate().catch(() => ({ path: "" }));
+        DFL.showModal(h(UpdateModal, { notes, s, error: path ? "decky" : "nowhere" }));
+    }
+}
+function openUpdate(s) {
+    getUpdateNotes().then((notes) => {
+        if (!notes.version)
+            return;
+        guardOpenEcho();
+        DFL.showModal(h(UpdateModal, { notes, s }));
+    }).catch(() => { });
+}
+
 // Layer 6: toasts, the watch that raises them, and the icons in Decky's list and Steam's header.
 const WATCH_MS = 2000;
 // With state events, which a lost connection drops, asking only makes up for those.
@@ -3159,6 +3911,11 @@ const headerListeners = new Set();
 let iconSeq = 0;
 let iconHeader = null;
 let watchSeq = 0;
+// The plugin's new version, "" for none, for the icon in Decky's list, told along with the
+// header's. An answer has it in one (update_view), an event by itself.
+const versionOf = (s) => s?.update?.version ?? s?.update ?? "";
+let newVersion = "";
+const versionListeners = new Set();
 function notifyHeader(state) {
     if (state?.seq < iconSeq)
         return;
@@ -3166,6 +3923,8 @@ function notifyHeader(state) {
     const header = headerOf(state);
     iconHeader = header;
     headerListeners.forEach((listener) => listener(header));
+    newVersion = versionOf(state);
+    versionListeners.forEach((listener) => listener(newVersion));
 }
 function useHeader() {
     const [header, setHeader] = SP_REACT.useState(headerOf(cachedState));
@@ -3217,9 +3976,18 @@ function HeaderIcon() {
     }
     return h(HeaderButton, { key: "replay", label: t("replay.save.clip"), onPress: () => { askReplay(); } }, h(LineIcon, { shapes: REPLAY_ICON }));
 }
-// The same while recording: Steam's header, above the list, tells that.
+// The same while recording: Steam's header, above the list, tells that. With a dot while
+// there is a new version of the plugin.
 function PluginListIcon() {
-    return h("span", { style: { display: "flex" } }, h(LineIcon, { shapes: shutter(), size: "1em" }));
+    const [version, setVersion] = SP_REACT.useState(newVersion);
+    SP_REACT.useEffect(() => {
+        versionListeners.add(setVersion);
+        setVersion(newVersion);
+        return () => { versionListeners.delete(setVersion); };
+    }, []);
+    return h("span", { style: { display: "flex" } }, version
+        ? h(DottedIcon, { shapes: shutter(), size: "1em", color: NEW_COLOR, label: t("update.new", { version }) })
+        : h(LineIcon, { shapes: shutter(), size: "1em" }));
 }
 function toast(title, body, silent = false) {
     toaster?.toast?.({ title, body, ...(silent ? { playSound: false } : {}) });
@@ -3235,23 +4003,18 @@ let backendSends = false;
 let watchIdleSince = 0;
 let seenFinished = null;
 let seenErrorCount = null;
-// A comparison saves several recordings; their toasts wait for the end and
-// become one (the failure toast, if any step failed).
-let comparing = false;
-let compareSaved = 0;
-let compareError = "";
 let seenEnded = null;
 let seenShortcutStarts = null;
 let seenReplayRequests = null;
 let seenReplaysSaved = null;
 // The replay goes on for hours, and tells of itself with events: it is asked about only
 // while a clip is saved, or where there are no events.
-const busy = (s) => s.status !== "idle" || !!s.compare_step || replaySaving(s)
+const busy = (s) => s.status !== "idle" || replaySaving(s)
     || (["starting", "on"].includes(replayState(s)) && !(eventsHeard() && backendSends));
-// From before the first frame. A comparison goes through the methods one by one.
+// From before the first frame.
 // An answer has the method among its prefs, an event by itself (watch_state).
 const recordsKms = (s) => ["starting", "recording"].includes(s.status)
-    && (s.compare_step || s.method || s.prefs?.method) === "kms";
+    && (s.method || s.prefs?.method) === "kms";
 // Not with the original colors off, which leaves the screen as it is: for as long as the
 // replay goes on, that is Steam's blur too.
 const keepsKms = (s) => ["starting", "on"].includes(replayState(s)) && (s.method || s.prefs?.method) === "kms"
@@ -3286,30 +4049,20 @@ function observe(s, quiet) {
     seenReplaysSaved = s.replays_saved;
     // Only one saved as asked can go untold.
     const told = (s.saved_toast ?? s.prefs?.saved_toast) !== false;
-    if (clips && told)
-        toast(t("toast.replay"), basename(s.last_file), sounds.replay);
-    const saved = seenFinished !== null ? Math.max(s.finished - seenFinished - clips, 0) : 0;
     const newError = seenErrorCount !== null && s.error && s.error_count > seenErrorCount;
     const replayFailed = newError && s.error.startsWith("replay_");
-    if (replayFailed)
+    // Saved, but not where it was to be: that instead of its name.
+    const elsewhere = replayFailed && s.error === "replay_elsewhere";
+    if (elsewhere)
+        toast(t("toast.replay"), t(`err.${s.error}`), sounds.replay && !!clips);
+    else if (clips && told)
+        toast(t("toast.replay"), basename(s.last_file), sounds.replay);
+    // One that had waited for its drive is no clip of clips, and is told just now.
+    const saved = seenFinished !== null ? Math.max(s.finished - seenFinished - (clips || Number(elsewhere)), 0) : 0;
+    if (replayFailed && !elsewhere)
         toast(t("toast.replay.failed"), t(`err.${s.error}`));
     const failed = newError && !replayFailed;
-    if (s.compare_step || comparing) {
-        compareSaved += saved;
-        if (failed)
-            compareError = s.error;
-        comparing = !!s.compare_step;
-        if (!comparing) {
-            if (quiet) ;
-            else if (compareError)
-                toast(t("toast.failed"), t(`err.${compareError}`));
-            else if (compareSaved)
-                toast(t("toast.compared"), t("toast.compared.body", { count: compareSaved }));
-            compareSaved = 0;
-            compareError = "";
-        }
-    }
-    else if (!quiet) {
+    if (!quiet) {
         // The stop sound has just said it.
         // A sleep's recording is saved as any other, with why it ended instead of its name.
         const slept = failed && s.error === "slept";
@@ -3390,8 +4143,9 @@ function saveSlider(key, save, value, current, setS) {
     setS(current);
     clearTimeout(sliderTimers[key]);
     sliderTimers[key] = setTimeout(() => save(value).then((saved) => {
-        // Stored, and no newer value since: the backend's number is right again.
-        if (pendingPrefs[key] === value && saved?.prefs?.[key] === value)
+        // No newer value since: the backend's is right again, also where it kept another (the
+        // peak's top follows the display, and what is being recorded changes nothing).
+        if (pendingPrefs[key] === value)
             delete pendingPrefs[key];
         setS(saved);
     }).catch(() => {
@@ -3432,6 +4186,7 @@ const BUTTON_ICONS = {
     tools: [["path", { d: "M20.5 7.5a5.2 5.2 0 0 1-6.8 5.9L7 20.1a2.2 2.2 0 0 1-3.1-3.1l6.7-6.7a5.2 5.2 0 0 1 5.9-6.8l-2.9 2.9.6 3.4 3.4.6z" }]],
     mic: [["rect", { x: 8.5, y: 2.5, width: 7, height: 12, rx: 3.5 }], ["path", { d: "M5 11.5a7 7 0 0 0 14 0M12 18.5v3M8.5 21.5h7" }]],
     lock: [["rect", { x: 4.5, y: 10.5, width: 15, height: 11, rx: 2 }], ["path", { d: "M8 10.5V7a4 4 0 0 1 8 0v3.5" }]],
+    update: [["path", { d: "M20.5 12a8.5 8.5 0 1 1-2.6-6.1L20.5 8.4M20.5 3.2v5.2h-5.2" }]],
     log: [["path", { d: "M14 2.5H6.5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V8z" }], ["path", { d: "M14 2.5V8h5.5M8.5 12.5h7M8.5 16.5h5" }]],
 };
 // news: what is new behind the button, which has a dot then.
@@ -3442,7 +4197,7 @@ function IconLabel({ icon, news = "", children }) {
 // The status card is the record button too: the shutter while ready, the stop sign
 // while recording. While starting, a press does nothing and the sign is faint: the
 // shutter, then the stop sign once the video is written; saving, the stop sign.
-// Between a comparison's recordings and loading, there is none. Focus lights its edge in the
+// Loading, there is none. Focus lights its edge in the
 // card's own tone, slowly fading and coming back, and leaves the colors inside, which
 // a light button would turn dark.
 // No lower than when ready, so it does not shrink as recording starts or stops:
@@ -3560,10 +4315,12 @@ function DetailLabel({ icon, news = "", name, side, open, children }) {
 // A dropdown lower than Steam's (a 40 px button in a 60 px row), with the mark the
 // lists of buttons have in place of Steam's triangle, which the style hides. Steam's
 // own class names change, so the row and the button are found by where they are.
+// Steam also keeps the button to half the row, where the mark of a longer choice is cut off.
 const MENU_BUTTON_HEIGHT = 32;
 const MENU_ROW_HEIGHT = 48;
 const MENU_ROW_PADDING = (MENU_ROW_HEIGHT - MENU_BUTTON_HEIGHT) / 2;
 const MENU_STYLE = `.${MENU_SLOT} > div { padding-top: ${MENU_ROW_PADDING}px !important; padding-bottom: ${MENU_ROW_PADDING}px !important; }
+.${MENU_SLOT} > div > :has([role="combobox"]) { max-width: none !important; }
 .${MENU_SLOT} [role="combobox"] { padding: ${(MENU_BUTTON_HEIGHT - 20) / 2}px 12px !important; }
 .${MENU_SLOT} [role="combobox"] > div > svg { display: none; }`;
 const menuValue = (value) => h("span", { style: { display: "flex", alignItems: "center", gap: "6px" } }, value, h(Chevron));
@@ -3585,7 +4342,7 @@ const SOUNDS = ["start", "stop", "replay"];
 const SPEAKER = ["path", { d: "M3.5 9.5h3.5L11.5 5.5v13l-4.5-4H3.5z" }];
 const SOUND_ON = [SPEAKER, ["path", { d: "M15.5 9a4.2 4.2 0 0 1 0 6M18.5 6a8.5 8.5 0 0 1 0 12" }]];
 const SOUND_OFF = [SPEAKER, ["path", { d: "M16 9.5l5 5M21 9.5l-5 5" }]];
-const SOUND_STYLE = `.sr-sound { flex: 1 1 0; min-width: 0; height: ${MENU_BUTTON_HEIGHT}px; display: flex; align-items: center; justify-content: center; gap: 5px; font-size: 14px; white-space: nowrap; border-radius: 2px; background: rgba(255, 255, 255, 0.06); color: #8b929a; }
+const SOUND_STYLE = `.sr-sound { flex: 1 1 0; min-width: 0; height: ${MENU_BUTTON_HEIGHT}px; display: flex; align-items: center; justify-content: center; gap: 5px; font-size: 14px; line-height: 20px; white-space: nowrap; border-radius: 2px; background: rgba(255, 255, 255, 0.06); color: #8b929a; }
 .sr-sound[aria-checked="true"] { background: rgba(26, 159, 255, 0.28); color: #ffffff; }
 .sr-sound.gpfocus { background: #ffffff; color: #0e141b; }`;
 // A button for each of Steam's recording sounds, on or off, side by side.
@@ -3640,8 +4397,8 @@ function App() {
     // place in the page whatever the fold.
     const cardRoom = SP_REACT.useRef(null);
     // How far below that room the tabs rest (the error under the card, and the
-    // margins), seen while not stuck.
-    const tabsGap = SP_REACT.useRef(0);
+    // margins), seen while not stuck; null until it has been.
+    const tabsGap = SP_REACT.useRef(null);
     // Room under a page too short to fold the card, pin the tabs and fold their names
     // (--sr-page-room on the panel); and where the panel was last scrolled, which a
     // shorter page put in may have cut back before its room is there.
@@ -3666,16 +4423,18 @@ function App() {
         const timer = setInterval(() => setNow(Date.now()), TICK_MS);
         return () => clearInterval(timer);
     }, [capturing]);
-    SP_REACT.useEffect(() => {
-        if (pinOffset !== null)
-            return;
+    // Behind another of the menu's side tabs the panel goes on, and may be built, without a
+    // layout: everything is at 0 there, and nothing is to be measured.
+    const laidOut = () => !!pinnedTop.current?.offsetHeight;
+    const measurePin = () => {
         const element = pinnedTop.current;
         const scroller = findScroller(element, true);
-        if (!element || !scroller)
+        if (pinOffset !== null || !scroller || !laidOut())
             return;
         const top = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
         setPinOffset(Math.max(Math.round(top), 0));
-    });
+    };
+    SP_REACT.useEffect(measurePin);
     const tabsPinned = pinOffset !== null;
     // Where the tabs stay: under the card folded, as far below it as they rest.
     const tabsAt = (pinOffset ?? 0) + RECORD_CARD_FOLDED + TABS_GAP;
@@ -3684,7 +4443,7 @@ function App() {
     const check = SP_REACT.useRef(null);
     check.current = () => {
         const scroller = findScroller(pinnedTop.current, true);
-        if (!tabsPinned || !scroller || !tabRow.current || !cardRoom.current)
+        if (!tabsPinned || !scroller || !tabRow.current || !cardRoom.current || !laidOut())
             return;
         foldRecordCard(pinnedTop.current, scroller.scrollTop);
         // Stuck once they are up where they stay; where they rest they are lower.
@@ -3692,6 +4451,15 @@ function App() {
         const stuck = top - scroller.getBoundingClientRect().top <= tabsAt + 1;
         if (!stuck)
             tabsGap.current = top - cardRoom.current.getBoundingClientRect().bottom;
+        // Stuck from the start: Steam keeps the menu's scroller where it was as the panel is
+        // built anew. Measured as if they were not, which is over before anything is drawn.
+        else if (tabsGap.current === null) {
+            const style = tabRow.current.style;
+            const position = style.position;
+            style.position = "static";
+            tabsGap.current = tabRow.current.getBoundingClientRect().top - cardRoom.current.getBoundingClientRect().bottom;
+            style.position = position;
+        }
         setTabsStuck(stuck);
         // Their names go as the panel scrolls on, and come back as it scrolls back,
         // the row going up to the card as they do; rows Steam scrolls to stay under
@@ -3725,10 +4493,30 @@ function App() {
     }, [tabsPinned]);
     // Drawn again: the card's notes and what is under it may have changed.
     SP_REACT.useLayoutEffect(() => check.current());
+    // Back from another side tab: what was not measured there, before the panel is drawn.
+    const onShown = SP_REACT.useRef(null);
+    onShown.current = () => {
+        measurePin();
+        check.current();
+    };
+    SP_REACT.useEffect(() => {
+        const Observer = pinnedTop.current?.ownerDocument?.defaultView?.ResizeObserver;
+        if (!Observer)
+            return undefined;
+        let shown = laidOut();
+        const observer = new Observer(() => {
+            const now = laidOut();
+            if (now && !shown)
+                onShown.current();
+            shown = now;
+        });
+        observer.observe(pinnedTop.current);
+        return () => observer.disconnect();
+    }, [!!s]);
     // Where the panel is scrolled with the tabs just pinned: the start of their page
     // under them. The room under the card ends at the same place in the page.
     const tabsPinnedAt = (scroller) => Math.round(cardRoom.current.getBoundingClientRect().bottom
-        - scroller.getBoundingClientRect().top + scroller.scrollTop + tabsGap.current - tabsAt);
+        - scroller.getBoundingClientRect().top + scroller.scrollTop + (tabsGap.current ?? 0) - tabsAt);
     // unfold: for focus on the tabs, from further down too, back to where their names
     // show (it comes up from the page's first row, a few dozen px). A touch leaves them.
     const pinTabs = (unfold = false) => {
@@ -3776,6 +4564,8 @@ function App() {
         const timer = setInterval(refresh, POLL_MS);
         return () => clearInterval(timer);
     }, [refresh]);
+    // The backend looks for a new version if it is time to: as often as this may ask.
+    SP_REACT.useEffect(() => { checkUpdate(false).then(setS).catch(() => { }); }, []);
     // Note when the panel mounts or shows again, for the record button's guard.
     SP_REACT.useEffect(() => {
         notePanelShown();
@@ -3814,14 +4604,35 @@ function App() {
         }
         hadDrives.current = drivesMounted;
     }, [drivesMounted]);
-    // So for the replay's button, as the game ends or a recording starts: to the record card.
-    const savesReplay = ["on", "starting"].includes(s?.replay?.state) && s.status === "idle" && !s.compare_step;
+    // So for the replay's button, as the game ends or a recording of its own capture starts: to
+    // the record card. Beside one made of the replay it stays.
+    const savesReplay = ["on", "starting"].includes(s?.replay?.state);
     const couldSave = SP_REACT.useRef(false);
     SP_REACT.useEffect(() => {
         if (couldSave.current && !savesReplay && !panelTop?.ownerDocument?.querySelector(".gpfocus"))
             takeSteamFocus(slotElements.toggle);
         couldSave.current = savesReplay;
     }, [savesReplay]);
+    // A new version that was asked for: on to its card, at the top of the page, unless the
+    // focus has left the button that asked.
+    const [newsAsked, setNewsAsked] = SP_REACT.useState(0);
+    SP_REACT.useEffect(() => {
+        if (!newsAsked || !slotElements.updateCheck?.querySelector(".gpfocus"))
+            return;
+        takeSteamFocus(slotElements.update);
+        pinTabs(true);
+    }, [newsAsked]);
+    const asking = SP_REACT.useRef(false); // pressed again meanwhile, GitHub is not asked again
+    const askForUpdate = () => {
+        if (asking.current)
+            return;
+        asking.current = true;
+        checkUpdate(true).then((next) => {
+            setS(next);
+            if (next.update.version && !next.update.check_error)
+                setNewsAsked((times) => times + 1);
+        }).catch(() => { }).finally(() => { asking.current = false; });
+    };
     const choose = (call, value) => call(value).then(setS).catch(() => { });
     if (!s) {
         return ScrollPanel(h(DFL.PanelSection, null, TopGroup(Row(h(RecordCard, { title: t("status.loading") })))));
@@ -3857,9 +4668,14 @@ function App() {
         : { auto: "always", off: "off.composited" }[s.prefs.original_colors] || s.prefs.original_colors;
     // How the screen looks meanwhile (original_color_note), "plain" for no change.
     const screen = String(s.original_color).replace(".srgb", "").replace(/^hdr(?=$|\.)/, "pale");
-    const hdrDisplay = capturing && ["external", "external_sdr"].includes(s.hdr);
+    // Kept as HDR10, or converted; the choice is there where the backend found HDR10 readable.
+    const hdrChoices = s.hdr_games_choices || ["sdr"];
+    const keepsHdr = s.prefs.hdr_games === "hdr";
+    const hdrDisplay = capturing && !s.hdr10 && ["external", "external_sdr"].includes(s.hdr);
     const originalNote = t(`original.note.${original}`)
-        + (original === "always" && !["plain", "pale.plain"].includes(screen) ? `. ${t(`original.screen.${screen}`)}` : "");
+        + (original === "always" && !["plain", "pale.plain"].includes(screen) ? `. ${t(`original.screen.${screen}`)}` : "")
+        // It goes on for hours: the screen is not changed for all of them (main.py's CompositeColors).
+        + (original === "always" && s.prefs.replay ? `. ${t("original.replay")}` : "");
     const changeHdrPeak = (value) => saveSlider("hdr_peak", setHdrPeak, value, s, setS);
     const toggle = () => {
         if (Date.now() - panelShownAt < RECORD_GUARD_MS)
@@ -3879,7 +4695,6 @@ function App() {
     const folder = { name: t("folder"), side: away ? t("folder.unmounted") : s.free_gb !== null ? t("free", { gb: s.free_gb }) : "" };
     const [size, unit] = sizeLabel(s.recordings_bytes).split(" ");
     const recordings = away ? t("folder.unmounted") : s.recordings ? t("recordings.all", { count: s.recordings, size, unit }) : t("recordings.none");
-    const folderFree = idle && !s.compare_step;
     // A recording was not made the usual way, and the log view, which says why, not opened since.
     const fallback = s.fallback_unseen ? t("log.fallback") : "";
     const replay = s.replay;
@@ -3888,7 +4703,7 @@ function App() {
     const locked = !idle || replayLocks;
     // Why, first in the tab, in one line. Without the microphone where it cannot be
     // changed either: ffmpeg records it, or it has failed.
-    const micFree = replayLocks || s.mic_switchable || (s.status === "starting" && !s.compare_step);
+    const micFree = replayLocks || s.mic_switchable || s.status === "starting";
     const lockNote = (mic) => (locked
         ? Row(h(OptionNote, { divider: true, first: true }, h("div", { style: { display: "flex", alignItems: "center", gap: "5px" } }, h(LineIcon, { shapes: BUTTON_ICONS.lock, size: 13 }), t(`locked.${replayLocks ? "replay" : "recording"}${mic ? ".mic" : ""}`)))) : null);
     const kept = s.prefs.replay_seconds;
@@ -3906,18 +4721,21 @@ function App() {
         Row(h(OptionNote, { divider: true }, t("log.note"))),
         Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: showTestPattern }, t("pattern"))),
         Row(h(OptionNote, { divider: true }, t("pattern.note"))),
-        Row(h(DFL.ButtonItem, {
+    ];
+    // Last there: the plugin itself. What a look finds shows at the top of the tab.
+    const updates = () => [
+        Row(h(Slot, { id: "updateCheck" }, h(DFL.ButtonItem, {
             layout: "below",
             bottomSeparator: "none",
-            disabled: !idle || !!s.compare_step,
-            onClick: () => {
-                watchRecording();
-                // The menu goes first, as with the start button's option.
-                DFL.Navigation?.CloseSideMenus?.();
-                startComparison().then(setS).catch(() => { });
-            },
-        }, t("compare"))),
-        Row(h(OptionNote, { disabled: !idle || !!s.compare_step }, t("compare.note"))),
+            onClick: askForUpdate,
+        }, h(DetailLabel, { icon: "update", name: t("update.check"), side: s.update.installed }, updateLine(s.update))))),
+        Row(h(Slot, { id: "updateAuto" }, h(DFL.ToggleField, {
+            label: t("update.auto"),
+            description: t("update.auto.note"),
+            bottomSeparator: "none",
+            checked: !!s.prefs.update_check,
+            onChange: (enabled) => setUpdateCheck(enabled).then(setS).catch(() => { }),
+        }))),
     ];
     const tabs = {
         display: () => [
@@ -3952,6 +4770,18 @@ function App() {
                 disabled: !idle,
                 onClick: openHdrSettings,
             }, t("original.warn.open")))) : null,
+            // Only where HEVC can be recorded: else there is nothing to choose.
+            s.video_codecs.length > 1 ? Row(h(Slot, { id: "videoCodec", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.video_codec,
+                label: t("video.codec"),
+                bottomSeparator: s.prefs.video_codec === "hevc" ? "none" : "standard",
+                disabled: locked,
+                rgOptions: s.video_codecs.map((data) => ({ data, label: t(`video.codec.${data}`) })),
+                selectedOption: s.prefs.video_codec,
+                onChange: (option) => choose(setVideoCodec, option.data),
+            }))) : null,
+            // H.264 opens anywhere: nothing to tell.
+            s.video_codecs.length > 1 && s.prefs.video_codec === "hevc" ? Row(h(OptionNote, { divider: true, disabled: locked }, t("video.note.hevc"))) : null,
             Row(h(Slot, { id: "quality", menu: true }, h(MenuItem, {
                 defaultOption: s.defaults?.quality,
                 label: t("quality"),
@@ -3998,6 +4828,16 @@ function App() {
             }))),
             // No line at the end of the tab, where the HDR options are not.
             Row(h(OptionNote, { divider: showHdr, disabled: locked }, t("fps.note"))),
+            showHdr && hdrChoices.length > 1 ? Row(h(Slot, { id: "hdrGames", menu: true }, h(MenuItem, {
+                defaultOption: s.defaults?.hdr_games,
+                label: t("hdr.games"),
+                bottomSeparator: "none",
+                disabled: locked,
+                rgOptions: hdrChoices.map((data) => ({ data, label: t(`hdr.games.${data}`) })),
+                selectedOption: s.prefs.hdr_games,
+                onChange: (option) => choose(setHdrGames, option.data),
+            }))) : null,
+            showHdr && hdrChoices.length > 1 ? Row(h(OptionNote, { divider: true, disabled: locked }, t(`hdr.games.${s.prefs.hdr_games}.note`))) : null,
             showHdr ? Row(h(Slot, { id: "hdrPeak" }, h(DFL.SliderField, {
                 label: t("hdr.peak"),
                 bottomSeparator: "none",
@@ -4010,8 +4850,9 @@ function App() {
                 valueSuffix: " nits",
                 onChange: changeHdrPeak,
             }))) : null,
-            showHdr ? Row(h(OptionNote, { divider: true, disabled: locked }, t("hdr.note"))) : null,
-            showHdr ? Row(h(Slot, { id: "hdrPaperWhite" }, h(DFL.ToggleField, {
+            // The conversion's own, and at the end of the tab without it.
+            showHdr ? Row(h(OptionNote, { divider: !keepsHdr, disabled: locked }, t(keepsHdr ? "hdr.peak.hdr.note" : "hdr.note"))) : null,
+            showHdr && !keepsHdr ? Row(h(Slot, { id: "hdrPaperWhite" }, h(DFL.ToggleField, {
                 label: t("hdr.white"),
                 description: t(keepHighlights ? "hdr.white.300.note" : "hdr.white.203.note"),
                 bottomSeparator: "none",
@@ -4046,6 +4887,7 @@ function App() {
                 label: t("mic"),
                 bottomSeparator: "none",
                 disabled: locked && !s.mic_switchable,
+                controlled: true, // else it stays drawn on where there is none to turn on
                 checked: s.prefs.mic,
                 onChange: (enabled) => setMic(enabled).then(setS),
             }))),
@@ -4079,12 +4921,14 @@ function App() {
             Row(h(Slot, { id: "replaySeconds" }, h(DFL.SliderField, {
                 // Steam's own value is a bare number with a suffix.
                 label: h("div", { style: { flex: 1, display: "flex", justifyContent: "space-between" } }, h("span", null, t("replay.length")), h("span", null, replayLength(kept))),
+                description: h(LengthMarks, { seconds: replay.seconds, kept }),
                 bottomSeparator: "standard",
-                value: kept,
-                min: replay.seconds[0],
-                max: replay.seconds.at(-1),
-                step: replay.seconds[1] - replay.seconds[0],
-                onChange: (value) => saveSlider("replay_seconds", setReplaySeconds, value, s, setS),
+                // By their place among them: they are not all as far apart.
+                value: Math.max(replay.seconds.indexOf(kept), 0),
+                min: 0,
+                max: replay.seconds.length - 1,
+                step: 1,
+                onChange: (value) => saveSlider("replay_seconds", setReplaySeconds, replay.seconds[value], s, setS),
             }))),
             !s.buttons?.length ? null : Row(h(Slot, { id: "replayShortcut" }, h(DFL.ToggleField, {
                 label: t("replay.shortcut"),
@@ -4103,9 +4947,10 @@ function App() {
                 store: s.prefs.replay_store,
                 onChange: (store) => saveSlider("replay_store", setReplayStore, store, s, setS),
             }))),
-            Row(h(StoreNote, { replay, prefs: s.prefs })),
+            Row(h(StoreNote, { replay, prefs: s.prefs, recording: !idle })),
         ]),
         options: () => [
+            s.update.version ? Row(h(UpdateCard, { key: "update", s })) : null,
             Row(h(Slot, { id: "closeOnStart" }, h(DFL.ToggleField, {
                 label: t("close_on_start"),
                 bottomSeparator: "standard",
@@ -4140,10 +4985,11 @@ function App() {
             // Always works: what it unfolds is turned off by itself while it cannot be used.
             Row(h(Slot, { id: "tools" }, h(DFL.ButtonItem, {
                 layout: "below",
-                bottomSeparator: "none",
+                bottomSeparator: s.prefs.tools ? "none" : "standard",
                 onClick: () => setTools(!s.prefs.tools).then(setS).catch(() => { }),
             }, h(DetailLabel, { icon: "tools", news: s.prefs.tools ? "" : fallback, name: t("tools"), open: !!s.prefs.tools }, t("tools.note"))))),
             ...(s.prefs.tools ? tools() : []),
+            ...updates(),
         ],
         saved: () => [
             // The newest recording in the save folder, also after a restart; opens the player on it.
@@ -4163,11 +5009,11 @@ function App() {
             // The drive choice and the picker are modals too. Browsing can outlast
             // MENU_RETURN_MS, so the return is marked again when they close,
             // keeping the first scroll.
-            typeof openFilePicker === "function" ? Row(h(Slot, { key: "change", id: "change", menu: folderFree }, h(DFL.ButtonItem, {
+            typeof openFilePicker === "function" ? Row(h(Slot, { key: "change", id: "change", menu: idle }, h(DFL.ButtonItem, {
                 layout: "below",
                 bottomSeparator: "none",
                 onClick: () => {
-                    if (!folderFree)
+                    if (!idle)
                         return;
                     pickFolder(s.output_dir)
                         .finally(() => {
@@ -4185,14 +5031,14 @@ function App() {
                 key: "default",
                 layout: "below",
                 bottomSeparator: "none",
-                disabled: !idle || !!s.compare_step,
+                disabled: !idle,
                 onClick: () => setOutputDir("").then(setS).catch(() => { }),
             }, t("folder.default"))) : null,
             // Any card's or USB drive's, not only the save folder's.
-            s.drives_mounted ? Row(h(Slot, { key: "eject", id: "eject", menu: folderFree && !s.transfer?.running }, h(DFL.ButtonItem, {
+            s.drives_mounted ? Row(h(Slot, { key: "eject", id: "eject", menu: idle && !s.transfer?.running }, h(DFL.ButtonItem, {
                 layout: "below",
                 bottomSeparator: "none",
-                disabled: !folderFree || !!s.transfer?.running,
+                disabled: !idle || !!s.transfer?.running,
                 // Writing what is left can outlast MENU_RETURN_MS, as browsing can above.
                 onClick: () => openRemoveDrive(() => { if (menuOpenId === "eject")
                     restartMenuReturn(); }),
@@ -4208,20 +5054,17 @@ function App() {
     // would be another card to Steam, and lose the focus.
     Row(h(DFL.Focusable, { "flow-children": "row", style: { display: "flex", gap: "8px" } }, h("div", { style: { flex: 1, minWidth: 0 } }, h(Slot, { id: "toggle" }, h(RecordCard, {
         narrow: canSave,
-        mic: capturing ? s.mic_recorded : idle && !s.compare_step && s.prefs.mic,
-        action: recording ? "stop" : idle && !s.compare_step ? "start" : "",
-        icon: recording || (capturing && s.status === "starting") || s.status === "saving" ? "stop" : (idle && !s.compare_step) || s.status === "starting" ? "start" : "",
+        mic: capturing ? s.mic_recorded : idle && s.prefs.mic,
+        action: recording ? "stop" : idle ? "start" : "",
+        icon: recording || (capturing && s.status === "starting") || s.status === "saving" ? "stop" : idle || s.status === "starting" ? "start" : "",
         // Ready, it says what a press does, and how it would record.
-        title: idle && !s.compare_step ? t("action.start") : capturing ? null : t(`status.${s.status}`),
+        title: idle ? t("action.start") : capturing ? null : t(`status.${s.status}`),
         notes: [
-            idle && !s.compare_step ? h(Note, { key: "ready" }, withMic(s.prefs.mic, `${canSave ? "" : `${t("status.idle")} · `}${t(`method.${method}`)} · ${s.prefs.fps} FPS`)) : null,
+            idle ? h(Note, { key: "ready" }, withMic(s.prefs.mic, `${canSave ? "" : `${t("status.idle")} · `}${t(`method.${method}`)} · ${s.prefs.fps} FPS`)) : null,
             capturing ? h(Note, { key: "size" }, t("active", { width: s.size[0], height: s.size[1], rate: mbps(s.kbps) })) : null,
-            capturing ? h(Note, { key: "fps" }, withMic(s.mic_recorded && !hdrDisplay, `${s.fps} FPS ${s.hdr && s.hdr !== "external_sdr" ? "HDR → SDR" : "SDR"}`)) : null,
+            capturing ? h(Note, { key: "fps" }, withMic(s.mic_recorded && !hdrDisplay, `${s.fps} FPS ${s.hdr10 ? "HDR" : s.hdr && s.hdr !== "external_sdr" ? "HDR → SDR" : "SDR"}`)) : null,
             // On its own line: appended above it wrapped.
             hdrDisplay ? h(Note, { key: "hdr" }, withMic(s.mic_recorded, t(`hdr.${s.hdr}`))) : null,
-            s.compare_step ? h(Note, { key: "compare" }, t("compare.step", {
-                index: s.compare_index, steps: s.compare_steps, method: t(`method.${s.compare_step}`),
-            })) : null,
             // A copy or move runs beside a recording or on its own.
             transfer ? h(Note, { key: "transfer" }, t(transfer.key, transfer.values)) : null,
         ],
@@ -4238,7 +5081,7 @@ function App() {
     // above, as close to the card as they were in its section.
     s.error || showRgb10Retry ? h("div", { style: { marginTop: `${-CARD_ROOM}px` } }, h(DFL.PanelSection, null, ScrollGroup(
     // Apart from the card above it as the card is from the title.
-    s.error ? Row(h("div", { className: "sr-error", style: { paddingTop: "8px" } }, h(Note, { color: s.error === "slept" ? WARN_COLOR : ERROR_COLOR }, t(`err.${s.error}`) + (s.error_detail ? ` (${s.error_detail})` : "")))) : null, DRIVE_ERRORS.includes(s.error) && idle && s.output_removable ? Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", disabled: remounting, onClick: remount }, t("remount"))) : null, s.error ? Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: () => clearError().then(setS) }, t("dismiss"))) : null, 
+    s.error ? Row(h("div", { className: "sr-error", style: { paddingTop: "8px" } }, h(Note, { color: ["slept", "replay_elsewhere"].includes(s.error) ? WARN_COLOR : ERROR_COLOR }, t(`err.${s.error}`) + (s.error_detail ? ` (${s.error_detail})` : "")))) : null, DRIVE_ERRORS.includes(s.error) && idle && s.output_removable ? Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", disabled: remounting, onClick: remount }, t("remount"))) : null, s.error ? Row(h(DFL.ButtonItem, { layout: "below", bottomSeparator: "none", onClick: () => clearError().then(setS) }, t("dismiss"))) : null, 
     // 10-bit HDR input failed: recordings use NV12 until this retry. Under the
     // record card, where it is seen before recording; hidden while capturing.
     showRgb10Retry ? Row(h(Note, { color: ERROR_COLOR }, t("hdr.rgb10.failed"))) : null, showRgb10Retry ? Row(h(Slot, { id: "rgb10Retry" }, h(DFL.ButtonItem, {
@@ -4246,7 +5089,7 @@ function App() {
         bottomSeparator: "none",
         description: t("hdr.rgb10.retry.note"),
         onClick: () => retryRgb10().then(setS).catch(() => { }),
-    }, t("hdr.rgb10.retry")))) : null))) : null, h(TabRow, { tab, onTab: setTab, news: { options: fallback }, stickAt: tabsPinned ? tabsAt : null, stuck: tabsStuck, cover: TABS_GAP, rowRef: tabRow, pin: () => pinTabs(true) }), 
+    }, t("hdr.rgb10.retry")))) : null))) : null, h(TabRow, { tab, onTab: setTab, news: { options: fallback ? { label: fallback } : s.update.version ? { label: t("update.new", { version: s.update.version }), color: NEW_COLOR } : null }, stickAt: tabsPinned ? tabsAt : null, stuck: tabsStuck, cover: TABS_GAP, rowRef: tabRow, pin: () => pinTabs(true) }), 
     // A row touched shows the tabs pinned over its page, as a row reached from them does.
     h(TabPage, { tab, onTap: tabsPinned ? () => pinTabs() : undefined }, h("style", null, MENU_STYLE), h(DFL.PanelSection, null, ScrollGroup(...tabs[tab]()))), 
     // Empty but on short pages: the Saved tab's.
@@ -4265,6 +5108,7 @@ var index = definePlugin(() => {
     });
     watchDisplaySettings();
     loadRecordingSounds();
+    tidyViewers(true);
     const removeHeaderIcon = addHeaderIcon(h(HeaderIcon, { key: "screen-recorder" }));
     return {
         name: {"name":"Screen Recorder"}.name,
@@ -4278,6 +5122,8 @@ var index = definePlugin(() => {
             holdMenuBlur(false);
             freeSystemButtons();
             unwatchDisplaySettings();
+            removeViewers();
+            closePluginPage({"name":"Screen Recorder"}.name);
         },
     };
 });

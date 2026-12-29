@@ -18,7 +18,7 @@ const text = STRINGS[pickLang(navigator.language)];
 
 let seq = 0;
 let events = true;
-const state = { status: "idle", capturing: false, finished: 0, last_file: "", error: "", error_count: 0, compare_step: "" };
+const state = { status: "idle", capturing: false, finished: 0, last_file: "", error: "", error_count: 0 };
 // The backend changes; the snapshot is what it would send or answer now.
 const change = (next) => ({ ...Object.assign(state, next), seq: ++seq, events });
 const answer = (snapshot) => { answers.get_state = async () => snapshot ?? change({}); };
@@ -36,7 +36,7 @@ const pass = async (ms) => {
 beforeEach(async () => {
     mock.timers.enable({ apis: ["setInterval", "Date"], now: 1000 });
     events = true;
-    change({ status: "idle", compare_step: "", error: "" });
+    change({ status: "idle", error: "" });
     answer();
     watch.stopWatching();
     await watch.checkRecording();
@@ -74,19 +74,6 @@ test("an answer older than an event is dropped", async () => {
     answer();
     await watch.checkRecording();
     assert.equal(toasts.length, 1);
-});
-
-test("a comparison told by events becomes one toast", async () => {
-    tell({ compare_step: "pw" });
-    tell({ status: "recording" });
-    tell(saved("d.mp4"));
-    tell({ compare_step: "kms" });
-    tell({ status: "recording" });
-    tell(saved("e.mp4"));
-    assert.deepEqual(toasts, []);
-    tell({ compare_step: "" });
-    await pass(20000);
-    assert.deepEqual(toasts, [{ title: text["toast.compared"], body: text["toast.compared.body"].replace("{count}", "2") }]);
 });
 
 test("outside a watch an idle failure raises nothing, as before", async () => {

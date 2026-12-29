@@ -9,14 +9,24 @@ import {
     ALBUM_COLUMNS, ALBUM_GAP, albumColumns, basename, clampPage, durationLabel, pageCount, pageSize,
     selectedNames, sizeLabel, togglePage, toggleSelected, transferLine,
 } from "./pure";
+import { watchInHdr } from "./viewer";
 import { ButtonGlyph, ERROR_COLOR, MODAL_TITLE, NOTE, h, recordingName, t } from "./shared";
-import { fitPlayerDialog } from "./steam-internals";
+import { fitPlayerDialog, takeSteamFocus } from "./steam-internals";
 
 export function openRecordings() {
     listRecordings().then((data: any) => {
         guardOpenEcho();
         showModal(h(RecordingsModal, { data }));
     }).catch(() => {});
+}
+
+// Shows a recording in HDR, in a window of its own, then the list again on the one shown
+// last there, or the player over it where that did not work.
+function watch(item: any, at: number, close: () => void) {
+    watchInHdr(item.name, at, close).then((ended) => ended && listRecordings().then((data: any) => {
+        guardOpenEcho();
+        showModal(h(RecordingsModal, { data, at: ended.name, playing: !!ended.error }));
+    })).catch(() => {});
 }
 
 // The player straight away, with the whole list for L1/R1. A recording that is
@@ -41,9 +51,14 @@ export function openLastRecording(path: string) {
         showModal(h(PlayerModal, {
             items, baseUrl: data.base_url ?? "", index,
             onDelete: (item: any, deleted: () => void) => confirmDelete(item, () => deleted()),
+            onWatch: watch,
         }));
     }).catch(() => {});
 }
+// How often, and for how long, the card to begin on is looked for.
+const BEGIN_LOOK_MS = 50;
+const BEGIN_LIMIT_MS = 3000;
+
 const ALBUM_CSS = `
 .sr-card { box-sizing: border-box; border-radius: 6px; padding: 4px; outline: 2px solid transparent; }
 .sr-card.gpfocus { outline-color: #ffffff; background: rgba(255, 255, 255, 0.08); }
@@ -86,6 +101,7 @@ function AlbumCard({ item, baseUrl, columns, infos, selecting, selected, onOpen,
     const [date, method] = recordingName(item).split(" · ");
     return h(Focusable, {
         className: selected ? "sr-card sr-selected" : "sr-card",
+        "data-name": item.name,
         // The cards and the gaps between them fill the row exactly, so it stays
         // centered; a last row that is short keeps the same card size.
         style: { flex: `0 0 calc((100% - ${(columns - 1) * ALBUM_GAP}px) / ${columns})` },
@@ -128,7 +144,8 @@ function RecoveringCard({ item, columns, onCancel, onButtonDown, onDelete }: any
         h("div", { className: "sr-caption" }, date || item.name, h("br"), h("span", null, label)));
 }
 
-function RecordingsModal({ data, closeModal }: any) {
+// at: the recording to begin on, and playing, to play at once.
+function RecordingsModal({ data, at, playing, closeModal }: any) {
     const [items, setItems] = useState(data?.items ?? []);
     const [recovering, setRecovering] = useState<any[]>(data?.recovering ?? []);
     const baseUrl = data?.base_url ?? "";
@@ -150,7 +167,8 @@ function RecordingsModal({ data, closeModal }: any) {
     });
     const play = (item: any) => {
         guardOpenEcho();
-        showModal(h(PlayerModal, { items, baseUrl, infos, index: items.indexOf(item), onDelete: remove }));
+        showModal(h(PlayerModal, { items, baseUrl, infos, index: items.indexOf(item), onDelete: remove,
+            onWatch: (shown: any, seconds: number, close: () => void) => watch(shown, seconds, () => { close(); closeModal?.(); }) }));
     };
     const endSelection = () => {
         setSelecting(false);
@@ -243,12 +261,27 @@ function RecordingsModal({ data, closeModal }: any) {
     }, [moved]);
     useEffect(markModalShown, []);
     const title = useRef<any>(null);
+    const first = at ? items.findIndex((item: any) => item.name === at) : -1;
     // As wide as the player, then as many columns as fit cards of Deck's size.
     useLayoutEffect(() => {
         const count = () => setColumns(albumColumns(title.current.offsetWidth));
         const fit = fitPlayerDialog(title.current, undefined, count);
         count();
+        if (first >= 0) setPage(Math.floor(first / pageSize(albumColumns(title.current.offsetWidth))));
         return fit?.restore;
+    }, []);
+    // Focus on it once its card is there, after Steam's own on the first one.
+    useEffect(() => {
+        if (first < 0) return;
+        const until = Date.now() + BEGIN_LIMIT_MS;
+        const timer = setInterval(() => {
+            const card = title.current?.parentNode?.querySelector(`[data-name="${at}"]`);
+            if (!card && Date.now() < until) return;
+            clearInterval(timer);
+            takeSteamFocus(card);
+            if (playing) play(items[first]);
+        }, BEGIN_LOOK_MS);
+        return () => clearInterval(timer);
     }, []);
     // Rows of cards, so up/down and left/right move like a grid. Up or down, into the
     // card nearest across: Steam otherwise went to the row's first or last focused one.

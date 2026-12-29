@@ -1,67 +1,103 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 -16 836 366" width="836" height="366" role="img" font-family="-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
-<title>Recording cost of KMS, PipeWire and Steam&#x27;s recording. Steam&#x27;s recording costs the most in every group.</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 -16 836 497" width="836" height="497" role="img" font-family="-apple-system,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<title>Recording cost of KMS, PipeWire and Steam&#x27;s recording, measured with 1.2.0. Steam&#x27;s recording costs the most in every group.</title>
+<defs><pattern id="hatch-kms" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="2" height="5" fill="#338ced"/></pattern><pattern id="hatch-other" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="2" height="5" fill="#878787"/></pattern></defs>
 <text x="0" y="18" font-size="16" fill="#f0f6fc" font-weight="600">CPU used by recording</text>
 <text x="0" y="38" font-size="12" fill="#9198a1">One core = 100%. Lower is better.</text>
-<text x="0" y="68" font-size="13" fill="#9198a1">Light game (90 FPS)</text>
-<text x="0" y="91" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
-<path d="M82 79h84q4 0 4 4v8q0 4 -4 4h-84z" fill="#338ced"/>
-<text x="177.0" y="91" font-size="13" fill="#f0f6fc" font-weight="600">14%</text>
-<text x="0" y="113" font-size="13" fill="#f0f6fc">PipeWire</text>
-<path d="M82 101h84q4 0 4 4v8q0 4 -4 4h-84z" fill="#878787"/>
-<text x="177.0" y="113" font-size="13" fill="#f0f6fc">14%</text>
-<text x="0" y="135" font-size="13" fill="#f0f6fc">Steam</text>
-<path d="M82 123h184.6q4 0 4 4v8q0 4 -4 4h-184.6z" fill="#878787"/>
-<text x="277.6" y="135" font-size="13" fill="#f0f6fc">30%</text>
-<text x="0" y="168" font-size="13" fill="#9198a1">GPU full</text>
-<text x="0" y="191" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
-<path d="M82 179h77.7q4 0 4 4v8q0 4 -4 4h-77.7z" fill="#338ced"/>
-<text x="170.7" y="191" font-size="13" fill="#f0f6fc" font-weight="600">13%</text>
-<text x="0" y="213" font-size="13" fill="#f0f6fc">PipeWire</text>
-<path d="M82 201h90.3q4 0 4 4v8q0 4 -4 4h-90.3z" fill="#878787"/>
-<text x="183.3" y="213" font-size="13" fill="#f0f6fc">15%</text>
-<text x="0" y="235" font-size="13" fill="#f0f6fc">Steam</text>
-<path d="M82 223h178.3q4 0 4 4v8q0 4 -4 4h-178.3z" fill="#878787"/>
-<text x="271.3" y="235" font-size="13" fill="#f0f6fc">29%</text>
-<text x="0" y="268" font-size="13" fill="#9198a1">HDR video</text>
-<text x="0" y="291" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
-<path d="M82 279h77.7q4 0 4 4v8q0 4 -4 4h-77.7z" fill="#338ced"/>
-<text x="170.7" y="291" font-size="13" fill="#f0f6fc" font-weight="600">13%</text>
-<text x="0" y="313" font-size="13" fill="#f0f6fc">PipeWire</text>
-<path d="M82 301h65.1q4 0 4 4v8q0 4 -4 4h-65.1z" fill="#878787"/>
-<text x="158.1" y="313" font-size="13" fill="#f0f6fc">11%</text>
-<text x="0" y="335" font-size="13" fill="#f0f6fc">Steam</text>
-<path d="M82 323h190.9q4 0 4 4v8q0 4 -4 4h-190.9z" fill="#878787"/>
-<text x="283.9" y="335" font-size="13" fill="#f0f6fc">31%</text>
+<rect x="0" y="58" width="14" height="12" rx="2" fill="#878787"/>
+<text x="20" y="69" font-size="12" fill="#9198a1">Recording</text>
+<path d="M100 56h16q4 0 4 4v8q0 4 -4 4h-16z" fill="#878787" fill-opacity=".15"/><path d="M100 56h16q4 0 4 4v8q0 4 -4 4h-16z" fill="url(#hatch-other)"/>
+<text x="126" y="69" font-size="12" fill="#9198a1">Extra gamescope CPU</text>
+<text x="0" y="99" font-size="13" fill="#9198a1">Cyberpunk 2077 HDR</text>
+<text x="0" y="122" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
+<path d="M82 110h97.5q4 0 4 4v8q0 4 -4 4h-97.5z" fill="#338ced"/>
+<text x="190.5" y="122" font-size="13" fill="#f0f6fc" font-weight="600">18%<tspan dx="5" fill="#9198a1" font-weight="400">+0%</tspan></text>
+<text x="0" y="144" font-size="13" fill="#f0f6fc">PipeWire</text>
+<path d="M82 132h90.3v16h-90.3z" fill="#878787"/>
+<path d="M173.3 132h4.5q4 0 4 4v8q0 4 -4 4h-4.5z" fill="#878787" fill-opacity=".15"/><path d="M173.3 132h4.5q4 0 4 4v8q0 4 -4 4h-4.5z" fill="url(#hatch-other)"/>
+<text x="188.8" y="144" font-size="13" fill="#f0f6fc">16%<tspan dx="5" fill="#9198a1" font-weight="400">+1.5%</tspan></text>
+<text x="0" y="166" font-size="13" fill="#f0f6fc">Steam</text>
+<path d="M82 154h152.3v16h-152.3z" fill="#878787"/>
+<path d="M235.3 154h21.4q4 0 4 4v8q0 4 -4 4h-21.4z" fill="#878787" fill-opacity=".15"/><path d="M235.3 154h21.4q4 0 4 4v8q0 4 -4 4h-21.4z" fill="url(#hatch-other)"/>
+<text x="267.7" y="166" font-size="13" fill="#f0f6fc">27%<tspan dx="5" fill="#9198a1" font-weight="400">+4.5%</tspan></text>
+<text x="0" y="199" font-size="13" fill="#9198a1">Light game (90 FPS)</text>
+<text x="0" y="222" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
+<path d="M82 210h84.6v16h-84.6z" fill="#338ced"/>
+<path d="M167.6 210h2.3v16h-2.3z" fill="#338ced" fill-opacity=".15"/><path d="M167.6 210h2.3v16h-2.3z" fill="url(#hatch-kms)"/>
+<text x="176.9" y="222" font-size="13" fill="#f0f6fc" font-weight="600">15%<tspan dx="5" fill="#9198a1" font-weight="400">+0.4%</tspan></text>
+<text x="0" y="244" font-size="13" fill="#f0f6fc">PipeWire</text>
+<path d="M82 232h84.6v16h-84.6z" fill="#878787"/>
+<path d="M167.6 232h17.4q4 0 4 4v8q0 4 -4 4h-17.4z" fill="#878787" fill-opacity=".15"/><path d="M167.6 232h17.4q4 0 4 4v8q0 4 -4 4h-17.4z" fill="url(#hatch-other)"/>
+<text x="196.0" y="244" font-size="13" fill="#f0f6fc">15%<tspan dx="5" fill="#9198a1" font-weight="400">+3.8%</tspan></text>
+<text x="0" y="266" font-size="13" fill="#f0f6fc">Steam</text>
+<path d="M82 254h141v16h-141z" fill="#878787"/>
+<path d="M224.0 254h57.5q4 0 4 4v8q0 4 -4 4h-57.5z" fill="#878787" fill-opacity=".15"/><path d="M224.0 254h57.5q4 0 4 4v8q0 4 -4 4h-57.5z" fill="url(#hatch-other)"/>
+<text x="292.5" y="266" font-size="13" fill="#f0f6fc">25%<tspan dx="5" fill="#9198a1" font-weight="400">+10.9%</tspan></text>
+<text x="0" y="299" font-size="13" fill="#9198a1">GPU full</text>
+<text x="0" y="322" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
+<path d="M82 310h79v16h-79z" fill="#338ced"/>
+<path d="M162.0 310h2.3v16h-2.3z" fill="#338ced" fill-opacity=".15"/><path d="M162.0 310h2.3v16h-2.3z" fill="url(#hatch-kms)"/>
+<text x="171.3" y="322" font-size="13" fill="#f0f6fc" font-weight="600">14%<tspan dx="5" fill="#9198a1" font-weight="400">+0.4%</tspan></text>
+<text x="0" y="344" font-size="13" fill="#f0f6fc">PipeWire</text>
+<path d="M82 332h84.6v16h-84.6z" fill="#878787"/>
+<path d="M167.6 332h11.8q4 0 4 4v8q0 4 -4 4h-11.8z" fill="#878787" fill-opacity=".15"/><path d="M167.6 332h11.8q4 0 4 4v8q0 4 -4 4h-11.8z" fill="url(#hatch-other)"/>
+<text x="190.4" y="344" font-size="13" fill="#f0f6fc">15%<tspan dx="5" fill="#9198a1" font-weight="400">+2.8%</tspan></text>
+<text x="0" y="366" font-size="13" fill="#f0f6fc">Steam</text>
+<path d="M82 354h152.3v16h-152.3z" fill="#878787"/>
+<path d="M235.3 354h49q4 0 4 4v8q0 4 -4 4h-49z" fill="#878787" fill-opacity=".15"/><path d="M235.3 354h49q4 0 4 4v8q0 4 -4 4h-49z" fill="url(#hatch-other)"/>
+<text x="295.3" y="366" font-size="13" fill="#f0f6fc">27%<tspan dx="5" fill="#9198a1" font-weight="400">+9.4%</tspan></text>
+<text x="0" y="399" font-size="13" fill="#9198a1">HDR video</text>
+<text x="0" y="422" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
+<path d="M82 410h79v16h-79z" fill="#338ced"/>
+<path d="M162.0 410h2.3v16h-2.3z" fill="#338ced" fill-opacity=".15"/><path d="M162.0 410h2.3v16h-2.3z" fill="url(#hatch-kms)"/>
+<text x="171.3" y="422" font-size="13" fill="#f0f6fc" font-weight="600">14%<tspan dx="5" fill="#9198a1" font-weight="400">+0.4%</tspan></text>
+<text x="0" y="444" font-size="13" fill="#f0f6fc">PipeWire</text>
+<path d="M82 432h56.4v16h-56.4z" fill="#878787"/>
+<path d="M139.4 432h2.2q4 0 4 4v8q0 4 -4 4h-2.2z" fill="#878787" fill-opacity=".15"/><path d="M139.4 432h2.2q4 0 4 4v8q0 4 -4 4h-2.2z" fill="url(#hatch-other)"/>
+<text x="152.6" y="444" font-size="13" fill="#f0f6fc">10%<tspan dx="5" fill="#9198a1" font-weight="400">+1.1%</tspan></text>
+<text x="0" y="466" font-size="13" fill="#f0f6fc">Steam</text>
+<path d="M82 454h157.9v16h-157.9z" fill="#878787"/>
+<path d="M240.9 454h14.6q4 0 4 4v8q0 4 -4 4h-14.6z" fill="#878787" fill-opacity=".15"/><path d="M240.9 454h14.6q4 0 4 4v8q0 4 -4 4h-14.6z" fill="url(#hatch-other)"/>
+<text x="266.5" y="466" font-size="13" fill="#f0f6fc">28%<tspan dx="5" fill="#9198a1" font-weight="400">+3.3%</tspan></text>
 <text x="430" y="18" font-size="16" fill="#f0f6fc" font-weight="600">Performance lost to recording</text>
 <text x="430" y="38" font-size="12" fill="#9198a1">Compared with not recording. Lower is better.</text>
-<text x="430" y="68" font-size="13" fill="#9198a1">GPU full (FPS)</text>
-<text x="430" y="91" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
-<path d="M512 79h63.6q4 0 4 4v8q0 4 -4 4h-63.6z" fill="#338ced"/>
-<text x="586.6" y="91" font-size="13" fill="#f0f6fc" font-weight="600">4.3%</text>
-<text x="430" y="113" font-size="13" fill="#f0f6fc">PipeWire</text>
-<path d="M512 101h82.4q4 0 4 4v8q0 4 -4 4h-82.4z" fill="#878787"/>
-<text x="605.4" y="113" font-size="13" fill="#f0f6fc">5.5%</text>
-<text x="430" y="135" font-size="13" fill="#f0f6fc">Steam</text>
-<path d="M512 123h164.1q4 0 4 4v8q0 4 -4 4h-164.1z" fill="#878787"/>
-<text x="687.1" y="135" font-size="13" fill="#f0f6fc">10.7%</text>
-<text x="430" y="168" font-size="13" fill="#9198a1">GPU and CPU full (FPS)</text>
-<text x="430" y="191" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
-<path d="M512 179h69.9q4 0 4 4v8q0 4 -4 4h-69.9z" fill="#338ced"/>
-<text x="592.9" y="191" font-size="13" fill="#f0f6fc" font-weight="600">4.7%</text>
-<text x="430" y="213" font-size="13" fill="#f0f6fc">PipeWire</text>
-<path d="M512 201h91.9q4 0 4 4v8q0 4 -4 4h-91.9z" fill="#878787"/>
-<text x="614.9" y="213" font-size="13" fill="#f0f6fc">6.1%</text>
-<text x="430" y="235" font-size="13" fill="#f0f6fc">Steam</text>
-<path d="M512 223h181.4q4 0 4 4v8q0 4 -4 4h-181.4z" fill="#878787"/>
-<text x="704.4" y="235" font-size="13" fill="#f0f6fc">11.8%</text>
-<text x="430" y="268" font-size="13" fill="#9198a1">HDR video (background GPU job)</text>
-<text x="430" y="291" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
-<path d="M512 279h36.9q4 0 4 4v8q0 4 -4 4h-36.9z" fill="#338ced"/>
-<text x="559.9" y="291" font-size="13" fill="#f0f6fc" font-weight="600">2.6%</text>
-<text x="430" y="313" font-size="13" fill="#f0f6fc">PipeWire</text>
-<path d="M512 301h44.7q4 0 4 4v8q0 4 -4 4h-44.7z" fill="#878787"/>
-<text x="567.7" y="313" font-size="13" fill="#f0f6fc">3.1%</text>
-<text x="430" y="335" font-size="13" fill="#f0f6fc">Steam</text>
-<path d="M512 323h77.7q4 0 4 4v8q0 4 -4 4h-77.7z" fill="#878787"/>
-<text x="600.7" y="335" font-size="13" fill="#f0f6fc">5.2%</text>
+<text x="430" y="99" font-size="13" fill="#9198a1">Cyberpunk 2077 HDR (FPS)</text>
+<text x="430" y="122" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
+<path d="M512 110h47.8q4 0 4 4v8q0 4 -4 4h-47.8z" fill="#338ced"/>
+<text x="570.8" y="122" font-size="13" fill="#f0f6fc" font-weight="600">4.0%</text>
+<text x="430" y="144" font-size="13" fill="#f0f6fc">PipeWire</text>
+<path d="M512 132h46.5q4 0 4 4v8q0 4 -4 4h-46.5z" fill="#878787"/>
+<text x="569.5" y="144" font-size="13" fill="#f0f6fc">3.9%</text>
+<text x="430" y="166" font-size="13" fill="#f0f6fc">Steam</text>
+<path d="M512 154h85.3q4 0 4 4v8q0 4 -4 4h-85.3z" fill="#878787"/>
+<text x="608.3" y="166" font-size="13" fill="#f0f6fc">6.9%</text>
+<text x="430" y="199" font-size="13" fill="#9198a1">GPU full (FPS)</text>
+<text x="430" y="222" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
+<path d="M512 210h51.6q4 0 4 4v8q0 4 -4 4h-51.6z" fill="#338ced"/>
+<text x="574.6" y="222" font-size="13" fill="#f0f6fc" font-weight="600">4.3%</text>
+<text x="430" y="244" font-size="13" fill="#f0f6fc">PipeWire</text>
+<path d="M512 232h89.2q4 0 4 4v8q0 4 -4 4h-89.2z" fill="#878787"/>
+<text x="612.2" y="244" font-size="13" fill="#f0f6fc">7.2%</text>
+<text x="430" y="266" font-size="13" fill="#f0f6fc">Steam</text>
+<path d="M512 254h133.2q4 0 4 4v8q0 4 -4 4h-133.2z" fill="#878787"/>
+<text x="656.2" y="266" font-size="13" fill="#f0f6fc">10.6%</text>
+<text x="430" y="299" font-size="13" fill="#9198a1">GPU and CPU full (FPS)</text>
+<text x="430" y="322" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
+<path d="M512 310h50.4q4 0 4 4v8q0 4 -4 4h-50.4z" fill="#338ced"/>
+<text x="573.4" y="322" font-size="13" fill="#f0f6fc" font-weight="600">4.2%</text>
+<text x="430" y="344" font-size="13" fill="#f0f6fc">PipeWire</text>
+<path d="M512 332h125.4q4 0 4 4v8q0 4 -4 4h-125.4z" fill="#878787"/>
+<text x="648.4" y="344" font-size="13" fill="#f0f6fc">10.0%</text>
+<text x="430" y="366" font-size="13" fill="#f0f6fc">Steam</text>
+<path d="M512 354h201.8q4 0 4 4v8q0 4 -4 4h-201.8z" fill="#878787"/>
+<text x="724.8" y="366" font-size="13" fill="#f0f6fc">15.9%</text>
+<text x="430" y="399" font-size="13" fill="#9198a1">HDR video (background GPU job)</text>
+<text x="430" y="422" font-size="13" fill="#f0f6fc" font-weight="600">KMS</text>
+<path d="M512 410h32.2q4 0 4 4v8q0 4 -4 4h-32.2z" fill="#338ced"/>
+<text x="555.2" y="422" font-size="13" fill="#f0f6fc" font-weight="600">2.8%</text>
+<text x="430" y="444" font-size="13" fill="#f0f6fc">PipeWire</text>
+<path d="M512 432h33.5q4 0 4 4v8q0 4 -4 4h-33.5z" fill="#878787"/>
+<text x="556.5" y="444" font-size="13" fill="#f0f6fc">2.9%</text>
+<text x="430" y="466" font-size="13" fill="#f0f6fc">Steam</text>
+<path d="M512 454h68.5q4 0 4 4v8q0 4 -4 4h-68.5z" fill="#878787"/>
+<text x="591.5" y="466" font-size="13" fill="#f0f6fc">5.6%</text>
 </svg>

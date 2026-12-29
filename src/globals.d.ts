@@ -3,10 +3,14 @@
 declare const SteamClient: any;
 
 interface Window {
+    DeckyBackend?: any;
+    DeckyPluginLoader?: any;
     DFL?: any;  // @decky/ui, for what its types here do not list yet
     FocusNavController?: any;
     LocalizationManager?: any;
     SteamUIStore?: any;
+    appStore?: any;
+    collectionStore?: any;
     settingsStore?: any;
 }
 

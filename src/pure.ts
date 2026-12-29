@@ -73,13 +73,21 @@ export function sizeLabel(bytes: number): string {
     return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
 }
 
-// A recording's size and set frame rate from the backend's meta: "2560×1440 · 60 FPS".
+// A recording's size and set frame rate from the backend's meta: "2560×1440 · 60 FPS", and "HDR".
 // 59.94 shows as 60, as Steam and the panel do; a missing part is left out.
 export function videoLabel(info: any): string {
     const parts = [];
     if (info?.width > 0 && info?.height > 0) parts.push(`${info.width}×${info.height}`);
     if (info?.fps > 0) parts.push(`${Math.round(info.fps)} FPS`);
+    if (info?.hdr) parts.push("HDR");
     return parts.join(" · ");
+}
+
+// The font size at which a text of that width at size loses what it runs over by, in
+// quarters of a pixel and with one to spare: widths are told in whole pixels.
+export function fittingSize(size: number, width: number, over: number, least: number): number {
+    if (over <= 0 || width <= 0) return size;
+    return Math.max(least, Math.floor(size * (width - over - 1) / width * 4) / 4);
 }
 
 // The line for a copy or move that runs, as a string key and its values; null
@@ -96,8 +104,6 @@ export function transferLine(view: any): { key: string, values: Record<string, n
 // The list shows at most this many recordings at a time; the player steps through all.
 const PAGE_SIZE = 100;
 
-// Whole rows of so many columns, up to PAGE_SIZE: 100 in three columns left one
-// card alone on the last row (99 instead; 96 in six, 98 in seven).
 // How far the pinned tabs' names are folded away, 0 to 1: as far as the panel is
 // scrolled past where the tabs were pinned, over the names' height.
 export function tabsFold(scrollTop: number, pinnedAt: number, height: number): number {
@@ -119,6 +125,8 @@ export function pageRoom(needed: number, scrollHeight: number, clientHeight: num
     return Math.max(Math.ceil(needed - (scrollHeight - room - clientHeight)), 0);
 }
 
+// Whole rows of so many columns, up to PAGE_SIZE: 100 in three columns left one
+// card alone on the last row (99 instead; 96 in six, 98 in seven).
 export function pageSize(columns: number): number {
     return Math.max(columns, Math.floor(PAGE_SIZE / columns) * columns);
 }
@@ -280,4 +288,64 @@ export function skipPast(at: number, duration: number, last: Skip | null): Skip 
     const target = (again ? Math.max(at, last!.target) : at) + 2 ** (tries - 1);
     if (tries > SKIP_TRIES || !Number.isFinite(duration) || target >= duration) return null;
     return { target, tries };
+}
+
+// A release's notes, as they are on GitHub: English, then a line across and Korean after
+// an anchor of its own, with a link to it at the top. Those of one language; all of them
+// where there is no such anchor.
+const KOREAN_NOTES = '<a name="korean"></a>';
+export function notesIn(notes: string, lang: string): string {
+    const at = notes.indexOf(KOREAN_NOTES);
+    if (at < 0) return notes;
+    if (lang === "ko") return notes.slice(at + KOREAN_NOTES.length);
+    return notes.slice(0, at).trimEnd().replace(/\n-{3,}$/, "").replace(/^\s*\[[^\]\n]*\]\(#korean\)/, "");
+}
+
+export interface NotePart { text: string; bold: boolean }
+export type NoteBlock =
+    | { kind: "heading" | "text"; parts: NotePart[] }
+    | { kind: "item"; deep: boolean; parts: NotePart[] }
+    | { kind: "table"; rows: NotePart[][][] }
+    | { kind: "image"; url: string; alt: string };
+
+// Pictures only from this plugin's own releases.
+const NOTE_IMAGE = /^!\[([^\]]*)\]\((https:\/\/raw\.githubusercontent\.com\/gomburger\/decky-screen-recorder\/v[\w./-]+)\)$/;
+
+// The words of a line: bold is kept, links are their words, pictures and HTML tags none.
+function noteParts(line: string): NotePart[] {
+    const words = line.replace(/!\[[^\]]*\]\([^)]*\)/g, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/<[^>]*>/g, "");
+    return words.split(/\*\*(.+?)\*\*/).map((text, at) => ({ text: text.replace(/`/g, "").replace(/\\([\\~*_`|[\]<>#-])/g, "$1"), bold: at % 2 === 1 }))
+        .filter(({ text }) => text);
+}
+
+// As much of Markdown as the notes use: headings, lists of two levels, tables, pictures
+// and text, by the line.
+export function parseNotes(notes: string): NoteBlock[] {
+    const blocks: NoteBlock[] = [];
+    let rows: NotePart[][][] | null = null;
+    for (const line of notes.split("\n")) {
+        const text = line.trim();
+        if (text.startsWith("|")) {
+            const cells = text.replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
+            if (cells.every((cell) => /^:?-+:?$/.test(cell))) continue;
+            if (!rows) blocks.push({ kind: "table", rows: rows = [] });
+            rows.push(cells.map(noteParts));
+            continue;
+        }
+        rows = null;
+        const image = NOTE_IMAGE.exec(text);
+        if (image) {
+            if (!image[2].includes("..")) blocks.push({ kind: "image", url: image[2], alt: image[1] });
+            continue;
+        }
+        if (/^-{3,}$/.test(text)) continue;
+        const heading = /^#+\s+(.*)/.exec(text);
+        const item = /^[-*]\s+(.*)/.exec(text);
+        const parts = noteParts((heading ?? item)?.[1] ?? text);
+        if (!parts.some((part) => part.text.trim())) continue;
+        if (heading) blocks.push({ kind: "heading", parts });
+        else if (item) blocks.push({ kind: "item", deep: /^\s/.test(line), parts });
+        else blocks.push({ kind: "text", parts });
+    }
+    return blocks;
 }

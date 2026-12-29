@@ -158,7 +158,7 @@ test("pressing fills the lists, and saves nothing", async () => {
 
 test("a start by the shortcut sounds and closes the menu, once", () => {
     const tell = (status, shortcut_starts, changes = {}) => watch.stateTold({ status, shortcut_starts, ended: 0, sounds: { start: true },
-        close_on_start: true, compare_step: "", method: "pw", finished: 0, error: "", error_count: 0, last_file: "", ...changes });
+        close_on_start: true, method: "pw", finished: 0, error: "", error_count: 0, last_file: "", ...changes });
     loadRecordingSounds();
     tell("idle", 0);
     tell("starting", 1);
@@ -179,7 +179,7 @@ test("Steam does not hear STEAM while the shortcut is held, and a moment after",
     const source = new Source();
     globalThis.FocusNavController = { m_rgGamepadInputSources: [{}, source] };
     const held = (shortcut_held) => watch.stateTold({ status: "idle", shortcut_held, shortcut_starts: 1, ended: 0,
-        compare_step: "", method: "pw", finished: 0, error: "", error_count: 0, last_file: "" });
+        method: "pw", finished: 0, error: "", error_count: 0, last_file: "" });
     held(true);
     source.OnSystemButtonPress("steam");
     held(false);

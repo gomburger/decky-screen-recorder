@@ -83,10 +83,20 @@ test("a full-screen video the size of the screen is drawn one pixel to one", () 
     assert.equal(pure.pixelExactBox(0, 0, 854, 534, 1.5), null);
 });
 
+test("a text too long for its line is given a smaller size", () => {
+    assert.equal(pure.fittingSize(16, 274, 0, 12), 16);
+    // 318 px in 273: at 13.5 px it takes 268.3.
+    assert.equal(pure.fittingSize(16, 318, 45, 12), 13.5);
+    assert.equal(pure.fittingSize(16, 274, 1, 12), 15.75);
+    assert.equal(pure.fittingSize(16, 600, 327, 12), 12);
+    assert.equal(pure.fittingSize(16, 0, 5, 12), 16);
+});
+
 test("times, rates, sizes and names are written as shown", () => {
     assert.equal(pure.formatTime(65), "01:05");
     assert.equal(pure.formatTime(3665), "1:01:05");
     assert.equal(pure.videoLabel({ duration: 7.84, width: 2560, height: 1440, fps: 59.94 }), "2560×1440 · 60 FPS");
+    assert.equal(pure.videoLabel({ width: 1280, height: 800, fps: 60, hdr: true }), "1280×800 · 60 FPS · HDR");
     assert.equal(pure.videoLabel({ duration: 2, fps: 30 }), "30 FPS");
     assert.equal(pure.videoLabel({ duration: 2 }), "");
     assert.equal(pure.videoLabel(null), "");
@@ -214,4 +224,37 @@ test("a length is in words", () => {
 
 test("about how much", () => {
     assert.deepEqual([46.2 * 1024 ** 2, 999.4 * 1024 ** 2, 5.5 * 1024 ** 3].map((bytes) => Object.values(pure.aboutSize(bytes)).join(" ")), ["46 MB", "999 MB", "5.5 GB"]);
+});
+
+const words = (parts) => parts.map(({ text, bold }) => (bold ? `<${text}>` : text)).join("");
+const told = (blocks) => blocks.map((block) => (block.kind === "table" ? block.rows.map((row) => row.map(words))
+    : block.kind === "image" ? [block.url, block.alt] : `${block.kind}${block.deep ? "2" : ""}: ${words(block.parts)}`));
+
+test("a release's notes are shown in one language", () => {
+    const notes = '[한국어](#korean)\n\n1.2.0 is out.\n\n---\n\nMore.\n\n---\n\n<a name="korean"></a>\n\n1.2.0이 나왔습니다.\n';
+    assert.equal(pure.notesIn(notes, "en").trim(), "1.2.0 is out.\n\n---\n\nMore.");
+    assert.equal(pure.notesIn(notes, "ko").trim(), "1.2.0이 나왔습니다.");
+    // Written in one only: all of them.
+    for (const lang of ["en", "ko"]) assert.equal(pure.notesIn("## Fixes\n- One", lang), "## Fixes\n- One");
+});
+
+test("notes are read by the line", () => {
+    assert.deepEqual(told(pure.parseNotes([
+        "## New Features", "", "- **Replay:** Saves the `last` 20\\~30 seconds, see the [README](https://a.b/c#d)", "  - **Saving:** Press **Save**", "* Star",
+        "Plain text", "---", "| A | B |", "|---|:-:|", "| one | **two** |", "after", "| C |",
+    ].join("\n"))), [
+        "heading: New Features", "item: <Replay:> Saves the last 20~30 seconds, see the README", "item2: <Saving:> Press <Save>", "item: Star",
+        "text: Plain text", [["A", "B"], ["one", "<two>"]], "text: after", [["C"]],
+    ]);
+    assert.deepEqual(pure.parseNotes(""), []);
+    // HTML is not shown, not even as text, whatever is in it.
+    assert.deepEqual(told(pure.parseNotes('<picture>\n  <source srcset="a">\n  <img src="b" onerror="c()" alt="d">\n</picture>\nx<script>y</script>')), ["text: xy"]);
+});
+
+test("pictures come only from this plugin's releases", () => {
+    const at = "https://raw.githubusercontent.com/gomburger/decky-screen-recorder/";
+    const images = (url) => told(pure.parseNotes(`before\n![Summary](${url})`)).slice(1);
+    assert.deepEqual(images(`${at}v1.3.0/docs/release-1.3.0-ko.png`), [[`${at}v1.3.0/docs/release-1.3.0-ko.png`, "Summary"]]);
+    for (const url of [`${at}main/a.png`, `${at}v1.3.0/../../../other/a.png`, `${at}v1.3.0/a.png?b`, "http://raw.githubusercontent.com/gomburger/decky-screen-recorder/v1/a.png",
+        "https://raw.githubusercontent.com/other/decky-screen-recorder/v1.3.0/a.png", "https://a.b/c.png", "javascript:a"]) assert.deepEqual(images(url), [], url);
 });

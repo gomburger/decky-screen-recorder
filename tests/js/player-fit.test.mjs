@@ -1,4 +1,5 @@
-// The player's dialog fitted between Steam's bars (fitPlayerDialog in src/steam-internals.ts).
+// The player's dialog fitted between Steam's bars, and the release notes' as tall
+// (fitPlayerDialog and fitDialogHeight in src/steam-internals.ts).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -8,7 +9,7 @@ globalThis.window = globalThis;
 globalThis.SP_REACT = {};
 globalThis.DFL = { findSP: () => null };
 
-const { fitPlayerDialog } = await import("../../src/steam-internals.ts");
+const { fitDialogHeight, fitPlayerDialog } = await import("../../src/steam-internals.ts");
 
 // Deck's page (854x534 CSS px): a scroller between Steam's bars, the 660 px dialog in
 // it with 26 px each side, and the video's holder inside.
@@ -92,4 +93,34 @@ test("once put back, a resize is no longer heard", () => {
     resize(492);
     assert.deepEqual(told, []);
     assert.deepEqual([scroller.style.paddingTop, scroller.style.paddingBottom], [undefined, undefined]);
+});
+
+test("the release notes make their window as tall as the player's", () => {
+    const { scroller, dialog, inner, resize, observers } = page(534);
+    scroller.style = { paddingTop: "24px", paddingBottom: "24px" };
+    let rest = 164;  // the title, the buttons and the dialog's own padding
+    const notes = {
+        ownerDocument: dialog.ownerDocument, parentElement: dialog, style: {}, scrollHeight: 1270,
+        closest: (name) => { assert.equal(name, ".DialogContent"); return dialog; },
+        get offsetHeight() { return Math.min(this.scrollHeight, parseFloat(this.style.maxHeight ?? "267")); },
+    };
+    Object.defineProperty(dialog, "offsetHeight", { get: () => rest + notes.offsetHeight });
+    const undo = fitDialogHeight(notes);
+    assert.equal(dialog.offsetHeight, 534 - 24 - 1);
+    assert.deepEqual(scroller.style, { paddingTop: "12px", paddingBottom: "12px" });
+    resize(492);
+    assert.equal(dialog.offsetHeight, 492 - 24 - 1);
+    // Two lines more to say under them.
+    rest += 46;
+    assert.ok(observers[0].watched.includes(dialog));
+    observers[0].told();
+    assert.equal(dialog.offsetHeight, 492 - 24 - 1);
+    // Short notes: no taller than they are.
+    notes.scrollHeight = 98;
+    observers[0].told();
+    assert.equal(dialog.offsetHeight, rest + 98);
+    undo();
+    assert.deepEqual([observers[0].watched, scroller.style], [[], { paddingTop: "24px", paddingBottom: "24px" }]);
+    // Steam's dialog is another now.
+    assert.equal(fitDialogHeight({ ...notes, closest: () => null, ownerDocument: inner.ownerDocument }), undefined);
 });

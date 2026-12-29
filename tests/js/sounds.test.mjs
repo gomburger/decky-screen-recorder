@@ -21,7 +21,7 @@ const watch = await import("../../src/watch.ts");
 const STOP = "https://steamloopback.host/sounds/recording_stop.wav 0";
 const ALL = { start: true, stop: true, replay: true };
 // As watch_state() in main.py sends it.
-const tell = (status, ended, changes = {}) => watch.stateTold({ status, ended, sounds: ALL, compare_step: "",
+const tell = (status, ended, changes = {}) => watch.stateTold({ status, ended, sounds: ALL,
     method: "pw", finished: 0, error: "", error_count: 0, last_file: "", ...changes });
 
 beforeEach(() => {
@@ -91,12 +91,15 @@ test("a clip of the replay sounds as it is asked for, and is told once saved, wi
     assert.deepEqual([played.length, toasts[2].playSound], [1, undefined]);
 });
 
-test("a clip saved as a comparison runs is not one of its recordings", () => {
-    const step = (changes) => tell("recording", 0, { compare_step: "pw", replay_requests: 0, replays_saved: 0, ...changes });
-    step();
-    step({ replays_saved: 1, finished: 1, last_file: "/v/a_replay.mp4" });
-    step({ replays_saved: 1, finished: 2, last_file: "/v/b.mp4" });
-    tell("idle", 0, { replay_requests: 0, replays_saved: 1, finished: 2 });
-    assert.deepEqual(toasts.map(({ title }) => title), ["Replay saved", "Comparison saved"]);
-    assert.match(toasts[1].body, /^1 /);
+test("a clip saved elsewhere than chosen is told as saved, with where", () => {
+    const kept = (changes) => tell("idle", 0, { replay: "on", replay_requests: 1, replays_saved: 0, ...changes });
+    kept();
+    watch.stopWatching();
+    // Also with the notification off: it is not where it was to be.
+    kept({ replays_saved: 1, finished: 1, last_file: "/v/a_replay.mp4", error: "replay_elsewhere", error_count: 1, saved_toast: false });
+    assert.deepEqual(toasts.map(({ title, playSound }) => [title, playSound]), [["Replay saved", false]]);
+    assert.match(toasts[0].body, /^Over 4 GB.*internal drive$/);
+    // One that had waited for its drive.
+    kept({ replays_saved: 1, finished: 2, error: "replay_elsewhere", error_count: 2 });
+    assert.deepEqual([toasts.length, toasts[1].title, toasts[1].playSound], [2, "Replay saved", undefined]);
 });

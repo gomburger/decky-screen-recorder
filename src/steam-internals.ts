@@ -20,16 +20,26 @@
 //   inside one of Steam's modules, found with DFL.findVar (holdMenuBlur): the game is
 //   blurred behind the Steam menu on Deck's screen, so gamescope composites meanwhile
 //   and the recording goes on as the colors option says.
-// - /sounds/recording_start.wav and recording_stop.wav on steamloopback.host
-//   (playRecordingSound): recordings start and stop in silence.
+// - /sounds/recording_start.wav, recording_stop.wav and recording_highlight.wav on
+//   steamloopback.host (playRecordingSound): recordings start and stop, and the replay is
+//   saved, in silence.
 // - SteamUIStore.GamepadUIAudio.PlayNavSound (playTabSound): L1 and R1 change the
 //   panel's tab in silence.
+// - SteamClient.Input's RegisterForControllerAnalogInputMessages, and
+//   EnableControllerAnalogInputMessages, which Steam's own keyboard turns on and off
+//   (onStickScroll): the right stick does not scroll the release notes.
 // - The header's component, found with DFL.findVar by its quickAccessHeader prop, the
 //   battery in what it draws, by its neverShowBatteryPercent, and React's fibers of the
 //   headers already up (addHeaderIcon): no recording icon in the header.
 // - FocusNavController.m_rgGamepadInputSources, and OnSystemButtonPress of the one that
 //   hears STEAM and Quick Access (holdSystemButtons): a recording shortcut with STEAM
 //   in it also opens the Steam menu.
+// - SteamClient.Apps' shortcuts (AddShortcut, SetShortcut..., RegisterForAppDetails, RunGame,
+//   RemoveShortcut), GameSessions.RegisterForAppLifetimeNotifications and appStore
+//   (addShortcut, runShortcut, removeShortcut): an HDR recording is not shown in HDR, which
+//   a toast tells, or its shortcut stays in the library.
+// - collectionStore.SetAppsAsHidden and BIsHidden (hideShortcut): its shortcut is made for
+//   each one watched, and removed again after.
 // - /steaminputglyphs/*.svg on steamloopback.host (ButtonGlyph in shared.ts): the
 //   shortcut's buttons, and L1 and R1 beside the panel's tabs, show by name.
 //
@@ -42,7 +52,8 @@
 //
 // Steam's DOM
 // - The dialog around the player and the list: its scrolling ancestor and the
-//   DialogContent class, 660 px wide (fitPlayerDialog, narrowDialog): Steam's own size and padding.
+//   DialogContent class, 660 px wide (fitPlayerDialog, fitDialogHeight,
+//   narrowDialog): Steam's own size and padding, and half the screen for the release notes.
 // - .deckyFilePicker and .Panel in Decky's folder picker (fitFilePicker): the picker
 //   keeps its height, and on Deck's screen its top and bottom may be cut off.
 // - findSP()'s page (guardOpenEcho in focus.ts; panel.ts; test-pattern.ts;
@@ -59,6 +70,12 @@
 // - The Quick Access scroller, found by its overflow style, and .gpfocus
 //   (findScroller, resetPanelScroll in focus.ts; panel.ts): the panel may open
 //   scrolled, and the record card and the tabs are not pinned or folded.
+//
+// Decky beyond @decky/api
+// - DeckyBackend.call("utilities/install_plugin") (installThroughDecky), what Decky's own
+//   store calls: the new version's zip goes to the Downloads folder to be installed by hand.
+// - DeckyPluginLoader.deckyState's activePlugin and closeActivePlugin (closePluginPage):
+//   after an update the panel stays as the old version drew it until Back is pressed.
 //
 // @decky/ui props its types do not list
 // - Focusable's scrollIntoViewWhenChildFocused and fnScrollIntoViewHandler (TopGroup
@@ -95,6 +112,55 @@ export function playTabSound(changed: boolean) {
     }
     catch {
         // Steam changed: no sound.
+    }
+}
+
+// The right stick, until the function this returns is called: moved is told how far it
+// scrolls since the last time, down as more than 0, by Steam's count (about 4500 a second
+// pushed all the way). Steam tells how far in all, some 500 times a second, and only while
+// it is asked to; that goes on changing untold while the stick is let go. Steam counts who
+// asks, and tells below 0 too: each true needs its one false, and no more.
+const STICK_SCROLL = 47;  // GAMEPAD_ANALOG_SCROLL
+const STICK_LET_GO_MS = 100;
+export function onStickScroll(moved: (by: number) => void): () => void {
+    let registration: any, from: number, heard = 0, by: number;
+    try {
+        const input = SteamClient.Input;
+        registration = input.RegisterForControllerAnalogInputMessages((pad: number, what: number, _down: boolean, _x: number, y: number) => {
+            if (what !== STICK_SCROLL) return;
+            const now = Date.now();
+            if (pad === by && now - heard < STICK_LET_GO_MS) moved(y - from);
+            [by, from, heard] = [pad, y, now];
+        });
+        input.EnableControllerAnalogInputMessages(true);
+        return () => {
+            registration.unregister();
+            input.EnableControllerAnalogInputMessages(false);
+        };
+    }
+    catch {
+        // Steam changed: the stick does nothing.
+        registration?.unregister();
+        return () => {};
+    }
+}
+
+// Decky's window for installing a plugin: asks, takes the old version out and puts this
+// one in, checking its hash. Fails where Decky cannot be asked. 2: as an update.
+const DECKY_UPDATE = 2;
+export async function installThroughDecky({ path, name, version, sha256 }: any): Promise<void> {
+    await window.DeckyBackend.call("utilities/install_plugin", `file://${path}`, name, version, sha256, DECKY_UPDATE);
+}
+
+// Back to Decky's plugin list, if the page that is open is this plugin's: Decky goes on
+// showing the one of the version that was taken out.
+export function closePluginPage(name: string) {
+    try {
+        const state = window.DeckyPluginLoader?.deckyState;
+        if (state?.publicState().activePlugin?.name === name) state.closeActivePlugin();
+    }
+    catch {
+        // Decky changed: the page stays until it is left.
     }
 }
 
@@ -197,6 +263,105 @@ export function takeSteamFocus(element: any) {
         break;
     }
     target.focus?.();
+}
+
+const SHORTCUT_SET_MS = 1000;
+
+// A shortcut in Steam's library that runs nothing yet; its app id.
+export async function addShortcut(name: string): Promise<number> {
+    const app = Number(await SteamClient.Apps.AddShortcut(name, "/usr/bin/true", "", ""));
+    if (!app) throw new Error("Steam made no shortcut");
+    SteamClient.Apps.SetShortcutName(app, name);
+    // Until then it cannot be hidden, nor told from another's.
+    for (const until = Date.now() + SHORTCUT_SET_MS; !hasShortcut(app, name) && Date.now() < until;)
+        await new Promise((done) => setTimeout(done, 20));
+    return app;
+}
+
+// Whether the library has it. Only one of that name: the id may be another's by now.
+export function hasShortcut(app: number, name: string): boolean {
+    return window.appStore?.GetAppOverviewByAppID?.(app)?.display_name === name;
+}
+
+export function shortcutRuns(app: number): boolean {
+    return !!window.SteamUIStore?.RunningApps?.some?.((running: any) => running.appid === app);
+}
+
+// Into the library's Hidden, and so out of Home's recent games too. Steam keeps that on this
+// device alone, as for any shortcut.
+export function hideShortcut(app: number) {
+    try {
+        if (!shortcutHidden(app)) window.collectionStore?.SetAppsAsHidden?.([app], true);
+    }
+    catch {
+        // It runs all the same, and is not kept.
+    }
+}
+
+export function shortcutHidden(app: number): boolean {
+    return window.collectionStore?.BIsHidden?.(app) === true;
+}
+
+// Takes it out again; false where that is for later, as Steam does not know it yet or it
+// still runs.
+export function removeShortcut(app: number, name: string): boolean {
+    if (!window.appStore?.GetAppOverviewByAppID?.(app) || shortcutRuns(app)) return false;
+    if (hasShortcut(app, name)) {
+        // Steam would keep its number in there.
+        if (shortcutHidden(app)) window.collectionStore.SetAppsAsHidden([app], false);
+        SteamClient.Apps.RemoveShortcut(app);
+    }
+    return true;
+}
+
+const SHORTCUT_START_MS = 15000;
+
+// Runs a command as that shortcut, and resolves once it has ended. starting: called right
+// before. Steam goes to the shortcut's page to run it, which is left as soon as it is there:
+// it would come up afterwards, or once a game under this ends.
+export async function runShortcut(app: number, name: string, exe: string, options: string, starting: () => void) {
+    let details: any = null;
+    await new Promise<void>((done) => {
+        const timer = setTimeout(done, SHORTCUT_SET_MS);
+        details = SteamClient.Apps.RegisterForAppDetails(app, (now: any) => {
+            if (now?.strShortcutLaunchOptions !== options || now.strDisplayName !== name) return;
+            clearTimeout(timer);
+            done();
+        });
+        SteamClient.Apps.SetShortcutExe(app, `"${exe}"`);
+        SteamClient.Apps.SetShortcutLaunchOptions(app, options);
+    });
+    details?.unregister?.();
+    const game = String((BigInt(app) << 32n) | 0x02000000n);
+    let sessions: any = null;
+    let leaving: any = 0;
+    const leave = () => {
+        const page = window.SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance?.m_history?.location?.pathname;
+        if (!page?.startsWith?.(`/library/app/${app}`)) return;
+        clearInterval(leaving);
+        Navigation?.NavigateBack?.();
+    };
+    try {
+        await new Promise<void>((done, fail) => {
+            const timer = setTimeout(() => {
+                SteamClient.Apps.TerminateApp(game, false);
+                fail(new Error("Steam did not start it"));
+            }, SHORTCUT_START_MS);
+            sessions = SteamClient.GameSessions.RegisterForAppLifetimeNotifications((told: any) => {
+                if (told?.unAppID !== app) return;
+                clearTimeout(timer);
+                if (!told.bRunning) done();
+            });
+            starting();
+            leaving = setInterval(leave, 20);
+            SteamClient.Apps.RunGame(game, "", -1, 100);
+        });
+    }
+    finally {
+        sessions?.unregister?.();
+        clearInterval(leaving);
+        leave();
+    }
 }
 
 // Decky's folder picker is taller than game mode's screen (file list fixed at
@@ -324,6 +489,32 @@ export function fitPlayerDialog(inner: any, frameOf?: (dialog: any) => number, o
             [scroller.style.paddingTop, scroller.style.paddingBottom] = saved;
             if (savedWidth !== null) dialog.style.width = savedWidth;
         },
+    };
+}
+
+// Lets `part`, which scrolls, be as tall as makes its dialog the height of the player's,
+// and keeps it so while the rest of the dialog or the scroller changes, until the function
+// it returns is called.
+export function fitDialogHeight(part: any): (() => void) | undefined {
+    const dialog = part.closest(".DialogContent");
+    const view = part.ownerDocument.defaultView;
+    let scroller = dialog?.parentElement;
+    while (scroller && view.getComputedStyle(scroller).overflowY !== "auto") scroller = scroller.parentElement;
+    if (!scroller) return undefined;
+    const saved = [scroller.style.paddingTop, scroller.style.paddingBottom];
+    scroller.style.paddingTop = scroller.style.paddingBottom = `${PLAYER_GAP}px`;
+    const fit = () => {
+        // 1: the parts of a pixel these leave out, which would have the scroller scroll.
+        const rest = dialog.offsetHeight - part.offsetHeight + 1;
+        part.style.maxHeight = `${scroller.clientHeight - 2 * PLAYER_GAP - rest}px`;
+    };
+    fit();
+    const observer = new view.ResizeObserver(fit);
+    observer.observe(scroller);
+    observer.observe(dialog);
+    return () => {
+        observer.disconnect();
+        [scroller.style.paddingTop, scroller.style.paddingBottom] = saved;
     };
 }
 

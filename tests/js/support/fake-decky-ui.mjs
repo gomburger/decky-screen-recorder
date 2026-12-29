@@ -22,5 +22,6 @@ export const Focusable = "Focusable";
 export const ModalRoot = "ModalRoot";
 export const PanelSection = "PanelSection";
 export const PanelSectionRow = "PanelSectionRow";
+export const ScrollPanelGroup = "ScrollPanelGroup";
 export const SliderField = "SliderField";
 export const ToggleField = "ToggleField";

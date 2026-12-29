@@ -49,6 +49,7 @@ FILES = [
     "main.py",
     "zerocopy.py",
     "sound.py",
+    "viewer.py",
     "plugin.json",
     "package.json",
     "LICENSE",
@@ -73,11 +74,24 @@ CEF_EVAL_VERSION = 2
 # that record or draw. --quick leaves them out. A new slow test belongs here, or the
 # quick run says it took too long.
 SLOW_TESTS = {
+    "test_hevc_recordings", "test_hevc_replay_of_an_hdr_game", "test_hevc_saves_are_the_recordings_own_packets",
+    "test_an_hevc_file_is_as_ffmpeg_wrote_it",
+    "test_hdr10_keeps_an_hdr_games_picture", "test_hdr10_says_what_it_is", "test_hdr10_goes_on_whatever_is_on_the_screen",
+    "test_an_hdr_displays_composited_picture_is_hdr10_already", "test_a_game_turning_hdr_on_is_told_once",
+    "test_hdr_games_are_recorded_in_hdr", "test_replay_of_an_hdr_game_in_hdr", "test_replay_begun_under_the_viewer", "test_a_game_that_turns_hdr_on_begins_it_anew",
+    "test_it_begins_where_the_player_was_and_b_closes_it", "test_left_and_right_seek_and_go_on_while_held",
+    "test_l1_and_r1_step_and_the_last_shown_is_told", "test_one_that_cannot_be_shown_is_stepped_past_by_none",
+    "test_steams_exit_game_ends_ffplay_too", "test_a_recording_stays_at_its_end",
+    "test_a_touch_brings_the_bar_up_and_it_does_what_it_says", "test_a_finger_on_the_track_goes_there",
+    "test_the_bar_is_there_for_a_moment_and_while_paused", "test_a_recording_stands_still_under_a_finger",
+    "test_ffplay_told_the_wrong_way_round_is_told_again", "test_five_seconds_are_to_the_nearest_keyframe",
+    "test_the_left_stick_is_as_left_and_right",
+    "test_an_hdr_recording_in_the_list_and_the_player", "test_hevc_is_found_out_with_this_systems_encoder",
     "test_drawing_held_up_by_the_game_keeps_the_time", "test_saves_leave_no_more_memory_taken",
     "test_shortcut_starts_and_stops_from_the_controllers_reports",
     "test_replay_of_an_hdr_game", "test_little_memory_moves_it_to_the_ssd", "test_it_stands_back_for_a_recording",
     "test_a_change_of_the_settings_begins_it_anew", "test_another_screens_size_begins_it_anew", "test_it_is_tried_again_once",
-    "test_a_comparison_goes_first", "test_a_sleep_begins_it_anew", "test_a_clip_that_cannot_be_saved",
+    "test_a_sleep_begins_it_anew", "test_what_a_sleep_ends_is_no_failure", "test_a_dark_screen_is_waited_for", "test_only_a_dark_screen_is_waited_for", "test_a_sleep_without_a_game_excuses_nothing_later", "test_a_clip_that_cannot_be_saved",
     "test_a_clip_waits_for_the_save_folder", "test_clips_are_saved_while_it_goes_on", "test_the_shortcut_saves_it",
     "test_off_and_on_again_at_once", "test_the_microphone_is_turned_on_and_off_in_it",
     "test_the_microphone_is_turned_on_and_off_as_it_keeps",
@@ -89,7 +103,7 @@ SLOW_TESTS = {
     "test_without_ffmpegs_hdr_filters_the_sdr_path_records",
     "test_the_cards_clock_is_made_up_for_unheard", "test_a_hole_is_filled",
     "test_a_recording_is_in_the_log_view", "test_a_fallback_recording_is_noted_as_it_starts", "test_capture_on_a_drive_is_written_through", "test_capture_writes_nothing_as_root",
-    "test_cached_hdr_start_does_not_stall", "test_comparison_records_pipewire_then_kms", "test_comparison_stops_early", "test_custom_save_folder",
+    "test_cached_hdr_start_does_not_stall", "test_both_methods_record", "test_custom_save_folder",
     "test_deck_hdr_rolls_off_highlights", "test_deck_hdr_uses_brightness_settings",
     "test_drive_pulled_out_while_recording", "test_external_hdr_game_rolls_off_highlights",
     "test_external_hdr_game_uses_brightness_settings", "test_external_hdr_matches_gamescope",
@@ -135,7 +149,27 @@ SLOW_TESTS = {
     "test_a_screen_back_in_the_same_mode_is_found_again",
     "test_a_coming_sleep_saves_the_recording",
     "test_a_capture_ends_with_the_plugin",
-    "test_a_save_ends_with_the_plugin", "test_a_recordings_start_is_no_failure_of_it", "test_a_full_drive_leaves_the_scene",
+    "test_a_save_ends_with_the_plugin", "test_a_recordings_start_is_no_failure_of_it",
+    "test_a_recording_is_made_of_it", "test_a_setting_changed_beside_a_recording",
+    "test_hdr_turned_on_beside_a_recording", "test_another_screen_beside_a_recording",
+    "test_sound_that_stops_beside_a_recording", "test_another_game_beside_a_recording",
+    "test_turned_off_and_on_beside_a_recording", "test_what_begins_anew_makes_no_recording",
+    "test_a_game_that_ends_beside_its_recording", "test_a_recording_that_ends_by_itself_ends_alone",
+    "test_a_recording_that_does_not_start_on_it", "test_a_recording_is_saved_as_the_capture_of_both_ends",
+    "test_a_sleep_ends_a_recording_made_of_it", "test_a_recordings_files_that_do_not_end",
+    "test_a_recording_being_saved_holds_up_no_replay", "test_a_drive_filling_up_is_left_to_the_recording",
+    "test_none_is_left_though_told_again_and_again", "test_a_recording_of_it_has_what_was_plugged_in_since",
+    "test_a_recordings_microphone_beside_the_replay", "test_a_recording_made_of_it_has_the_colors_set_throughout",
+    "test_a_recording_made_of_the_replay", "test_a_microphone_turned_off_as_a_recording_looks_for_it_stays_off",
+    "test_what_is_encoded_is_waited_for_on_a_drive_that_stands_still", "test_what_a_slow_drive_is_behind_with_is_waited_for",
+    "test_two_saved_within_a_second_are_two",
+    "test_a_recording_is_the_replays_own_packets", "test_an_opus_recording_is_the_replays_own_packets",
+    "test_an_hevc_recording_is_the_replays_own_packets", "test_a_recording_is_from_when_it_was_asked_for_to_its_end",
+    "test_a_recording_has_the_sound_that_came_before_its_picture",
+    "test_a_recordings_microphone_begins_where_it_is_turned_on", "test_a_recording_that_cannot_be_written_ends_alone",
+    "test_a_recording_goes_on_where_the_replays_drive_is_full", "test_a_slow_drive_of_a_recording_holds_up_no_replay",
+    "test_recordings_leave_nothing_behind", "test_recordings_are_asked_for_on_stdin",
+    "test_its_capture_is_of_no_recording", "test_a_full_drive_leaves_the_scene",
     "test_a_clip_being_copied_is_no_old_one", "test_what_starts_on_the_ssd_can_be_saved",
     "test_a_recording_goes_on_without_hearing_of_sleep",
     "test_records_at_a_steady_rate_and_says_when", "test_stopped_before_any_picture",
@@ -152,14 +186,19 @@ SLOW_TESTS = {
     "test_a_sound_that_ends_is_told_and_the_video_goes_on", "test_a_sound_that_does_not_end_holds_up_no_video",
     "test_saves_are_the_recordings_own_packets", "test_opus_saves_are_the_recordings_own_packets",
     "test_a_slow_save_holds_up_no_recording", "test_saves_are_asked_for_on_stdin",
+    "test_a_killed_plugins_clips_are_written", "test_a_long_clip_is_waited_for_as_it_ends",
+    "test_a_clip_still_being_written_is_not_taken", "test_a_clip_too_large_for_fat32",
+    "test_another_game_goes_on_without_the_one_before", "test_another_game_after_one_in_hdr_begins_it_anew",
+    "test_a_save_after_another_game_is_of_it_alone",
 }
 QUICK_LIMIT_SEC = 10
 # What the slow tests exercise: when any of it changed since the last full run
 # passed (its hash in FULL_TEST_STAMP, outside the repository's files), --quick
 # runs them all anyway.
-FULL_TEST_INPUTS = ["main.py", "zerocopy.py", "sound.py", "shaders",
-                    "tests/test_recorder.py", "tests/test_zerocopy.py", "tests/test_sound.py"]
-TEST_MODULES = ["tests.test_recorder", "tests.test_zerocopy", "tests.test_sound"]
+FULL_TEST_INPUTS = ["main.py", "zerocopy.py", "sound.py", "viewer.py", "shaders",
+                    "tests/test_recorder.py", "tests/test_zerocopy.py", "tests/test_sound.py",
+                    "tests/test_viewer.py"]
+TEST_MODULES = ["tests.test_recorder", "tests.test_zerocopy", "tests.test_sound", "tests.test_viewer"]
 FULL_TEST_STAMP = ROOT / ".git" / "screen-recorder-full-tests"
 # A run is split into pieces of one class's tests, with at most SLOW_IN_A_PIECE slow
 # ones, each piece in a process of its own and TEST_WORKERS at a time. They mostly
