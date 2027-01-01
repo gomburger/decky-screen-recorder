@@ -9,6 +9,8 @@ const asked = [];
 const connected = [];  // the plugin names @decky/api connected with
 let watching = 0;      // registrations for Steam's settings changes
 const listening = new Map();  // event -> listener
+let shots = null;      // who hears of Steam's screenshots
+let achievements = null;  // and of its achievements
 
 globalThis.window = globalThis;
 // What @decky/api connects through, as Decky's loader puts it in the page.
@@ -17,8 +19,8 @@ window.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIIn
         connected.push(name);
         return {
             _version: version,
-            callable: (name) => () => {
-                asked.push(name);
+            callable: (name) => (...args) => {
+                asked.push([name, ...args].join(" "));
                 return new Promise(() => {});
             },
             addEventListener: (event, listener) => {
@@ -33,7 +35,18 @@ globalThis.DFL = {};
 globalThis.SP_REACT = { createElement: (...parts) => parts, Fragment: "Fragment" };
 globalThis.Audio = class {};
 globalThis.SP_REACTDOM = {};
+globalThis.settingsStore = { m_ClientSettings: { screenshots_path: "/p" } };
 globalThis.SteamClient = {
+    GameSessions: {
+        RegisterForScreenshotNotification: (hear) => {
+            shots = hear;
+            return { unregister: () => { shots = null; } };
+        },
+        RegisterForAchievementNotification: (hear) => {
+            achievements = hear;
+            return { unregister: () => { achievements = null; } };
+        },
+    },
     System: {
         RegisterForSettingsChanges: () => {
             watching++;
@@ -53,7 +66,17 @@ test("the plugin loads, starts and stops", async () => {
     assert.deepEqual(asked, ["get_state"]);
     // The plugin itself listens, so that toasts come with the panel closed.
     assert.deepEqual([...listening.keys()], ["state_changed"]);
+    // And hears of Steam's screenshots, which it passes on with their folder.
+    shots({ strOperation: "started" });
+    shots({ strOperation: "written", details: { strGameID: "7", strUrl: "a/b.jpg" } });
+    assert.deepEqual(asked.slice(1), ["screenshot_started /p", "screenshot_written /p 7_b.jpg"]);
+    // And of achievements: those reached in a game, not progress toward one.
+    asked.length = 0;
+    for (const [unAppID, bAchieved] of [[7, false], [0, true], [7, true], [2, true]]) achievements({ unAppID, nCurrentProgress: 1, nMaxProgress: 2, achievement: { strID: "a", bAchieved } });
+    achievements({ unAppID: 7 });
+    assert.deepEqual(asked.map((call) => call.trim()), ["achievement_reached", "achievement_reached"]);
     plugin.onDismount();
+    assert.deepEqual([shots, achievements], [null, null]);
     assert.equal(listening.size, 0);
     assert.equal(watching, 0);
 });

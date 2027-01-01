@@ -5,7 +5,7 @@ import { DialogButton, Focusable, ModalRoot, showModal, staticClasses } from "@d
 import { useEffect, useState } from "react";
 import { getLog } from "./backend";
 import { guardOpenEcho, markModalShown } from "./focus";
-import { durationLabel, logTime } from "./pure";
+import { SAVED_NOTES, durationLabel, logTime } from "./pure";
 import { ERROR_COLOR, FILE_NAME, IDLE_COLOR, MODAL_TITLE, NOTE, WARN_COLOR, h, t } from "./shared";
 
 const GOOD_COLOR = "#8bc34a";
@@ -24,16 +24,18 @@ function reasonLines(reason: any): string[] {
 export function describe(entry: any, running = false) {
     const card = (state: string, color: string, lines: string[] = []) => ({ state: t(`log.${state}`), color, lines, problem: color !== GOOD_COLOR });
     if (entry.kind === "start") return card("start", ERROR_COLOR, [...(entry.code === "start_failed" ? [] : [t(`err.${entry.code}`)]), ...reasonLines(entry.reason)]);
-    if (entry.kind === "replay") return card("saved", GOOD_COLOR);
-    if (entry.kind === "recovered") return card("recovered", GOOD_COLOR, [t("log.recovered.note")]);
+    const lines = (entry.problems ?? []).flatMap((problem: any) => [t(`err.${problem.code}`), ...reasonLines(problem.reason)]);
+    // All these two can have is where they were saved instead (ELSEWHERE_CODES).
+    if (entry.kind === "replay") return card("saved", GOOD_COLOR, lines);
+    if (entry.kind === "recovered") return card("recovered", GOOD_COLOR, [t("log.recovered.note"), ...lines]);
     if (entry.kind === "recover_failed") return card("recover_failed", ERROR_COLOR, [t("log.recover_failed.note")]);
     if (entry.kind === "transfer") return card("problem", ERROR_COLOR, [t("log.transfer_failed")]);
     if (entry.kind === "problem") {
         return card("problem", ERROR_COLOR, entry.code === "mount_failed" ? [t("drive.mount_failed")]
+            : entry.code === "shot_failed" ? [t("toast.shot.failed.note"), ...reasonLines(entry.reason)]
             : entry.code ? [t(`err.${entry.code}`), ...reasonLines(entry.reason)] : [t("log.unknown"), t("log.detail", { detail: entry.detail })]);
     }
     const { fallback, problems } = entry;
-    const lines = problems.flatMap((problem: any) => [t(`err.${problem.code}`), ...reasonLines(problem.reason)]);
     if (fallback) {
         const why = reasonLines(fallback.reason);
         lines.push(t(`log.way.${fallback.way}`), ...(why.length ? why : [t("log.reason", { reason: t("log.reason.unknown") })]));
@@ -42,8 +44,8 @@ export function describe(entry: any, running = false) {
     if (entry.result === "open" && !running) return card("open", WARN_COLOR, lines);
     if (fallback) return card(fallback.way === "switched" ? "switched" : "fallback", WARN_COLOR, lines);
     if (entry.result === "open") return { ...card("recording", problems.length ? WARN_COLOR : IDLE_COLOR, lines), problem: !!problems.length };
-    // Sleep ends a recording as it should.
-    if (problems.some((problem: any) => problem.code !== "slept")) return card("partly", WARN_COLOR, lines);
+    // Sleep and FAT32's limit end a recording as they should.
+    if (problems.some((problem: any) => !SAVED_NOTES.includes(problem.code))) return card("partly", WARN_COLOR, lines);
     return card("saved", GOOD_COLOR, lines);
 }
 

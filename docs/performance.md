@@ -2,7 +2,7 @@
 
 [한국어](performance.ko.md)
 
-How much does recording slow your game down? Measured with Screen Recorder 1.2.0 on a Steam Deck OLED's built-in display, with SteamOS 3.10 and the performance overlay on. To see what changed since earlier versions, go to [Compared with Earlier Versions](#compared-with-earlier-versions).
+How much does recording slow your game down? Measured with Screen Recorder 1.2.0 on a Steam Deck OLED's built-in display, with SteamOS 3.10 and the performance overlay on. 1.3.0 [costs the same](#compared-with-earlier-versions), and its new **Game Only** option for replays [costs less](#replays-of-the-game-only).
 
 ## In Short
 
@@ -111,6 +111,20 @@ In Cyberpunk 2077 HDR:
 - **Instant Replay** costs as much as a normal recording. A recording begun while it is on is made from the same capture, so nothing is captured or encoded twice. It was set to 5 minutes, kept on the SSD.
 - **Steam's background recording**, the counterpart of Instant Replay, cost as much as its manual one: −10.7% with the GPU full and 24% CPU. Leaving Steam's manual recording turned on without recording cost nothing.
 
+### Replays of the Game Only
+
+With **Game Only** (1.3.0 and later), a replay leaves out the performance overlay, Steam menus and notifications, so there is less to draw for it. Measured with 1.3.0, with only Instant Replay on and the performance overlay showing:
+
+| | Whole screen | Game only |
+|---|---|---|
+| KMS, GPU full: FPS | −4.4% | **−3.2%** |
+| KMS, GPU full: 1% low FPS | −8.7% | **−4.9%** |
+| PipeWire, GPU full: FPS | −7.2% | **−5.6%** |
+| PipeWire, GPU full: 1% low FPS | −11.9% | **−9.5%** |
+| KMS recording in HDR: background GPU job | −3.1% | **−2.3%** |
+
+CPU and memory were the same either way.
+
 ## HDR Video
 
 An HDR video (30 FPS) played while a GPU job ran in the background. The job's throughput stands in for a game's frame rate.
@@ -171,6 +185,16 @@ The system's used memory (total minus available) and the GPU memory that the dri
 
 ## Compared with Earlier Versions
 
+**1.3.0 costs the same as 1.2.0, and PipeWire uses less memory.** 1.3.0 was measured on the same system three days later, with the synthetic load that fills the GPU, the HDR video and the repeated frames, but not with games:
+
+| | KMS<br>1.2.0 | KMS<br>1.3.0 | PipeWire<br>1.2.0 | PipeWire<br>1.3.0 |
+|---|---|---|---|---|
+| GPU full: FPS | −4.3% | −4.4% | −7.2% | −7.1% |
+| HDR video: background GPU job | −2.8% | −2.8% | −2.9% | −2.9% |
+| Recording CPU: GPU full | 14% | 14% | 15% | 14% |
+| Memory of the process that records: GPU full | 61 MiB | 61 MiB | 70 MiB | **58 MiB** |
+| Repeated frames | 0% | 0–0.2% | 0–0.2% | 0% |
+
 1.1.1 was measured with the same tests on the same system, right before 1.2.0. **Nothing changed beyond measurement error.**
 
 <details>
@@ -204,7 +228,7 @@ Each recording method was measured at least three times, in turns with not recor
 <details>
 <summary>Device, settings and method in full</summary>
 
-- **When**: 2026-12-29 and 30, each version after a restart.
+- **When**: 2026-12-29 and 30, and 1.3.0 on 2027-01-01, each version after a restart.
 - **Device and software**: Steam Deck OLED, built-in display at 90 Hz, 1280×800, Steam's HDR on, plugged in. SteamOS 3.10.3 (kernel 7.3.9, Mesa 26.1.2), gamescope 3.17.2, FFmpeg 9.0.2, Steam client beta. The games ran on GE-Proton11-20.
 - **Recording settings**: 60 FPS, quality Ultra (12 Mbps, 15 Mbps when recording in HDR), no maximum height, H.264 except where noted, sound in AAC at 160 kbps, no microphone. Steam's recording used the same quality and frame rate, in manual mode except where noted.
 - **Runs**: at least 4 without recording and 3 of each recording method, in mixed order. Each change is against the runs without recording before and after it, so slow changes in heat or scene matter less.
@@ -219,6 +243,7 @@ Each recording method was measured at least three times, in turns with not recor
 
 ## Limitations
 
+- 1.3.0 was not measured with games, with the CPU full, or recording in HEVC without HDR.
 - One device, its built-in display and two games. External displays and battery life were not measured.
 - Steam's recording was not measured in Cyberpunk 2077 in SDR.
 - SteamOS 3.9 was not measured with this version.

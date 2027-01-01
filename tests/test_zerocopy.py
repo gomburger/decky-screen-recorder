@@ -28,6 +28,7 @@ import threading
 import time
 import types
 import unittest
+import unittest.mock
 from fractions import Fraction
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -36,7 +37,6 @@ import main  # noqa: E402
 import sound  # noqa: E402
 import zerocopy  # noqa: E402
 import tests.test_recorder as recorder  # noqa: E402
-from tests.test_recorder import on_libplacebos_device, rgb10_swapped  # noqa: E402
 
 XR30 = zerocopy.fourcc("XR30")
 AR30 = zerocopy.fourcc("AR30")
@@ -136,27 +136,11 @@ void main() { frag = texelFetch(src, ivec2(gl_FragCoord.xy), 0); }
         gl.glFinish()
 
 
-class Plugin(threading.Thread):
-    """main.serve_screen, the plugin's side, with replies(n) for the n-th
-    request: (reply fields after ok, fds), or None for no framebuffer."""
-
-    def __init__(self, sock, replies):
-        super().__init__(daemon=True)
-        self.sock, self.replies, self.served = sock, replies, 0
-
-    def grab(self):
-        answer = self.replies(self.served)
-        self.served += 1
-        return answer
-
-    def run(self):
-        main.serve_screen(self.sock, self.grab)
-
-
-def reply_for(screen, fb_id=7, modifier=None):
+def reply_for(screen, fb_id=7):
+    """(main.PLANE_REPLY's fields from the fb id on, fds) for the screen's buffer."""
     pad = [0] * (4 - screen.planes)
-    return ((fb_id, WIDTH, HEIGHT, XR30, screen.modifier if modifier is None else modifier, screen.planes,
-             *screen.offsets, *pad, *screen.pitches, *pad, 1), screen.fds())
+    return ((fb_id, WIDTH, HEIGHT, XR30, screen.modifier, screen.planes, *screen.offsets, *pad, *screen.pitches, *pad),
+            screen.fds())
 
 
 def fd_path(handle):
@@ -164,39 +148,49 @@ def fd_path(handle):
     return f"/proc/self/fd/{handle.fileno()}"
 
 
-def record(replies, shader="", in_mode=zerocopy.IN_NONE, frames=30, kbps=50000, fps=60, size=(), sig=signal.SIGINT):
-    """Run zerocopy against the plugin's server until it has served frames: (exit code, Matroska, stderr)."""
+def record(screen, shader="", frames=30, kbps=50000, fps=60, sig=signal.SIGINT):
+    """Run zerocopy.py --planes on a screen that shows this ScreenBuffer, until it has encoded that many
+    frames: (exit code, Matroska, stderr). shader: the plugin's for an HDR game, which it then shows."""
     ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    read_shader, write_shader = os.pipe()
-    os.write(write_shader, shader.encode())
-    os.close(write_shader)
-    folder = tempfile.TemporaryDirectory()
-    video = os.path.join(folder.name, "video.mkv")
-    process = subprocess.Popen(
-        [sys.executable, "-I", str(ROOT / "zerocopy.py"), "--output", video, "--socket-fd", str(theirs.fileno()),
-         "--shader-fd", str(read_shader), "--in-mode", str(in_mode), "--kbps", str(kbps), "--fps", str(fps),
-         *main.size_args(size)],
-        stderr=subprocess.PIPE, pass_fds=(theirs.fileno(), read_shader))
-    theirs.close()
-    os.close(read_shader)
-    plugin = Plugin(ours, replies)
-    plugin.start()
-    errors = []
-    err_reader = threading.Thread(target=lambda: errors.append(process.stderr.read()), daemon=True)
-    err_reader.start()
-    deadline = 20
-    while plugin.served < frames + 1 and process.poll() is None and deadline > 0:
-        threading.Event().wait(0.05)
-        deadline -= 0.05
-    if process.poll() is None:
-        process.send_signal(sig)
-    code = process.wait(10)
-    err_reader.join(5)
-    process.stderr.close()
-    ours.close()
-    with folder:
+
+    def grab_planes():
+        fields, fds = reply_for(screen)
+        return main.PLANES_COUNT.pack(1) + main.PLANE_REPLY.pack(GAME, CRTC, *fields), fds
+    hook = main.shader_memfd(shader) if shader else None
+    child = "fake_hdr_main" if shader else "fake_planes_main"
+    errors, enough = [], threading.Event()
+
+    def read():
+        for line in process.stderr:
+            errors.append(line)
+            count = main.PROGRESS_FRAME_RE.match(line.strip())
+            if count and int(count.group(1)) >= frames:
+                enough.set()
+        enough.set()
+    with tempfile.TemporaryDirectory() as folder:
+        video = os.path.join(folder, "video.mkv")
+        command = main.zerocopy_planes_cmd(video, theirs.fileno(), "/dev/null", kbps, fps, zerocopy.RENDER_NODE,
+                                           [("game-hdr", hook, zerocopy.IN_PQ)] if shader else [], bool(shader))
+        process = subprocess.Popen(
+            [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(ROOT)!r}); import tests.test_zerocopy as t; t.{child}()",
+             *command[len(main.ZEROCOPY_RUN):]],
+            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, pass_fds=(theirs.fileno(), *([hook] if shader else [])))
+        theirs.close()
+        if shader:
+            os.close(hook)
+        plugin = threading.Thread(target=main.serve_screen, args=(ours, grab_planes), daemon=True)
+        plugin.start()
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        enough.wait(20)
+        if process.poll() is None:
+            process.send_signal(sig)
+        code = process.wait(10)
+        reader.join(5)
+        plugin.join(5)
+        process.stderr.close()
         output = pathlib.Path(video).read_bytes() if os.path.exists(video) else b""
-    return code, output, (errors[0] if errors else b"").decode("utf-8", "replace")
+    return code, output, "".join(errors)
 
 
 def decoded_rgb(video, index=10):
@@ -224,31 +218,165 @@ def decoded_pq(video, index=10):
     return pixel
 
 
-def plugin_path_rgb(hdr, shader_text, wide=False):
-    """The test picture through the plugin's current KMS HDR filters (kms_hdr_cmd), uploaded instead of
-    mapped, as full-range RGB24 bytes."""
-    with tempfile.TemporaryDirectory() as folder:
-        raw = os.path.join(folder, "frame.x2rgb10le")
-        with open(raw, "wb") as handle:
-            handle.write(struct.pack(f"<{WIDTH * HEIGHT}I", *words()))
-        shader = os.path.join(folder, "shader.glsl")
-        with open(shader, "w", encoding="utf-8") as handle:
-            handle.write(shader_text)
-        command = main.kms_hdr_cmd("out.mkv", 12000, 60, hdr, True, shader=shader, wide=wide)
-        chain = command[command.index("-vf") + 1]
-        chain = chain.replace("hwmap=derive_device=vaapi,", "format=x2rgb10le,hwupload=derive_device=vaapi,")
-        chain = chain.split(",select=")[0] + ",hwdownload,format=nv12,scale=in_range=tv:in_color_matrix=bt709:" \
-                                             "out_range=pc,format=rgb24"
-        return subprocess.run(on_libplacebos_device(
-            ["ffmpeg", "-v", "error", "-init_hw_device", f"drm=dr:{main.VAAPI_DEVICE}", "-init_hw_device", "vaapi=va@dr",
-             "-init_hw_device", "vulkan=vk@dr", "-filter_hw_device", "vk", "-f", "rawvideo",
-             "-pixel_format", "x2rgb10le", "-video_size", f"{WIDTH}x{HEIGHT}", "-i", raw, "-frames:v", "1",
-             "-vf", chain, "-f", "rawvideo", "-"]), capture_output=True, check=True).stdout
-
-
 def bar_colors(rgb, row=HEIGHT // 4):
     width = WIDTH // BARS
     return [tuple(rgb[(row * WIDTH + bar * width + width // 2) * 3:][:3]) for bar in range(BARS)]
+
+
+def pq(nits):
+    """ST 2084, worked out here: nits as 0 to 1."""
+    y = (nits / 10000) ** (2610 / 16384)
+    return ((3424 / 4096 + 2413 / 128 * y) / (1 + 2392 / 128 * y)) ** (2523 / 32)
+
+
+def light(e):
+    """And back: the nits of a PQ value."""
+    p = max(e, 0) ** (32 / 2523)
+    return 10000 * (max(p - 3424 / 4096, 0) / (2413 / 128 - 2392 / 128 * p)) ** (16384 / 2610)
+
+
+def rolled_off(nits, peak, white, kept=False):
+    """BT.2390's curve from peak nits to white; kept: beginning at 203 nits, as far as its knee offset may go."""
+    top, e = pq(peak), pq(min(nits, peak)) / pq(peak)
+    target = pq(white) / top
+    knee = max(2 * target - 1, min(1.5 * target - 0.5, pq(203) / top)) if kept else 1.5 * target - 0.5
+    if e > knee:
+        t = (e - knee) / (1 - knee)
+        e = (2 * t ** 3 - 3 * t ** 2 + 1) * knee + (t ** 3 - 2 * t ** 2 + t) * (1 - knee) + (3 * t ** 2 - 2 * t ** 3) * target
+    return light(e * top)
+
+
+def converted(shader, colors, in_mode=zerocopy.IN_PQ):
+    """What a shader makes of colors (R, G, B, 0 to 1, as the screen's 10 bits), as 8 bits each:
+    drawn as zerocopy.py draws every picture (color_shader), without a video's encoding."""
+    width, around = 16 * len(colors), zerocopy.color_shader
+    planes = b"".join(struct.pack(f"<{width}H", *(round(color[channel] * 1023) for color in colors for _ in range(16))) * 16
+                      for channel in (1, 2, 0))
+    with tempfile.TemporaryDirectory() as folder:
+        picture, target = os.path.join(folder, "in.mkv"), os.path.join(folder, "out.png")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "gbrp10le", "-video_size", f"{width}x16",
+                        "-i", "-", "-c:v", "ffv1", picture], input=planes, check=True)
+        with unittest.mock.patch.object(zerocopy, "color_shader", lambda hook, _: around(hook, in_mode)):
+            zerocopy.convert_picture(picture, (width, 16), target, shader)
+        rgb = subprocess.run(["ffmpeg", "-v", "error", "-i", target, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                             capture_output=True, check=True).stdout
+    return [tuple(rgb[(8 * width + 16 * n + 8) * 3:][:3]) for n in range(len(colors))]
+
+
+class Colors(unittest.TestCase):
+    """The shaders main.py writes, as every recording without copies draws them."""
+
+    def near(self, color, wanted, within, what=None):
+        self.assertLessEqual(max(abs(a - b) for a, b in zip(color, wanted)), within, (what, color, wanted))
+
+    def near_or_as_dark(self, color, wanted, within):
+        """near, or for a channel further off, no more than 0.3 % of white in light: next to
+        black gamma 2.2 makes ten steps and more of what the screen's 10 bits round off and
+        shaders' pow() is out by (0 as 15 in a recording of 2026-12-11)."""
+        for got, value in zip(color, wanted):
+            if abs(got - value) > within:
+                self.assertLessEqual(abs((got / 255) ** 2.2 - (value / 255) ** 2.2), 0.003, (color, wanted))
+
+    def test_colors_are_as_worked_out_here(self):
+        """The test picture's colors through each shader, in and out of BT.709, against the same
+        steps in Python: into BT.709 by whose matrix it is, then the curve on the brightest."""
+        peak, white = 1000, main.hdr_white_nits(1000, 300)
+        panel = main.panel_gamut_matrix(((0.6797, 0.3193), (0.2373, 0.7227), (0.1377, 0.0498)), (0.3125, 0.3291))
+        to_709 = main.matrix_product(main.matrix_inverse(main.xyz_from_rgb(main.SRGB_PRIMARIES, main.D65_WHITE)),
+                                     main.xyz_from_rgb(main.BT2020_PRIMARIES, main.D65_WHITE))
+        colors = [tuple(value / 1023 for value in color) for color in BAR_COLORS]
+        for kept in (False, True):
+            knee = main.KEPT_HIGHLIGHTS_KNEE if kept else None
+            for name, shader, in_mode, nits_of, matrix in (
+                    ("deck", main.deck_shader(peak, white, panel_nits=1000, knee_nits=knee), zerocopy.IN_GAMMA22, lambda value: 1000 * value ** 2.2, to_709),
+                    ("deck, its own", main.deck_shader(peak, white, panel_nits=1000, gamut=panel, knee_nits=knee), zerocopy.IN_NONE,
+                     lambda value: 1000 * value ** 2.2, panel),
+                    ("external", main.pq_shader(white, peak_nits=peak, knee_nits=knee), zerocopy.IN_PQ, light, to_709)):
+                for color, got in zip(colors, converted(shader, colors, in_mode)):
+                    nits = [nits_of(value) for value in color]
+                    nits = [min(max(sum(row[k] * nits[k] for k in range(3)), 0), peak) for row in matrix]
+                    by = rolled_off(max(nits), peak, white, kept) / max(nits) if max(nits) else 0
+                    self.near(got, [255 * min(value * by / white, 1) ** (1 / 2.2) for value in nits], 1.5, (name, kept, color))
+
+    def test_external_hdr_matches_gamescope(self):
+        """PQ gray in nits comes out as gamma 2.2 with a 480-nit white, like gamescope's SDR."""
+        for nits, expected in ((10, 44), (100, 125), (203, 173), (400, 234), (1000, 255)):
+            value = round(pq(nits) * 255) / 255
+            # within the 8-bit PQ input steps
+            self.assertLessEqual(abs(converted(main.pq_shader(480), [(value,) * 3])[0][1] - expected), 4, nits)
+
+    def test_narrow_gamut_sdr_on_hdr_restores_colors(self):
+        """SDR colors as gamescope sends them on an HDR output to a narrow display at vibrancy 0
+        (the game's RGB as the display's own primaries, in BT.2020 PQ): the gamut matrix brings
+        the game's colors back; without it they come out paler (green 255 as about 123, 220, 0)."""
+        edid = recorder.narrow_edid()
+        gamut = main.sdr_gamut_matrix(main.edid_primaries(edid), main.edid_white(edid))
+        forward = main.matrix_inverse(gamut)
+        colors = [(0, 255, 0), (255, 0, 0), (0, 0, 255), (255, 160, 32), (128, 128, 128), (40, 200, 220)]
+        sent = []
+        for color in colors:
+            linear = [(value / 255) ** 2.2 * 203 for value in color]
+            sent.append([pq(max(sum(row[k] * linear[k] for k in range(3)), 0)) for row in forward])
+        for color, got in zip(colors, converted(main.pq_shader(203.0, gamut=gamut), sent, zerocopy.IN_NONE)):
+            self.near_or_as_dark(got, color, 6)
+        self.assertGreater(converted(main.pq_shader(203.0), sent)[0][0], 60)
+
+    def test_sdr_lut_top_is_undone(self):
+        """SDR on an HDR output through gamescope's color LUTs as it builds them
+        (gamescope_sdr_pq): its brightest values squeezed under the white (255 as
+        about 241 at 202.6 nits, as recorded) come back with the shader's lut_top."""
+        white, edid = 202.64, recorder.narrow_edid()
+        gamut = main.sdr_gamut_matrix(main.edid_primaries(edid), main.edid_white(edid))
+        forward = main.matrix_inverse(gamut)
+        colors = [(236, 236, 236), (240, 240, 240), (246, 246, 246), (250, 250, 250), (255, 255, 255),
+                  (0, 255, 0), (255, 0, 0), (0, 0, 255), (255, 255, 0), (200, 200, 200), (0, 191, 0)]
+        sent = [recorder.gamescope_sdr_pq(color, white, forward) for color in colors]
+        squeezed, fixed = (converted(main.pq_shader(white, gamut=gamut, lut_top=top), sent, zerocopy.IN_NONE)
+                           for top in (None, main.sdr_lut_top(white)))
+        self.assertLessEqual(squeezed[4][1], 243, squeezed[4])
+        for color, got in zip(colors, fixed):
+            # The squeezed cell holds about five 10-bit steps from 236 to 255 here, so
+            # the capture's rounding comes back about 3.5 times as large up there.
+            self.near_or_as_dark(got, color, 8)
+        self.assertGreaterEqual(min(fixed[4]), 250, fixed[4])
+
+    def test_external_hdr_game_rolls_off_highlights(self):
+        """External HDR10 with the brightness settings: white at 1.5 x paper white, rolled off to the peak."""
+        shader = main.pq_shader(main.hdr_white_nits(1000, 203), peak_nits=1000)
+        grays = [color[1] for color in converted(shader, [(round(pq(nits) * 255) / 255,) * 3 for nits in (100, 203, 400, 600, 1000)])]
+        self.assertEqual(grays, sorted(grays))
+        # 203 nits near 84 % (214), within the 8-bit PQ input steps; 1000 at white.
+        self.assertLessEqual(abs(grays[1] - 214), 6)
+        self.assertGreaterEqual(grays[-1], 250)
+        self.assertGreater(grays[-1], grays[-2])
+
+    def test_deck_hdr_rolls_off_highlights(self):
+        """Gamma 2.2 up to 1000 nits: white at 1.5 x paper white, highlights rolled off to the peak, hue kept."""
+        def convert(peak, paper_white, *colors):
+            sent = [tuple(round((nits / 1000) ** (1 / 2.2) * 255) / 255 for nits in color) for color in colors]
+            return converted(main.deck_shader(peak, main.hdr_white_nits(peak, paper_white)), sent, zerocopy.IN_GAMMA22)
+
+        def grays(peak, paper_white, *levels):
+            return [color[1] for color in convert(peak, paper_white, *((nits,) * 3 for nits in levels))]
+        # The defaults: peak 1000, paper white 203, so white at 304.5 nits.
+        # Gamma 2.2 below the knee (~160 nits), measured 2026-11-21 with a 300-nit white.
+        for got, expected in zip(grays(1000, main.DEFAULT_PAPER_WHITE, 10, 50, 100, 150), (52, 110, 153, 185)):
+            self.assertLessEqual(abs(got - expected), 3, expected)
+        # Above it brighter still comes out brighter, up to white at 1000 nits.
+        highs = grays(1000, main.DEFAULT_PAPER_WHITE, 400, 600, 1000)
+        self.assertEqual(highs, sorted(highs))
+        self.assertGreaterEqual(highs[-1], 250)
+        # Orange at 900 nits stays orange; clipping per channel made it yellow (224).
+        (red, green, _), = convert(1000, main.DEFAULT_PAPER_WHITE, (900, 400, 0))
+        self.assertGreaterEqual(red, 250)
+        self.assertLess(green, 185)
+        # A game set to a 600-nit peak: 600 already reaches white, brighter is cut there.
+        below, at_peak, above = grays(600, 203, 400, 600, 1000)
+        self.assertGreaterEqual(at_peak, 252)
+        self.assertLess(below, at_peak)
+        self.assertEqual(above, at_peak)
+        # A brighter paper white records the same gray darker.
+        self.assertLess(grays(1000, 300, 100)[0], 140)
 
 
 class Basics(unittest.TestCase):
@@ -291,10 +419,9 @@ class Basics(unittest.TestCase):
             self.assertEqual(zerocopy.check(), "FFmpeg is libavcodec 64, libavutil 62, libavformat 64")
 
     def test_reply_layout(self):
-        self.assertEqual(zerocopy.FRAME_REPLY.size, 4 * 5 + 8 + 4 + 16 + 16 + 4)
+        self.assertEqual(zerocopy.PLANE_REPLY.size, 4 * 6 + 8 + 4 + 16 + 16)
 
-    def test_screen_reply_is_zerocopys(self):
-        self.assertEqual(main.SCREEN_REPLY.format, zerocopy.FRAME_REPLY.format)
+    def test_what_is_said_on_the_socket_is_zerocopys(self):
         self.assertEqual(main.PLANES_REQUEST, zerocopy.PLANES_REQUEST)
         self.assertEqual(main.PLANES_TOLD, {zerocopy.COMPOSITED: True, zerocopy.APART: False})
         self.assertEqual(main.PLANES_SCREEN_CHANGED, zerocopy.SCREEN_CHANGED)
@@ -362,15 +489,22 @@ class Basics(unittest.TestCase):
             self.skipTest("no KMS device")
         grabber = main.ScreenGrabber(card)
         try:
-            self.assertTrue(grabber.primary)
-            described = grabber.describe()
-            if described is None:
+            shown = []
+            for plane_id in grabber.planes():
+                plane = grabber.drm.drmModeGetPlane(grabber.fd, plane_id)
+                shown.append(plane.contents.fb_id)
+                grabber.drm.drmModeFreePlane(plane)
+            fb_id = next(filter(None, shown), None)
+            if fb_id is None:
                 self.skipTest("nothing on screen")
-            fb_id, width, height, format_, _ = described
-            self.assertTrue(fb_id and width >= 640 and height >= 360, described)
-            self.assertIn(format_.to_bytes(4, "little")[:2], (b"AR", b"XR", b"AB", b"XB"))
+            info = grabber.drm.drmModeGetFB2(grabber.fd, fb_id)
+            fb = info.contents
+            self.assertEqual(fb.fb_id, fb_id)
+            self.assertTrue(fb.width and fb.height)
+            self.assertIn(fb.pixel_format.to_bytes(4, "little")[:2], (b"AR", b"XR", b"AB", b"XB"))
+            grabber.drm.drmModeFreeFB2(info)
             # Without root the framebuffer comes with no handles: nothing to hand on.
-            self.assertIsNone(grabber.grab())
+            self.assertIsNone(grabber.export(fb_id))
             self.assertEqual(grabber.grab_planes(), (main.PLANES_COUNT.pack(0), []))
         finally:
             grabber.close()
@@ -421,7 +555,7 @@ class Basics(unittest.TestCase):
 
     def test_planes_that_do_not_say_what_they_hold_are_not_read(self):
         """Another maker's driver, or a kernel without AMD's color properties: gamescope's
-        HDR picture would be taken for SDR, so the composited screen is recorded instead."""
+        HDR picture would be taken for SDR, so PipeWire records instead."""
         card = main.display_devices()[0]
         if not os.path.exists(card):
             self.skipTest("no KMS device")
@@ -533,21 +667,21 @@ class Basics(unittest.TestCase):
         server = threading.Thread(target=main.serve_screen, args=(theirs, failing), daemon=True)
         with self.assertLogs(main.log, "WARNING"):
             server.start()
-            ours.send(zerocopy.FRAME_REQUEST)
-            message, fds, _, _ = socket.recv_fds(ours, zerocopy.FRAME_REPLY.size, 4)
-        self.assertEqual(zerocopy.FRAME_REPLY.unpack(message)[0], 0)
+            ours.send(zerocopy.PLANES_REQUEST)
+            message, fds, _, _ = socket.recv_fds(ours, 65536, 4)
+        self.assertEqual(message, zerocopy.PLANES_COUNT.pack(0))
         self.assertEqual(fds, [])
         ours.close()
         server.join(5)
         self.assertFalse(server.is_alive())
 
-    def test_in_mode_follows_the_ffmpeg_path(self):
+    def test_in_mode_is_by_what_the_screen_holds(self):
         self.assertEqual(main.zerocopy_in_mode("deck", False), zerocopy.IN_GAMMA22)
         self.assertEqual(main.zerocopy_in_mode("external", False), zerocopy.IN_PQ)
         self.assertEqual(main.zerocopy_in_mode("external_sdr", False), zerocopy.IN_PQ)
-        # A narrow display's SDR: pq_tonemap_filter(wide) keeps BT.2020 for the shader's matrix.
+        # A narrow display's SDR stays in BT.2020 for the shader's matrix.
         self.assertEqual(main.zerocopy_in_mode("external_sdr", True), zerocopy.IN_NONE)
-        # Deck OLED's panel primaries: deck_tonemap_filter(wide) leaves them to the shader too.
+        # Deck OLED's panel primaries are left to the shader too.
         self.assertEqual(main.zerocopy_in_mode("deck", True), zerocopy.IN_NONE)
 
     def test_it_starts_from_its_bytecode(self):
@@ -580,14 +714,7 @@ class Basics(unittest.TestCase):
                              (as_script.returncode, as_script.stdout, as_script.stderr))
 
     def test_commands(self):
-        command = main.zerocopy_cmd("/x/video.mkv", 5, 6, zerocopy.IN_PQ, 24000, 30, "/dev/dri/renderD129")
-        self.assertEqual(command[:len(main.ZEROCOPY_RUN)], main.ZEROCOPY_RUN)
         self.assertTrue(os.path.samefile(main.ZEROCOPY_SCRIPT, ROOT / "zerocopy.py"))
-        for flag, value in (("--output", "/x/video.mkv"), ("--socket-fd", "5"), ("--shader-fd", "6"),
-                            ("--in-mode", "2"), ("--kbps", "24000"), ("--fps", "30"),
-                            ("--render-node", "/dev/dri/renderD129")):
-            self.assertEqual(command[command.index(flag) + 1], value)
-        self.assertNotIn("--shader-fd", main.zerocopy_cmd("/x/video.mkv", 5, None, 0, 1000, 60, "/dev/dri/renderD128"))
         command = main.zerocopy_pw_cmd("/x/video.mkv", 1920, 1080, 24000, 30, "/dev/dri/renderD129")
         self.assertEqual(command[:len(main.ZEROCOPY_RUN)], main.ZEROCOPY_RUN)
         for flag, value in (("--output", "/x/video.mkv"), ("--pipewire", "1920x1080"), ("--kbps", "24000"), ("--fps", "30"),
@@ -600,13 +727,16 @@ class Basics(unittest.TestCase):
                             ("--render-node", "/dev/dri/renderD129")):
             self.assertEqual(command[command.index(flag) + 1], value)
         self.assertFalse({"--hook", "--hdr", "--size"} & set(command))
-        for command in (main.zerocopy_cmd("/x/video.mkv", 5, 6, 0, 1000, 60, "/dev/dri/renderD128", (1152, 720)),
-                        main.zerocopy_planes_cmd("/x/video.mkv", 5, "/dev/dri/card0", 1000, 60, "/dev/dri/renderD128",
-                                                 size=(1152, 720))):
-            self.assertEqual(command[command.index("--size") + 1], "1152x720")
+        command = main.zerocopy_planes_cmd("/x/video.mkv", 5, "/dev/dri/card0", 1000, 60, "/dev/dri/renderD128",
+                                           size=(1152, 720))
+        self.assertEqual(command[command.index("--size") + 1], "1152x720")
         command = main.zerocopy_planes_cmd("/x/video.mkv", 5, "/dev/dri/card1", 24000, 30, "/dev/dri/renderD129",
                                            [("game-hdr", 7, zerocopy.IN_PQ), ("screen-hdr", 6, zerocopy.IN_GAMMA22)], True)
         self.assertEqual(command[-9:], ["--hook", "game-hdr", "7", "2", "--hook", "screen-hdr", "6", "1", "--hdr"])
+        for args in ([], ["--socket-fd", "9"], ["--planes", "/dev/null"]):  # nothing to record
+            done = subprocess.run([*main.ZEROCOPY_RUN, "--output", "/x/video.mkv", *args], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 2, args)
+            self.assertIn("--planes with --socket-fd, or --pipewire, is needed", done.stderr)
 
     def test_plugin_shaders_compile(self):
         gles = zerocopy.Gles()
@@ -616,6 +746,32 @@ class Basics(unittest.TestCase):
                 zerocopy.Converter(gles, hook, in_mode)
                 if hook:
                     zerocopy.Compositor(gles, {zerocopy.GAME_HDR: (hook, in_mode)})
+
+    def test_what_is_asked_of_the_view(self):
+        """All of the screen before a recording begins, and until after its end; one that is
+        refused leaves it as it was."""
+        class Replay:
+            def asked(self, command):
+                done.append((command, view.recorded))
+                if command.get("record") == "refused":
+                    raise ValueError("a recording is being made")
+        done, asked, told = [], os.pipe(), io.StringIO()
+        view, whole = zerocopy.View("game"), []
+        with unittest.mock.patch.object(zerocopy, "open", lambda *_, **__: open(asked[0], "rb", buffering=0), create=True), \
+                unittest.mock.patch.object(view.whole, "wait", lambda seconds: whole.append(view.recorded)), contextlib.redirect_stderr(told):
+            zerocopy.listen(None, Replay(), view)
+            lines = ({"view": "hold"}, {"record": "refused"}, {"save": "a"}, {"record": "b"}, {"view": "game"}, {"record": "refused"},
+                     {"save": "c"}, {"record": None}, {"view": "menu"}, {"view": "all"}, {"record": "d"})
+            with open(asked[1], "wb", buffering=0) as pipe:
+                for line in lines:
+                    pipe.write(json.dumps(line).encode() + b"\n")
+            for thread in threading.enumerate():
+                if thread.name == "commands":
+                    thread.join(5)
+        self.assertEqual(done, [({"record": "refused"}, True), ({"save": "a"}, False), ({"record": "b"}, True), ({"record": "refused"}, True),
+                                ({"save": "c"}, True), ({"record": None}, True), ({"record": "d"}, True)])
+        self.assertEqual((view.asked[0], view.recorded, whole), ("all", True, [True] * 3))  # not where it is all shown already
+        self.assertEqual(told.getvalue().count("not done"), 3)
 
 
 class Capture(unittest.TestCase):
@@ -630,38 +786,38 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.screen.planes, 3)
 
     def test_texture_cache_keeps_the_latest(self):
-        """Framebuffers seen again keep their texture; past TEXTURES new ones, the
-        least recently drawn is deleted (gamescope making new buffers)."""
-        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        order = [7, 8, 9] * 3 + list(range(20, 20 + zerocopy.TEXTURES)) + [9]
-        served = iter(order)
-        server = threading.Thread(target=main.serve_screen,
-                                  args=(theirs, lambda: reply_for(self.screen, fb_id=next(served))), daemon=True)
-        server.start()
-        screen = zerocopy.Screen(self.gles, ours)
+        """Framebuffers seen again keep their texture; past PLANE_TEXTURES new ones, the
+        least recently asked for is deleted (gamescope making new buffers)."""
+        planes = zerocopy.Planes(self.gles, None, FakeScreen({}, {}))
         deleted, made = [], []
         delete, make = self.gles.delete_texture, self.gles.texture
         self.gles.delete_texture = lambda texture: (deleted.append(texture), delete(texture))
         self.gles.texture = lambda image: made.append(make(image)) or made[-1]
+
+        def ask(fb_id):
+            (_, *buffer), fds = reply_for(self.screen, fb_id)
+            try:
+                return planes.texture(fb_id, buffer, fds)
+            finally:
+                for fd in fds:
+                    os.close(fd)
         try:
-            first = [screen.grab() for _ in range(9)]
+            first = [ask(fb_id) for fb_id in [7, 8, 9] * 3]
             self.assertEqual(first[:3], first[3:6])  # 7, 8, 9 again: the same textures
             self.assertEqual((len(made), deleted), (3, []))
-            for _ in range(zerocopy.TEXTURES):
-                screen.grab()
-            self.assertEqual(len(screen.textures), zerocopy.TEXTURES)
-            # 7, 8 and 9 were drawn longest ago: those went first, in that order.
+            for n in range(zerocopy.PLANE_TEXTURES):
+                ask(20 + n)
+            self.assertEqual(len(planes.textures), zerocopy.PLANE_TEXTURES)
+            # 7, 8 and 9 were asked for longest ago: those went first, in that order.
             self.assertEqual(deleted, first[:3])
-            screen.grab()  # 9 comes back: made again (GL may give it a freed name)
-            self.assertEqual(len(made), 3 + zerocopy.TEXTURES + 1)
-            self.assertEqual(len(screen.textures), zerocopy.TEXTURES)
+            ask(9)  # comes back: made again (GL may give it a freed name)
+            self.assertEqual(len(made), 3 + zerocopy.PLANE_TEXTURES + 1)
+            self.assertEqual(len(planes.textures), zerocopy.PLANE_TEXTURES)
         finally:
             del self.gles.delete_texture, self.gles.texture
-            ours.close()
-            server.join(5)
 
     def test_records_at_a_steady_rate_and_says_when(self):
-        code, h264, errors = record(lambda n: reply_for(self.screen, fb_id=7 + n // 2 % 3), frames=30)
+        code, h264, errors = record(self.screen, frames=30)
         self.assertEqual(code, 0, errors)
         lines = errors.splitlines()
         starts = [main.INPUT_START_RE.search(line) for line in lines if main.INFO_LINE_RE.search(line)]
@@ -678,48 +834,66 @@ class Capture(unittest.TestCase):
         self.assertIn("color_primaries=bt709", probe)
         self.assertIn(f"nb_read_frames={counts[-1]}", probe)
 
-    def test_hdr_colors_match_the_plugins_path(self):
-        swap = rgb10_swapped()
-        peak, white = 1000, main.hdr_white_nits(1000, 300)
-        gamut = main.panel_gamut_matrix(((0.6797, 0.3193), (0.2373, 0.7227), (0.1377, 0.0498)), (0.3125, 0.3291))
-        cases = [
-            ("deck", zerocopy.IN_GAMMA22, False, main.deck_shader(peak, white, panel_nits=1000),
-             main.deck_shader(peak, white, swap_rb=swap, panel_nits=1000)),
-            ("deck", zerocopy.IN_NONE, True, main.deck_shader(peak, white, panel_nits=1000, gamut=gamut),
-             main.deck_shader(peak, white, swap_rb=swap, panel_nits=1000, gamut=gamut)),
-            ("external", zerocopy.IN_PQ, False, main.pq_shader(white, peak_nits=peak),
-             main.pq_shader(white, peak_nits=peak, swap_rb=swap)),
-        ]
-        for hdr, in_mode, wide, ours, theirs in cases:
-            with self.subTest(hdr=hdr, wide=wide):
-                code, h264, errors = record(lambda n: reply_for(self.screen), shader=ours, in_mode=in_mode, frames=12)
-                self.assertEqual(code, 0, errors)
-                got, want = decoded_rgb(h264), plugin_path_rgb(hdr, theirs, wide)
-                for bar, (a, b) in enumerate(zip(bar_colors(got), bar_colors(want))):
-                    self.assertLessEqual(max(abs(x - y) for x, y in zip(a, b)), 6, f"bar {bar}: {a} vs {b}")
-                ramp = [abs(x - y) for x, y in zip(got[len(got) * 5 // 8:], want[len(want) * 5 // 8:])]
-                self.assertLess(sum(ramp) / len(ramp), 2.0)
+    def test_where_the_highlights_roll_off(self):
+        """Grays through both shaders against BT.2390's curve worked out here: as it always was,
+        and with the highlights kept, from 203 nits up as far as its knee offset may go."""
+        levels = [40 * n for n in range(2, 26)] + [1200, 1600, 2000]
 
-    def test_a_smaller_video_of_the_composited_screen(self):
-        _, whole, _ = record(lambda n: reply_for(self.screen), frames=12)
-        code, h264, stderr = record(lambda n: reply_for(self.screen), frames=12, size=(1152, 720))
-        self.assertEqual(code, 0, stderr)
-        large, small = decoded_rgb(whole, 5), decoded_rgb(h264, 5)
-        self.assertEqual(len(small), 1152 * 720 * 3)
-        for x, y in ((int((bar + 0.5) * WIDTH / BARS), 100) for bar in range(BARS)):
-            a, b = large[(y * WIDTH + x) * 3:][:3], small[(y * 9 // 10 * 1152 + x * 9 // 10) * 3:][:3]
-            self.assertLessEqual(max(abs(p - q) for p, q in zip(a, b)), 6, (x, y, tuple(a), tuple(b)))
+        def grays(shader, codes):
+            return [color[1] for color in converted(shader, [(code / 1023,) * 3 for code in codes])]
 
-    def test_format_change_ends_the_capture(self):
-        code, _, errors = record(lambda n: reply_for(self.screen, modifier=0 if n > 5 else None), frames=30)
-        self.assertEqual(code, 1)
-        self.assertIn("format changed", errors)
+        for peak, paper, kept in ((1000, 203, False), (1000, 300, False), (400, 300, True), (500, 300, True), (600, 300, True), (1000, 300, True), (2000, 300, True)):
+            white, knee = main.hdr_white_nits(peak, paper), main.KEPT_HIGHLIGHTS_KNEE if kept else None
+            shown = [nits for nits in levels if nits <= peak]
+            # The panel's shader reads gamma 2.2 of its peak, and is given the same codes.
+            for shader, codes, nits_of in (
+                    (main.pq_shader(white, peak_nits=peak, knee_nits=knee), [round(1023 * pq(nits)) for nits in shown],
+                     lambda code: light(code / 1023)),
+                    (main.deck_shader(peak, white, panel_nits=peak, knee_nits=knee),
+                     [round(1023 * (nits / peak) ** (1 / 2.2)) for nits in shown], lambda code: peak * (code / 1023) ** 2.2)):
+                with self.subTest(peak=peak, paper=paper, kept=kept, panel="panel_nits" in shader):
+                    got = grays(shader, codes)
+                    for nits, code, value in zip(shown, codes, got):
+                        wanted = 255 * min(rolled_off(nits_of(code), peak, white, kept) / white, 1) ** (1 / 2.2)
+                        self.assertLessEqual(abs(value - wanted), 0.75, f"{nits} nits")
+                    self.assertEqual(got, sorted(got))
+        # What it is for, and what it leaves alone.
+        codes = [round(1023 * pq(nits)) for nits in (100, 203, 600, 1000)]
+        now, kept = (grays(main.pq_shader(450, peak_nits=1000, knee_nits=knee), codes) for knee in (None, main.KEPT_HIGHLIGHTS_KNEE))
+        self.assertEqual(now[:2], kept[:2])
+        self.assertGreater(kept[3] - kept[2], now[3] - now[2] + 4)
 
-    def test_no_framebuffer_ends_the_capture(self):
-        code, _, errors = record(lambda n: reply_for(self.screen) if n < 3 else None, frames=200)
-        self.assertEqual(code, 1)
-        self.assertIn("no framebuffer", errors)
+    def test_a_screenshots_colors_are_the_recordings(self):
+        """An HDR10 picture converted by itself (--picture), and as the game's in a video."""
+        shader = main.pq_shader(main.hdr_white_nits(1000, 300), peak_nits=1000)
+        code, video, errors = record(self.screen, shader=shader, frames=12)
+        self.assertEqual(code, 0, errors)
+        with tempfile.TemporaryDirectory() as folder:
+            picture, converted = os.path.join(folder, "in.avif"), os.path.join(folder, "out.png")
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "x2rgb10le", "-video_size", f"{WIDTH}x{HEIGHT}",
+                            "-i", "-", "-vf", "format=gbrp10le", "-c:v", "libaom-av1", "-aom-params", "lossless=1", "-cpu-used", "8",
+                            "-still-picture", "1", picture], input=struct.pack(f"<{WIDTH * HEIGHT}I", *words()), check=True)
 
+            def convert(size, text=shader):
+                fd = main.shader_memfd(text)
+                try:
+                    return subprocess.run([*main.ZEROCOPY_RUN, "--picture", picture, size, converted, "--shader-fd", str(fd)],
+                                          pass_fds=(fd,), capture_output=True, text=True)
+                finally:
+                    os.close(fd)
+            for size, text, why in (("640x400", shader, "is not 640x400"), (f"{WIDTH}x{HEIGHT}", "nonsense", "shader")):
+                done = convert(size, text)
+                self.assertEqual((done.returncode, os.path.exists(converted)), (1, False))
+                self.assertIn(why, done.stderr)
+            done = convert(f"{WIDTH}x{HEIGHT}")
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            rgb = subprocess.run(["ffmpeg", "-v", "error", "-i", converted, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                                 capture_output=True, check=True).stdout
+        self.assertEqual(len(rgb), WIDTH * HEIGHT * 3)
+        for bar, (a, b) in enumerate(zip(bar_colors(rgb), bar_colors(decoded_rgb(video)))):
+            self.assertLessEqual(max(abs(x - y) for x, y in zip(a, b)), 4, f"bar {bar}: {a} vs {b}")
+        # The ramp below, on its side of the picture: neither upside down nor mirrored.
+        self.assertLess(rgb[(HEIGHT - 10) * WIDTH * 3 + 30], rgb[(HEIGHT - 10) * WIDTH * 3 + (WIDTH - 10) * 3])
 
 
 def probe(path, entries, *extra):
@@ -838,8 +1012,7 @@ class Matroska(unittest.TestCase):
         """Killed, zerocopy.py leaves a file that plays up to the last closed cluster
         (a second at most), as the ffmpeg that wrote it did."""
         screen = ScreenBuffer(self.gles)
-        code, video, errors = record(lambda n: reply_for(screen, fb_id=7 + n // 2 % 3), frames=150,
-                                     sig=signal.SIGKILL)
+        code, video, errors = record(screen, frames=150, sig=signal.SIGKILL)
         self.assertEqual(code, -signal.SIGKILL, errors)
         with tempfile.NamedTemporaryFile(suffix=".mkv") as handle:
             handle.write(video)
@@ -912,6 +1085,31 @@ class Matroska(unittest.TestCase):
             with self.subTest(name), unittest.mock.patch.object(zerocopy, name, offset):
                 self.assertEqual(zerocopy.check(), "FFmpeg's " + reason)
                 self.assertEqual(main.log_reason(f"zerocopy: FFmpeg's {reason}")["code"], "ffmpeg")
+
+
+class Over(unittest.TestCase):
+    def test_it_is_told_before_the_file_is_closed(self):
+        """That nothing more is recorded: closing it takes a slow card long. Then why, by main()."""
+        encoder = unittest.mock.Mock(frames_sent=5, close=lambda: zerocopy.say("closed"))
+        ways = (("record_pictures", lambda: zerocopy.record_stream(None, None, unittest.mock.Mock(pipewire=(8, 8)), [])),
+                ("record_planes", lambda: zerocopy.run_planes(unittest.mock.Mock(hook=[]))))
+        made = {name: unittest.mock.Mock() for name in ("Converter", "Display", "Gles", "Compositor", "stop_signals")}
+        planes = unittest.mock.Mock(return_value=unittest.mock.Mock(frame=(8, 8)))
+        for name, run in ways:
+            for error in (RuntimeError("writing the video: File too large"), OSError("gone"), None):
+                with self.subTest(name, error=error), contextlib.redirect_stderr(io.StringIO()) as told, unittest.mock.patch.multiple(
+                        zerocopy, Encoder=lambda *_: encoder, Planes=planes, socket=unittest.mock.Mock(), **made,
+                        **{name: unittest.mock.Mock(side_effect=error)}):
+                    if error:
+                        self.assertRaises(type(error), run)
+                    else:
+                        run()
+                    said = told.getvalue().splitlines()
+                    self.assertEqual(said[:2] if error else said[:1], ["progress=end", "closed"] if error else ["closed"])
+
+    def test_a_plugin_that_is_gone_does_not_keep_the_file_open(self):
+        with unittest.mock.patch.object(zerocopy, "say", side_effect=BrokenPipeError):
+            zerocopy.say_over()
 
 
 class Tee:
@@ -1585,6 +1783,39 @@ class InstantReplay(unittest.TestCase):
                 self.assertEqual(decode_errors(os.path.join(clip, "video.mkv")), "")
                 on.end()
 
+    def test_a_recordings_end_is_told_before_its_files_are_closed(self):
+        """Of one that ends by itself, met something or the video is over; one that is asked to end needs none."""
+        real = zerocopy.Muxer.close
+
+        def close(muxer):
+            if b"/rec-" in muxer.url:
+                zerocopy.say("closing")
+            real(muxer)
+        for how, first in (("full", "ending"), ("over", "ending"), ("asked", "closing")):
+            with self.subTest(how), contextlib.redirect_stderr(io.StringIO()) as told, unittest.mock.patch.object(zerocopy.Muxer, "close", close):
+                on = self.stage()
+                on.play(1)
+                folder = os.path.join(self.folder, "rec-" + how)
+                os.mkdir(folder)
+                if how == "full":
+                    os.symlink("/dev/full", os.path.join(folder, "video.mkv"))
+                on.replay.record(folder)
+                on.play(2)
+                if how == "asked":
+                    on.replay.record(None)
+                if how == "over":
+                    on.end()
+                else:
+                    on.play(4)
+                self.until_told(told, "zerocopy: recorded ")
+                said = [line for line in told.getvalue().splitlines() if line == "closing" or " ending " in line]
+                self.assertIn(first, said[0])
+                self.assertEqual(sum(" ending " in line for line in said), how != "asked", said)
+                if how != "asked":
+                    self.assertEqual(json.loads(said[0].split(" ending ")[1]), {"folder": folder})
+                if how != "over":
+                    on.end()
+
     def test_a_recording_goes_on_where_the_replays_drive_is_full(self):
         """What the replay kept goes, for its room, and it ends once the recording has."""
         on = self.stage()
@@ -1721,6 +1952,63 @@ class InstantReplay(unittest.TestCase):
                 return child
         self.fail("it did not start")
 
+    def test_the_last_seconds_alone_are_saved_and_nothing_goes(self):
+        """The groups that has, up to the last frame given; what is kept stays for others."""
+        replay = self.replay(seconds=60)
+        track = self.bare_track(replay)
+        self.feed(track, range(650))
+        taken = []
+        with unittest.mock.patch.object(replay, "write_save", lambda save: taken.append(save) or 0), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for back in (2.7, 2.9, 100, 0.1):  # 650 - 480 is 2.83 s
+                replay.save(os.path.join(self.folder, "clip"), back)
+            limit = time.monotonic() + 5
+            while len(taken) < 4 and time.monotonic() < limit:
+                time.sleep(0.01)
+        self.assertEqual([[group.first for group in save.groups] for save in taken],
+                         [[480, 600], [360, 480, 600], [0, 120, 240, 360, 480, 600], [600]])
+        self.assertEqual({save.end for save in taken}, {650})
+        self.assertFalse(track.key_wanted)
+        self.feed(track, range(650, 700))
+        self.assertEqual((len(replay.groups), replay.size), (6, 700 * 1000))
+        self.assertIn("nothing is kept yet", self.saved(self.replay(), os.path.join(self.folder, "none")))
+        taken[0].hold(replay.groups)
+        self.assertEqual([group.first for group in taken[0].groups], [480, 600])  # none from before it
+
+    def test_a_save_of_the_last_seconds_is_in_the_one_after_it(self):
+        """Asked for on stdin: its picture and sound, packet for packet."""
+        child = self.child(30)
+        folders = {name: os.path.join(self.folder, name) for name in ("last", "all")}
+        packets, starts = {}, {}
+        for name, wait in (("last", 7), ("all", 1)):
+            os.mkdir(folders[name])
+            time.sleep(wait)
+            asked = time.time()
+            child.stdin.write(json.dumps({"save": folders[name], **({"back": 2} if name == "last" else {})}) + "\n")
+            for line in child.stderr:
+                self.assertNotIn("not ", line)
+                if "saved" in line:
+                    break
+            starts[name] = main.read_starts(folders[name])
+            for file in ("video.mkv", "audio.mka"):
+                path = os.path.join(folders[name], file)
+                self.assertEqual(decode_errors(path), "")
+                packets[name, file] = [line.strip(",").split(",") for line in probe(
+                    path, "packet=pts_time,data_hash", "-show_data_hash", "md5")]
+            if name == "last":
+                began, ended = starts[name]["video"], starts[name]["video"] + len(packets[name, "video.mkv"]) / 60
+                self.assertAlmostEqual(ended, asked, delta=0.1)
+                self.assertTrue(asked - 4.1 < began <= asked - 1.9, asked - began)
+        for track, file in (("video", "video.mkv"), ("audio", "audio.mka")):
+            last, every = ([line[-1] for line in packets[name, file]] for name in ("last", "all"))
+            # Where it begins there by the times: the picture and the silence come again.
+            due = starts["last"][track] + float(packets["last", file][0][0]) - starts["all"][track]
+            times = [float(line[0]) for line in packets["all", file]]
+            index = min(range(len(times)), key=lambda n: abs(times[n] - due))
+            self.assertAlmostEqual(times[index], due, delta=0.0015)
+            self.assertGreater(index, 0)
+            self.assertEqual(every[index:index + len(last)], last, file)
+
     def test_saves_are_asked_for_on_stdin(self):
         child = self.child(2)
         folders = [os.path.join(self.folder, name) for name in ("one", "two")]
@@ -1851,25 +2139,110 @@ def stream_picture(width=WIDTH, height=HEIGHT, colors=STREAM_COLORS):
 class FakeStream:
     """zerocopy.Stream, with pictures at the times (seconds from the first pull) given:
     [(time, (texture, size))]. Like gamescope, it sends nothing in between; past
-    its last one with ends set, the stream has ended."""
+    its last one with ends set, the stream has ended. With views, {app: picture}, it
+    sends that of the one asked for in place of each, and one at once as that changes."""
 
-    def __init__(self, pictures, ends=False):
+    def __init__(self, pictures, ends=False, views=None, app=0, shared=False):
         self.pictures, self.ends, self.begun = list(pictures), ends, None
+        self.views, self.asked, self.shared, self.at_once = views, app, shared, None
+        self.focused = []
+
+    def focus(self, app):
+        self.focused.append(app)
+        if not self.shared:
+            self.asked, self.at_once = app, time.monotonic() + 0.02 if self.views else None
 
     def pull(self, timeout):
         now = time.monotonic()
         self.begun = self.begun or now
+        while self.at_once and self.pictures and self.begun + self.pictures[0][0] < self.at_once:
+            self.pictures.pop(0)  # of what was shown before
         if not self.pictures and self.ends:
             raise RuntimeError("the PipeWire stream ended")
         due = self.begun + self.pictures[0][0] if self.pictures else now + 60
+        if self.at_once and self.at_once <= max(due, now) and self.at_once <= now + timeout:
+            time.sleep(max(self.at_once - now, 0))
+            self.at_once = None
+            return self.views[self.asked]
         if due > now + timeout:
             time.sleep(max(timeout, 0))
             return None
         time.sleep(max(due - now, 0))
-        return self.pictures.pop(0)[1]
+        picture = self.pictures.pop(0)[1]
+        return self.views[self.asked] if self.views else picture
 
     def close(self):
         pass
+
+
+class FakePipeWire:
+    """What zerocopy.Stream calls of libpipewire, without its thread: the test tells the format
+    and hands over the frames, as that thread would."""
+    refuses = False
+
+    def __init__(self):
+        self.lock, self.calls, self.formats, self.queued, self.waiting = threading.RLock(), [], [], [], []
+        self.buffers, self.pitch, self.file = {}, 5120, tempfile.TemporaryFile()
+        self.file.truncate(5120 * 800)
+
+    def close(self):
+        self.file.close()
+
+    def __getattr__(self, name):
+        if not name.startswith("pw_"):
+            raise AttributeError(name)
+        return lambda *_: self.calls.append(name) or (-1 if self.refuses and name == "pw_stream_connect" else 1)
+
+    def pw_thread_loop_lock(self, _):
+        self.lock.acquire()
+
+    def pw_thread_loop_unlock(self, _):
+        self.lock.release()
+
+    @property
+    def asked(self):
+        return struct.unpack("=q", self.formats[-1][0x70001])[0]
+
+    def note(self, pods, count):
+        for address in pods[:count]:
+            told = zerocopy.pod_properties(address)
+            if 0x70001 in told:
+                self.formats.append(told)
+
+    def pw_stream_connect(self, _stream, _direction, _target, _flags, pods, count):
+        self.note(pods, count)
+        return -1 if self.refuses else 0
+
+    def pw_stream_update_params(self, _stream, pods, count):
+        self.note(pods, count)
+        return 0
+
+    def pw_stream_dequeue_buffer(self, _):
+        return self.waiting.pop(0) if self.waiting else None
+
+    def pw_stream_queue_buffer(self, _, buffer):
+        self.queued.append(buffer)
+        return 0
+
+    def tell(self, stream, size, app, form=8, linear=True):
+        """form: BGRx as SPA numbers it, unless another's. linear: with a modifier, as for DMA-BUFs."""
+        self.file.truncate(max(5120 * 800, size[0] * 4 * size[1] if size[0] == 1920 and size[1] == 1200 else 0))
+        told = zerocopy.pod_object(0x40003, 4, (0x20001, 0, zerocopy.pod(3, struct.pack("=I", form))), *[(0x20002, 0, zerocopy.pod(5, bytes(8)))] * linear, (0x20003, 0, zerocopy.pod(10, struct.pack("=II", *size))), (0x70001, 0, zerocopy.pod(5, struct.pack("=q", app))))
+        kept = C.create_string_buffer(told, len(told))
+        with self.lock:
+            stream.events.param_changed(None, 4, C.addressof(kept))
+
+    def frame(self, stream, flags=0):
+        chunk = zerocopy.PwChunk(0, 0, self.pitch, flags)
+        data = zerocopy.PwData(type=3, fd=self.file.fileno(), chunk=C.pointer(chunk))
+        inner = zerocopy.SpaBuffer(0, 1, None, C.pointer(data))
+        buffer = zerocopy.PwBuffer(C.pointer(inner))
+        address = C.addressof(buffer)
+        self.buffers[address] = buffer, inner, data, chunk
+        with self.lock:
+            self.waiting.append(address)
+            stream.events.process(None)
+        return address
 
 
 class FakeShot:
@@ -1893,9 +2266,10 @@ class FakeShot:
 def fake_pipewire_main():
     """zerocopy.py --pipewire in a process of its own, gamescope's stream being a test
     picture at 60 a second (Recording)."""
-    def stream(gles):
+    def stream(gles, app=0):
+        print("[warning] the stream is asked for", app, file=sys.stderr, flush=True)
         texture = rgb_texture(gles, WIDTH, HEIGHT, stream_picture())
-        return FakeStream([(n / 60, (texture, (WIDTH, HEIGHT))) for n in range(6000)])
+        return FakeStream([(n / 60, (texture, (WIDTH, HEIGHT))) for n in range(6000)], app=app)
     zerocopy.Stream = stream
     zerocopy.main()
 
@@ -1971,8 +2345,8 @@ class PipeWire(unittest.TestCase):
         cls.gles = zerocopy.Gles()
         cls.picture = rgb_texture(cls.gles, WIDTH, HEIGHT, stream_picture()), (WIDTH, HEIGHT)
 
-    def capture(self, stream, seconds=0.6, shot=None, size=(WIDTH, HEIGHT)):
-        """(Matroska, what it printed)"""
+    def capture(self, stream, seconds=0.6, shot=None, size=(WIDTH, HEIGHT), view=None):
+        """(Matroska, what it printed). shot: a stand-in for zerocopy's own, or False for that itself."""
         stop, shots = [], []
 
         def screenshot():
@@ -1987,7 +2361,9 @@ class PipeWire(unittest.TestCase):
             stderr, sys.stderr = sys.stderr, os.fdopen(write_err, "w")
             timer.start()
             try:
-                zerocopy.record_stream(self.gles, stream, args, stop, screenshot)
+                encoder = zerocopy.Encoder
+                with unittest.mock.patch.object(zerocopy, "Encoder", lambda *args: self.__dict__.setdefault("encoders", []).append(encoder(*args)) or self.encoders[-1]):
+                    zerocopy.record_stream(self.gles, stream, args, stop, None if shot is False else screenshot, *([view] if view else []))
             finally:
                 sys.stderr.close()
                 sys.stderr = stderr
@@ -2015,33 +2391,20 @@ class PipeWire(unittest.TestCase):
 
     def test_drawing_held_up_by_the_game_keeps_the_time(self):
         """50 ms a picture, as beside a game at 20 fps: a second of it is a second of video,
-        ended at once, on both paths that draw with Converter."""
+        ended at once (of the planes: PlaneTimes)."""
         draw = zerocopy.Converter.draw
 
         def slowly(*args):
             draw(*args)
             time.sleep(0.05)
 
-        texture = self.picture[0]
-        stop, out = [], tempfile.TemporaryFile()
-        self.addCleanup(out.close)
-        screen = types.SimpleNamespace(format=(WIDTH, HEIGHT, XR30, 0), grab=lambda: texture)
-        encoder = zerocopy.Encoder(self.gles, WIDTH, HEIGHT, 60, 50000, fd_path(out))
         with unittest.mock.patch.object(zerocopy.Converter, "draw", slowly):
             begun = time.monotonic()
             h264, text = self.capture(FakeStream([(n / 20, self.picture) for n in range(60)]), seconds=1)
             self.assertLess(time.monotonic() - begun, 1.6)
-            self.assertAlmostEqual(self.frames(text), 60, delta=8)
-            timer = threading.Timer(1, stop.append, [True])
-            timer.start()
-            with contextlib.redirect_stderr(io.StringIO()):
-                zerocopy.record_screen(screen, texture, zerocopy.Converter(self.gles, "", zerocopy.IN_NONE), encoder,
-                                       types.SimpleNamespace(fps=60), stop)
-        self.assertAlmostEqual(encoder.frames_sent, 60, delta=8)
-        out.seek(0)
-        for video in (h264, out.read()):
-            for got, want in zip(bar_colors(decoded_rgb(video, 40)), STREAM_COLORS):
-                self.assertLessEqual(max(abs(a - b) for a, b in zip(got, want)), 4, f"{got} vs {want}")
+        self.assertAlmostEqual(self.frames(text), 60, delta=8)
+        for got, want in zip(bar_colors(decoded_rgb(h264, 40)), STREAM_COLORS):
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(got, want)), 4, f"{got} vs {want}")
 
     def test_a_still_screen_starts_with_a_screenshot(self):
         shot = FakeShot(self.picture)
@@ -2087,31 +2450,271 @@ class PipeWire(unittest.TestCase):
         self.assertFalse(zerocopy.buffer_fits(7680 * 1080, 1280, 800, 0, 7680))
         self.assertFalse(zerocopy.buffer_fits(5120 * 720, 1280, 800, 0, 5120))
 
+    def stream(self, app=0, given=None):
+        """zerocopy.Stream on a stand-in of libpipewire (FakePipeWire), showing given."""
+        pipewire = FakePipeWire()
+        self.addCleanup(pipewire.close)
+        gles = types.SimpleNamespace(image=lambda fds, code, width, height, *_: (width, height), texture=lambda image: image,
+                                     destroy_image=lambda *_: None, delete_texture=lambda texture: None, display=None)
+        with unittest.mock.patch.object(zerocopy, "libpipewire", lambda: pipewire):
+            made = zerocopy.Stream(gles, app)
+        made.told = lambda size=(1280, 800), app=None: pipewire.tell(made, size, pipewire.asked if app is None else app)
+        made.frame = lambda flags=0: pipewire.frame(made, flags)
+        made.told((1280, 800), given)
+        return made
+
+    def test_what_the_stream_is_asked_for(self):
+        def properties(pod):
+            kept = C.create_string_buffer(pod, len(pod))
+            return zerocopy.pod_properties(C.addressof(kept))
+        asked = zerocopy.stream_format(1091500)
+        self.assertEqual(len(asked) % 8, 0)
+        told = properties(asked)
+        self.assertEqual({key: int.from_bytes(value, "little") for key, value in told.items()},
+                         {1: 2, 2: 1, 0x20001: 8, 0x20002: 0, 0x70001: 1091500})
+        self.assertEqual(struct.unpack("=i", properties(zerocopy.stream_buffers())[6]), (8,))
+        # As gamescope answers: a choice with one value, and two of them for a range.
+        choice = zerocopy.pod(19, struct.pack("=IIII", 0, 0, 8, 5) + struct.pack("=q", 769))
+        ranged = zerocopy.pod(19, struct.pack("=IIII", 1, 0, 8, 10) + struct.pack("=IIIIII", 1280, 800, 1, 1, 4096, 4096))
+        told = properties(zerocopy.pod_object(0x40003, 4, (0x70001, 0, choice), (0x20003, 0, ranged), (1, 0, zerocopy.pod(3, bytes(4)))))
+        self.assertEqual((struct.unpack("=q", told[0x70001]), struct.unpack("=II", told[0x20003]), told[1]), ((769,), (1280, 800), bytes(4)))
+
+    def test_the_streams_buffers_go_back(self):
+        """All but the one that is drawn from, and a newer one that waits."""
+        stream = self.stream()
+        pipewire = stream.pw
+        self.assertIsNone(stream.pull(0))
+        first, second = stream.frame(), stream.frame()
+        self.assertEqual(pipewire.queued, [first])
+        self.assertEqual(stream.pull(0), ((1280, 800), (1280, 800)))
+        third, broken = stream.frame(), stream.frame(flags=1)
+        self.assertEqual(pipewire.queued, [first, broken])
+        stream.pull(0)
+        self.assertEqual(pipewire.queued, [first, broken, second])
+        # The screen changes size: gamescope takes them all back.
+        fourth = stream.frame()
+        for buffer in (third, fourth):
+            stream.events.remove_buffer(None, buffer)
+        self.assertIsNone(stream.pull(0))
+        self.assertEqual(pipewire.queued, [first, broken, second])
+        stream.told((1920, 1200))
+        pipewire.pitch = 7680
+        stream.frame()
+        self.assertEqual(stream.pull(0)[1], (1920, 1200))
+        self.assertEqual(pipewire.queued, [first, broken, second])
+        stream.close()
+        self.assertEqual(pipewire.calls[-3:], ["pw_stream_destroy", "pw_thread_loop_stop", "pw_thread_loop_destroy"])
+
+    def test_another_app_of_the_stream(self):
+        """Nothing of the one before is pulled once another is asked for."""
+        stream = self.stream(1091500)
+        pipewire = stream.pw
+        self.assertEqual((pipewire.asked, stream.app, stream.shared), (1091500, 1091500, False))
+        before = stream.frame()
+        stream.focus(0)
+        self.assertEqual((pipewire.asked, pipewire.queued), (0, [before]))
+        stream.told(app=1091500)  # on its way already, as the frame
+        late = stream.frame()
+        self.assertEqual(pipewire.queued, [before, late])
+        self.assertIsNone(stream.pull(0))
+        stream.told()
+        stream.frame()
+        self.assertIsNotNone(stream.pull(0))
+        asked = len(pipewire.formats)
+        stream.focus(0)
+        self.assertEqual((len(pipewire.formats), stream.shared), (asked, False))
+        # Another has changed it since, which is told with the next change of the screen's size only.
+        with contextlib.redirect_stderr(io.StringIO()):
+            stream.told(app=1091500)
+        stream.frame()
+        self.assertTrue(stream.shared)
+        self.assertIsNotNone(stream.pull(0))
+
+    def test_apps_asked_for_one_right_after_another(self):
+        """Each is told of, one after another: none of them is another's doing."""
+        stream = self.stream(1091500)
+        for app in (0, 42, 0, 7):
+            stream.focus(app)
+        for app in (0, 42, 0):
+            stream.told(app=app)
+            stream.frame()
+            self.assertEqual((stream.shared, stream.pull(0)), (False, None), app)
+        stream.told()
+        stream.frame()
+        self.assertEqual((stream.app, stream.shared), (7, False))
+        self.assertIsNotNone(stream.pull(0))
+        # All told: one of them now is another's.
+        with contextlib.redirect_stderr(io.StringIO()):
+            stream.told(app=42)
+        self.assertTrue(stream.shared)
+
+    def test_a_stream_of_anothers_is_left_as_it_is(self):
+        """Steam's own recording was there first: what it asked for is what is sent."""
+        told = io.StringIO()
+        with contextlib.redirect_stderr(told):
+            stream = self.stream(0, given=769)
+        self.assertIn("shows app 769 for it", told.getvalue())
+        stream.frame()
+        self.assertIsNotNone(stream.pull(0))
+        asked = len(stream.pw.formats)
+        stream.focus(1091500)
+        self.assertEqual((stream.shared, len(stream.pw.formats)), (True, asked))
+        stream.frame()
+        self.assertIsNotNone(stream.pull(0))
+
+    def test_a_stream_in_anothers_format_is_an_error_at_once(self):
+        """Steam's own recording was there first, in NV12 and not in DMA-BUFs: frames of it cannot
+        be read, or none come, and a recording would stand still."""
+        for form, linear in ((23, False), (23, True), (8, False)):
+            stream = self.stream(1091500)
+            asked = stream.pw.calls[:], len(stream.pw.formats)
+            timer = threading.Timer(0.1, stream.pw.tell, (stream, (1280, 800), 1091500, form, linear))  # while it is waited for
+            timer.start()
+            self.addCleanup(timer.join)
+            began = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "^the PipeWire stream is in another's format$"):
+                stream.pull(5)
+            self.assertLess(time.monotonic() - began, 1)
+            self.assertEqual((stream.pw.calls, len(stream.pw.formats)), asked)
+        self.assertEqual(main.STREAM_TAKEN_ERROR, "the PipeWire stream is in another's format")
+
+    def test_what_ends_the_stream(self):
+        for states, error in ((((0, 1, None), (1, 2, None), (2, 3, None), (3, 2, None), (2, 0, None)), "the PipeWire stream ended"),
+                              (((3, -1, b"no more buffers"), (-1, 0, None)), "PipeWire: no more buffers")):
+            stream = self.stream()
+            timer = threading.Timer(0.1, lambda: [stream.events.state_changed(None, *state) for state in states])
+            timer.start()
+            with self.subTest(error), self.assertRaisesRegex(RuntimeError, error):
+                stream.pull(5)
+            timer.join()
+        with unittest.mock.patch.object(FakePipeWire, "refuses", True), self.assertRaisesRegex(RuntimeError, "cannot be connected to"):
+            self.stream()
+        with unittest.mock.patch.object(zerocopy.C, "CDLL", side_effect=OSError("cannot open shared object file")), \
+                self.assertRaisesRegex(RuntimeError, "no libpipewire: cannot open"):
+            zerocopy.libpipewire()
+
+    def views(self, *apps):
+        """{app: a picture of one color}, and the colors."""
+        colors = dict(zip(apps, ((250, 250, 0), (200, 30, 30), (30, 60, 200))))
+        return {app: (rgb_texture(self.gles, WIDTH, HEIGHT, bytes((*color, 255)) * (WIDTH * HEIGHT)), (WIDTH, HEIGHT)) for app, color in colors.items()}, colors
+
+    def shown(self, video, colors):
+        """The app in each frame of the video."""
+        rgb = subprocess.run(["ffmpeg", "-v", "error", "-i", "-", "-vf", "crop=8:8:640:400,scale=1:1:flags=area,format=rgb24", "-f", "rawvideo", "-"],
+                             input=video, capture_output=True, check=True).stdout
+        return [min(colors, key=lambda app: sum(abs(a - b) for a, b in zip(colors[app], rgb[i:i + 3]))) for i in range(0, len(rgb), 3)]
+
+    def test_the_game_alone(self):
+        """The stream is asked for each view, and its last picture stays until the first of it."""
+        views, colors = self.views(0, 7, 42)
+        for name, pictures in (("a game at 60", [(n / 60, None) for n in range(200)]), ("a still one", [(0, None)])):
+            stream, view = FakeStream(pictures, views=views, app=7), zerocopy.StreamView(7)
+            timers = [threading.Timer(at, view.show, [app]) for at, app in ((0.3, 42), (0.6, "all"), (0.9, 7))]
+            with self.subTest(name):
+                for timer in timers:
+                    timer.start()
+                video, _ = self.capture(stream, seconds=1.2, view=view)
+                self.assertEqual(stream.focused, [42, 0, 7])
+                runs = [(app, len(list(run))) for app, run in itertools.groupby(self.shown(video, colors))]
+                self.assertEqual([app for app, _ in runs], [7, 42, 0, 7])
+                for (_, frames), want in zip(runs, (19, 18, 18, 17)):
+                    self.assertAlmostEqual(frames, want, delta=5)
+        # Another one in front before the first frame is encoded.
+        stream = FakeStream([(0, None)], views=views, app=7)
+        video, _ = self.capture(stream, seconds=0.3, view=zerocopy.StreamView(42))
+        self.assertEqual([app for app, _ in itertools.groupby(self.shown(video, colors))][-1], 42)
+        for what in ("game", 0, -7, True, "7", None):
+            self.assertRaises(ValueError, view.show, what)
+
+    def test_the_game_alone_begins_with_the_game(self):
+        """gamescope sends nothing of a still game it has shown before, but as it is asked for
+        anew. A screenshot would be of what is in front, a menu of Steam's say."""
+        views, colors = self.views(0, 7)
+        stream = FakeStream([], views=views, app=7)
+        with unittest.mock.patch.object(zerocopy, "Screenshot", side_effect=AssertionError):
+            video, text = self.capture(stream, seconds=1.2, view=zerocopy.StreamView(7), shot=False)
+            self.assertEqual(stream.focused, [0, 7])
+            self.assertGreater(self.frames(text), 30)
+            self.assertEqual(set(self.shown(video, colors)), {7})
+            # Not even then: black until there is one.
+            stream = FakeStream([(1.4, views[7])], app=7)
+            video, _ = self.capture(stream, seconds=2, view=zerocopy.StreamView(7), shot=False)
+        colors["black"] = 0, 0, 0
+        runs = [(app, len(list(run))) for app, run in itertools.groupby(self.shown(video, colors))]
+        self.assertEqual([app for app, _ in runs], ["black", 7])
+        self.assertGreater(runs[1][1], 25)
+
+    def test_a_recording_of_the_game_alone_has_all_of_the_screen(self):
+        """From its first frame on, whether pictures wait for their frame or none comes by itself."""
+        views, colors = self.views(0, 7)
+        for name, pictures in (("a game at 90", [(n / 90, None) for n in range(300)]), ("a still one", [(0, None)])):
+            stream, view, spans = FakeStream(pictures, views=views, app=7), zerocopy.StreamView(7), []
+
+            def recordings():
+                time.sleep(0.3)
+                for n in range(7):
+                    time.sleep(0.09 + n * 0.003)
+                    asked = time.monotonic()
+                    view.record(True)
+                    took, first = time.monotonic() - asked, self.encoders[-1].frames_sent
+                    time.sleep(0.06)
+                    spans.append((first, self.encoders[-1].frames_sent, took))
+                    view.record(False)
+            with self.subTest(name):
+                thread = threading.Thread(target=recordings)
+                thread.start()
+                video, _ = self.capture(stream, seconds=2, view=view)
+                thread.join()
+                shown = self.shown(video, colors)
+                for first, last, took in spans:
+                    self.assertGreater(last, first)
+                    self.assertEqual(shown[first:last], [0] * (last - first), (first, last, shown))
+                    self.assertLess(took, 0.15)
+                self.assertTrue(all(7 in shown[last + 3:first] for (_, last, _), (first, _, _) in zip(spans, spans[1:])), shown)
+                self.assertEqual(set(shown[spans[-1][1] + 4:]), {7})
+        # Asked for with a picture that waits for its frame, which is not shown for it any more.
+        view, noted = zerocopy.StreamView(7), []
+
+        class Asking(FakeStream):
+            def pull(self, timeout):
+                picture = super().pull(timeout)
+                self.count = getattr(self, "count", 0) + bool(picture)
+                if picture and self.asked == 7 and self.count % 5 == 0:
+                    view.recorded = True
+                return picture
+
+        def is_whole():
+            noted.append(self.encoders[-1].frames_sent - 1)
+            view.recorded = False
+        view.whole.set = is_whole
+        video, _ = self.capture(Asking([(n / 90, None) for n in range(300)], views=views, app=7), seconds=1.8, view=view)
+        self.assertGreater(len(noted), 8)
+        shown = self.shown(video, colors)
+        self.assertEqual([shown[frame] for frame in noted], [0] * len(noted), (noted, shown))
+        # Where the stream is another's, a recording waits for nothing that will not come.
+        stream, view = FakeStream([(n / 60, None) for n in range(100)], views=views, app=7, shared=True), zerocopy.StreamView(7)
+        took = []
+        timer = threading.Timer(0.3, lambda: took.append((time.monotonic(), view.record(True), time.monotonic())))
+        timer.start()
+        self.capture(stream, seconds=0.8, view=view)
+        self.assertLess(took[0][2] - took[0][0], 0.15)
+
     def test_frames_told_in_another_size_are_left_out(self):
         """The first frame after the screen changed size: told 1920x1080, its buffer
         1280x800. The next good one is used; nothing but such frames is an error."""
         def stream(told):
-            made = zerocopy.Stream.__new__(zerocopy.Stream)
-            made.textures, made.held, made.misfits, frames = {}, None, 0, iter(told)
-            buffer = tempfile.TemporaryFile()
-            self.addCleanup(buffer.close)
-            buffer.truncate(5120 * 800)
+            made = self.stream()
+            frames = iter(told)
 
-            def pull(timeout):
-                time.sleep(0.01)
-                size = next(frames, None)
-                meta = size and types.SimpleNamespace(width=size[0], height=size[1], offset=[0], stride=[5120])
-                return size and types.SimpleNamespace(
-                    get_buffer=lambda: types.SimpleNamespace(meta=meta, peek_memory=lambda _: buffer))
-
-            made.sink = types.SimpleNamespace(try_pull_sample=pull)
-            made.bus = types.SimpleNamespace(pop_filtered=lambda _: None)
-            made.gst = types.SimpleNamespace(MessageType=types.SimpleNamespace(ERROR=1, EOS=2))
-            made.video = types.SimpleNamespace(buffer_get_video_meta=lambda b: b.meta)
-            made.allocators = types.SimpleNamespace(is_dmabuf_memory=lambda _: True,
-                                                    dmabuf_memory_get_fd=lambda b: b.fileno())
-            made.gles = types.SimpleNamespace(image=lambda fds, code, width, height, *_: (width, height),
-                                              texture=lambda image: image, destroy_image=lambda *_: None, display=None)
+            def come():
+                while not done.wait(0.01) and (size := next(frames, None)):
+                    made.told(size)
+                    made.frame()
+            done = threading.Event()
+            thread = threading.Thread(target=come, daemon=True)
+            self.addCleanup(thread.join)
+            self.addCleanup(done.set)
+            thread.start()
             return made
 
         old, new = (1920, 1080), (1280, 800)
@@ -2277,10 +2880,10 @@ class ScreenPlanes(unittest.TestCase):
                                           for i, color in enumerate(STREAM_COLORS)], format_=XR24)
 
     def capture(self, screen, seconds=0.5, forced=None, told=None, hooks=None, hdr=False, changed=None, size=None,
-                codec="h264", game_hdr=None):
+                codec="h264", game_hdr=None, view=None):
         """(frames recorded, Matroska)"""
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        server = threading.Thread(target=main.serve_screen, args=(theirs, None, screen.grab_planes, told, changed, game_hdr),
+        server = threading.Thread(target=main.serve_screen, args=(theirs, screen.grab_planes, told, changed, game_hdr),
                                   daemon=True)
         server.start()
         stop = []
@@ -2288,12 +2891,12 @@ class ScreenPlanes(unittest.TestCase):
         stderr, sys.stderr = sys.stderr, open(os.devnull, "w", encoding="utf-8")
         try:
             with tempfile.TemporaryFile() as out:
-                encoder = zerocopy.Encoder(self.gles, *(size or screen.size), 60, 50000, fd_path(out), codec=codec)
+                self.encoder = encoder = zerocopy.Encoder(self.gles, *(size or screen.size), 60, 50000, fd_path(out), codec=codec)
                 self.planes = zerocopy.Planes(self.gles, ours, screen, force=(forced if forced is not None else []).append,
                                               hdr=hdr, use=(compositor := zerocopy.Compositor(self.gles, hooks, codec == "hdr10")).use,
                                               frame=size)
                 timer.start()
-                zerocopy.record_planes(screen, self.planes, compositor, encoder, 60, stop)
+                zerocopy.record_planes(screen, self.planes, compositor, encoder, 60, stop, *([view] if view else []))
                 out.seek(0)
                 return encoder.frames_sent, out.read()
         finally:
@@ -2473,6 +3076,155 @@ class ScreenPlanes(unittest.TestCase):
         for index, want in ((4, (100, 0, 0)), (17, (90, 90, 90)), (32, (100, 0, 0))):
             self.assertColor(decoded_rgb(h264, index), (520, 50), want)
 
+    def flat(self, *color, size=(WIDTH, HEIGHT)):
+        return PlaneBuffer(self.gles, [(0, 0, *size, (*color, 255))], size=size)
+
+    def frames_at(self, video, *spots):
+        """Each frame's color at each of the spots."""
+        def at(x, y):
+            rgb = subprocess.run(["ffmpeg", "-v", "error", "-i", "-", "-vf", f"crop=8:8:{x}:{y},scale=1:1:flags=area,format=rgb24", "-f", "rawvideo", "-"],
+                                 input=video, capture_output=True, check=True).stdout
+            return [tuple(rgb[i:i + 3]) for i in range(0, len(rgb), 3)]
+        return list(zip(*(at(*spot) for spot in spots)))
+
+    def assertFrames(self, frames, spans):
+        """frames, one color each, are those of spans: [(color, how many, give or take)]."""
+        runs = []
+        for color in frames:
+            if runs and max(abs(a - b) for a, b in zip(color, runs[-1][0])) <= 6:
+                runs[-1][1] += 1
+            else:
+                runs.append([color, 1])
+        self.assertEqual(len(runs), len(spans), runs)
+        for (color, count), (want, many, delta) in zip(runs, spans):
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(color, want)), 6, runs)
+            self.assertAlmostEqual(count, many, delta=delta, msg=runs)
+
+    def test_the_game_alone(self):
+        """Neither what is over it nor Steam's home in its place, which gives way in steps as
+        the game comes back; a cursor has gamescope composite, and all of that is shown."""
+        game, back = (200, 30, 30), (30, 200, 30)
+        buffers = dict(enumerate(map(lambda color: self.flat(*color), (game, (250, 250, 0), (0, 0, 250), (120, 120, 120), back, (0, 250, 250))), 1))
+        screen = FakeScreen({GAME: (1, full_place(primary=True)), OVERLAY: (2, full_place(zpos=8))}, buffers)
+        view = zerocopy.View("game")
+
+        def change(screen):
+            n = screen.waits
+            if n == 27:
+                view.show("hold")
+            elif n == 28:
+                screen.planes = {GAME: (3, full_place(primary=True))}   # Steam's home, for 0.4 s
+            elif n == 64:
+                view.show("game")
+            elif n == 66:
+                screen.planes = {GAME: (4, full_place(primary=True, composited=True))}  # both in one
+            elif n == 84:
+                screen.planes = {GAME: (5, full_place(primary=True)), OVERLAY: (2, full_place(zpos=8))}
+            elif n == 126:
+                screen.planes = {GAME: (6, full_place(primary=True, composited=True))}  # the cursor
+        screen.each = change
+        frames, h264 = self.capture(screen, seconds=1.7, view=view)
+        self.assertAlmostEqual(frames, 102, delta=5)  # the rate held
+        shown = [frame for frame, in self.frames_at(h264, (640, 400))]
+        self.assertFrames(shown, [(game, 57, 6), (back, 28, 6), ((0, 250, 250), 17, 6)])
+
+    def test_the_game_alone_can_be_turned_on_and_off(self):
+        """At once: no picture is held for it."""
+        game, over = self.flat(200, 30, 30), self.flat(250, 250, 0)
+        screen = FakeScreen({GAME: (1, full_place(primary=True)), OVERLAY: (2, full_place(zpos=8))}, {1: game, 2: over})
+        view = zerocopy.View()
+        screen.each = lambda screen: {30: lambda: view.show("game"), 60: lambda: view.show("all")}.get(screen.waits, lambda: None)()
+        _, h264 = self.capture(screen, seconds=1, view=view)
+        self.assertFrames([frame for frame, in self.frames_at(h264, (640, 400))],
+                          [((250, 250, 0), 20, 4), ((200, 30, 30), 20, 3), ((250, 250, 0), 20, 4)])
+        self.assertRaises(ValueError, view.show, "menu")
+
+    def test_nothing_of_steams_stays_where_the_game_alone_is_wanted(self):
+        """Turned on, or a recording ended, with Steam's home on the screen: that is no last picture."""
+        screen = FakeScreen({GAME: (1, full_place(primary=True))}, {n: self.flat(0, 0, 250) for n in (1, 2, 3)})
+        for what, at in itertools.product(("turned on", "recorded"), range(24, 30)):
+            with self.subTest(what, at=at):
+                view = zerocopy.View("all" if what == "turned on" else "game")
+                if what == "recorded":
+                    view.show("hold")
+                    view.recorded = True
+                start = screen.waits
+
+                def change(screen):
+                    # 60 of them a second: one waits for its frame at times.
+                    screen.planes[GAME] = 1 + (screen.waits - start) * 2 // 3 % 3, full_place(primary=True)
+                    if screen.waits - start == at:
+                        view.show("hold") if what == "turned on" else view.record(False)
+                screen.each = change
+                _, h264 = self.capture(screen, seconds=0.5, view=view)
+                self.assertFrames([frame for frame, in self.frames_at(h264, (640, 400))], [((0, 0, 250), at / 1.5, 4), ((0, 0, 0), 30 - at / 1.5, 5)])
+
+    def test_begun_without_the_game_in_front(self):
+        """There is no last picture of it: black, not Steam's."""
+        screen = FakeScreen({GAME: (1, full_place(primary=True))}, {1: self.flat(0, 0, 250), 2: self.flat(200, 30, 30)})
+        view = zerocopy.View("game")
+        view.show("hold")
+
+        def change(screen):
+            if screen.waits == 20:
+                view.show("game")
+                screen.planes[GAME] = 2, full_place(primary=True)
+        screen.each = change
+        _, h264 = self.capture(screen, seconds=0.7, view=view)
+        self.assertFrames([frame for frame, in self.frames_at(h264, (640, 400))], [((0, 0, 0), 20, 5), ((200, 30, 30), 22, 5)])
+
+    def test_a_dark_screen_is_no_held_picture(self):
+        screen = FakeScreen({GAME: (1, full_place(primary=True))}, {1: self.flat(200, 30, 30)})
+        view = zerocopy.View("game")
+
+        def change(screen):
+            if screen.waits == 10:
+                view.show("hold")
+                screen.planes = {}
+        screen.each = change
+        with unittest.mock.patch.object(zerocopy, "NO_FRAME_LIMIT_SEC", 0.2), self.assertRaisesRegex(RuntimeError, "no picture for a second"):
+            self.capture(screen, seconds=1.5, view=view)
+
+    def test_a_recording_of_it_has_all_of_the_screen(self):
+        """From its first frame on, whatever was drawn for that already; and nothing of it goes on after."""
+        over = self.flat(250, 250, 0)
+        for going, name in ((True, "game"), (False, "hold")):
+            with self.subTest(name):
+                screen = FakeScreen({GAME: (1, full_place(primary=True)), OVERLAY: (9, full_place(zpos=8))},
+                                    {**{n: self.flat(200 + n, 30, 30) for n in range(1, 5)}, 9: over})
+                view, spans, done = zerocopy.View("game"), [], threading.Event()
+
+                def change(screen):
+                    if going:  # a new picture at every refresh: one waits for its frame all the time
+                        screen.planes[GAME] = 1 + screen.waits % 4, full_place(primary=True)
+                screen.each = change
+
+                def recordings():
+                    time.sleep(0.2)
+                    if not going:
+                        view.show("hold")
+                    for n in range(8):
+                        time.sleep(0.05 + n * 0.003)
+                        asked = time.monotonic()
+                        view.record(True)
+                        took, first = time.monotonic() - asked, self.encoder.frames_sent
+                        time.sleep(0.06)
+                        last = self.encoder.frames_sent
+                        view.record(False)
+                        spans.append((first, last, took))
+                    done.set()
+                threading.Thread(target=recordings, daemon=True).start()
+                _, h264 = self.capture(screen, seconds=1.7, view=view)
+                self.assertTrue(done.is_set())
+                whole = [frame[2] < 15 and frame[1] > 200 for frame, in self.frames_at(h264, (640, 400))]
+                for first, last, took in spans:
+                    self.assertEqual(whole[first:last], [True] * (last - first), (first, last, whole))
+                    self.assertGreater(last - first, 1)
+                    self.assertLess(took, 0.1)
+                between = [whole[last + 2:first] for (_, last, _), (first, _, _) in zip(spans, spans[1:])]
+                self.assertTrue(all(False in each for each in between), whole)
+                self.assertFalse(any(whole[spans[-1][1] + 2:]), whole)
+
     def test_an_unknown_buffer_has_gamescope_composite(self):
         whole = PlaneBuffer(self.gles, [(0, 0, WIDTH, HEIGHT, (90, 90, 90, 255))])
         video = PlaneBuffer(self.gles, [])
@@ -2539,7 +3291,7 @@ class ScreenPlanes(unittest.TestCase):
                 zerocopy.SCREEN_HDR: (main.deck_shader(peak, white, panel_nits=1000), zerocopy.IN_GAMMA22)}
 
     def converted(self, buffer, hook):
-        """A whole buffer through the path of the composited screen, as RGB24."""
+        """A whole buffer through Converter, which draws no layers, as RGB24."""
         image = self.gles.image([buffer.gbm.gbm_bo_get_fd(buffer.bo)], buffer.format, *buffer.size, [0], [buffer.pitch], 0)
         texture = self.gles.texture(image)
         with tempfile.TemporaryFile() as out:
@@ -3098,6 +3850,12 @@ def fake_hdr_main():
     """fake_planes_main with an HDR game."""
     place = full_place
     globals()["full_place"] = lambda **changes: place(hdr=True, **changes)
+    record_planes = zerocopy.record_planes
+
+    def told(*args):
+        print("[warning] the view is", args[-1] and args[-1].asked[0], file=sys.stderr, flush=True)
+        record_planes(*args)
+    zerocopy.record_planes = told
     fake_planes_main()
 
 
@@ -3137,13 +3895,10 @@ class FakeGrabber:
 
     def grab_planes(self):
         fields, fds = reply_for(FakeGrabber.screen)
-        return main.PLANES_COUNT.pack(1) + main.PLANE_REPLY.pack(GAME, CRTC, *fields[:-1]), fds
+        return main.PLANES_COUNT.pack(1) + main.PLANE_REPLY.pack(GAME, CRTC, *fields), fds
 
     def __init__(self, card):
         self.closed = False
-
-    def grab(self):
-        return reply_for(FakeGrabber.screen)
 
     def close(self):
         self.closed = True
@@ -3155,13 +3910,33 @@ class Recording(unittest.TestCase):
     SINK = f"screen_recorder_test_{os.getpid()}_video"
 
     def setUp(self):
-        recorder.Lifecycle.setUp(self)
+        recorder.Lifecycle.prepare(self)
 
         async def sink():
             return self.SINK
-        patched = unittest.mock.patch.object(main, "default_sink", sink)
+        # gamescope's stream is a test's too, for PipeWire recordings and what KMS goes over to.
+        self.real_pw_cmd = main.zerocopy_pw_cmd
+        self.streams, self.sources = [], []
+        patched = unittest.mock.patch.multiple(main, default_sink=sink, STREAM_DUMP=["echo", "[]"],
+                                               zerocopy_pw_cmd=self.fake_stream("fake_pipewire_main"),
+                                               pw_source_cmd=self.fake_source)
         patched.start()
         self.addCleanup(patched.stop)
+
+    def fake_stream(self, child):
+        """zerocopy_pw_cmd's stand-in: child here in place of zerocopy.main. self.streams: the sizes asked for."""
+        def command(output, width, height, kbps, fps, node):
+            self.streams.append((width, height))
+            return [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(ROOT)!r}); import tests.test_zerocopy as t; t.{child}()",
+                    *self.real_pw_cmd(output, width, height, kbps, fps, node)[len(main.ZEROCOPY_RUN):]]
+        return command
+
+    def fake_source(self, width, height, fps=60):
+        """And pw_source_cmd's. self.sources: the same."""
+        self.sources.append((width, height))
+        return ["gst-launch-1.0", "-e", "-q", "videotestsrc", "is-live=true", "do-timestamp=true", "!",
+                "videoconvert", "!", f"video/x-raw,format=NV12,width={width},height={height},framerate={fps}/1",
+                "!", "fdsink", "fd=1"]
 
     def tearDown(self):
         recorder.Lifecycle.tearDown(self)
@@ -3171,6 +3946,7 @@ class Recording(unittest.TestCase):
     max_height = 0      # the setting
     video_codec = "h264"  # and this one
     hdr_games = "sdr"     # and this one
+    game_only = False     # and this one, of the replay
 
     @classmethod
     def setUpClass(cls):
@@ -3181,9 +3957,9 @@ class Recording(unittest.TestCase):
 
     def hdr_recording(self, start_zerocopy=None, seconds=2, off=False, planes_cmd=None):
         """An HDR game on Deck OLED recorded (off: with the zerocopy-off file; planes_cmd: in place of zerocopy_planes_cmd,
-        else the planes cannot be read): (zerocopy used, ffmpeg path calls, output)."""
-        calls = []
-        names = ("kms_hdr_cmd", "read_root_prop", "external_display", "DECK_PANEL", "KMS_START_ATTEMPTS",
+        else the planes cannot be read): (zerocopy used, GStreamer sources started, output)."""
+        self.sources.clear()
+        names = ("read_root_prop", "external_display", "DECK_PANEL", "KMS_START_ATTEMPTS",
                  "ScreenGrabber", "SETTINGS_DIR", "start_zerocopy", "g22_panel_nits", "zerocopy_planes_cmd",
                  "original_color_props")
         originals = {name: getattr(main, name) for name in names}
@@ -3194,10 +3970,6 @@ class Recording(unittest.TestCase):
 
         async def props(name):
             return "1" if name == main.HDR_APP_PROP else "0"
-
-        def fake_hdr(output, kbps, fps=60, mode="deck", rgb10=False, shader="", cache="", wide=False):
-            calls.append((mode, rgb10))
-            return recorder.synthetic_video(output, kbps, fps)
 
         async def scenario():
             main.state = main.State()
@@ -3214,7 +3986,7 @@ class Recording(unittest.TestCase):
 
         if off:
             open(os.path.join(self.temp.name, main.ZEROCOPY_OFF_MARK), "w").close()
-        main.kms_hdr_cmd, main.read_root_prop = fake_hdr, props
+        main.read_root_prop = props
         main.external_display = lambda: False
         main.g22_panel_nits = lambda: 1000.0
         main.zerocopy_planes_cmd, main.original_color_props = planes_cmd or without, lambda output_hdr=False: {}
@@ -3230,7 +4002,7 @@ class Recording(unittest.TestCase):
         finally:
             for name, value in originals.items():
                 setattr(main, name, value)
-        return used, calls, output
+        return used, list(self.sources), output
 
     def test_replay_of_an_hdr_game(self):
         self.replay_of_an_hdr_game("h264,avc1")
@@ -3251,8 +4023,43 @@ class Recording(unittest.TestCase):
         self.hdr_games = "hdr"
         with unittest.mock.patch.multiple(main, _hevc_ok=True, _hdr10_ok=True), self.assertLogs(main.log, "INFO") as logs:
             output = self.replay_of_an_hdr_game("hevc,hvc1", self.fake_hdr_game()[0], recording=True)
-        self.assertRegex(os.path.basename(output), r"^Recording_\d{8}-\d{6}_kms\.mp4$")
-        self.assertEqual(self.video_of(output), "hevc,hvc1")
+        self.recording_of_the_replay(output, "kms", "hevc,hvc1", logs)
+
+    def test_a_recording_made_of_the_replay_of_the_game_alone(self):
+        """zerocopy.py is asked for the game, and then for a recording."""
+        self.hdr_games = "hdr"
+        self.of_the_game_alone("the view is game", "kms", "hevc,hvc1", self.fake_hdr_game()[0])
+
+    def test_a_recording_made_of_the_replay_of_the_game_alone_with_pipewire(self):
+        """The stream by the game's number."""
+        self.of_the_game_alone("the stream is asked for 1", "pw", "h264,avc1")
+
+    def of_the_game_alone(self, asked, method, video, planes_cmd=None):
+        self.game_only = True
+        said, take = [], main.ProcessLog.take
+
+        def listen(log, text):
+            said.append(text)
+            return take(log, text)
+        with unittest.mock.patch.multiple(main, _hevc_ok=True, _hdr10_ok=True), self.assertLogs(main.log, "INFO") as logs, \
+                unittest.mock.patch.object(main.ProcessLog, "take", listen):
+            output = self.replay_of_an_hdr_game(video, planes_cmd, recording=True)
+        self.recording_of_the_replay(output, method, video, logs)
+        self.assertIn(asked, "".join(map(str, said)))
+        self.assertNotIn("not done", "".join(map(str, said)))
+
+    def test_a_recording_made_of_the_replay_in_place_of_kms(self):
+        """Of PipeWire, where KMS was chosen and does not start: no second capture is begun."""
+        with self.assertLogs(main.log, "INFO") as logs:
+            output = self.replay_of_an_hdr_game("h264,avc1", recording=True)
+        self.recording_of_the_replay(output, "pw", "h264,avc1", logs)
+        self.assertEqual(len(self.streams), 1)
+        entry = next(entry for entry in main.log_entries(recorder.log_text(logs.records)) if entry["kind"] == "recording")
+        self.assertEqual(entry["fallback"]["way"], "pipewire")
+
+    def recording_of_the_replay(self, output, method, video, logs):
+        self.assertRegex(os.path.basename(output), r"^Recording_\d{8}-\d{6}_%s\.mp4$" % method)
+        self.assertEqual(self.video_of(output), video)
         length, = {line for line in logs.output if "wrote " in line}
         frames = int(length.split("wrote ")[1].split()[0])
         self.assertAlmostEqual(frames / 60, 1.5, delta=0.3)
@@ -3281,8 +4088,8 @@ class Recording(unittest.TestCase):
         return fake_screen, commands
 
     def replay_of_an_hdr_game(self, video, planes_cmd=None, viewer=False, recording=False):
-        """The replay by zerocopy.py itself, on the composited screen where the planes cannot be
-        read (planes_cmd): a clip of what is kept, picture and sound, and nothing left of it.
+        """The replay by zerocopy.py itself, of PipeWire where the planes cannot be read
+        (planes_cmd): a clip of what is kept, picture and sound, and nothing left of it.
         viewer: the HDR is viewer.py's. recording: one is made of it meanwhile, and returned."""
         async def props(name):
             return {main.HDR_APP_PROP: "1", main.FOCUSED_APP_PROP: "7"}.get(name, "0")
@@ -3290,14 +4097,15 @@ class Recording(unittest.TestCase):
         async def scenario():
             main.state = main.State()
             main.state.viewer_app = 7 if viewer else None
-            main.state.prefs.update(video_codec=self.video_codec, hdr_games=self.hdr_games)
+            main.state.prefs.update(video_codec=self.video_codec, hdr_games=self.hdr_games, replay_game_only=self.game_only)
             main.set_replay(True)
             for _ in range(600):
                 if main.replay_state() == "on" or main.state.error:
                     break
                 await asyncio.sleep(0.05)
             self.assertEqual(main.replay_state(), "on", main.state.error_detail)
-            self.assertEqual((main.state.planes, main.state.zerocopy, main.state.hdr), (bool(planes_cmd), True, "deck"))
+            self.assertEqual((main.state.planes, main.state.zerocopy, main.state.hdr, main.state.chosen_method),
+                             (bool(planes_cmd), True, "deck" if planes_cmd else "gamescope", "kms"))
             recorded.clear()
             if recording:
                 video_was = main.state.video
@@ -3317,17 +4125,18 @@ class Recording(unittest.TestCase):
 
         async def in_a_game():  # test_recorder.ReplayRuns has the watch itself
             main.set_game(True)
+            main.set_shown_game(1)
             await asyncio.Event().wait()
 
         def without(*_):
-            return [sys.executable, "-c", "import sys; sys.exit('[error] zerocopy: nothing on the screen')"]
+            return [sys.executable, "-c", "import sys; sys.exit('[error] zerocopy: a buffer of another kind (NV12)')"]
         with unittest.mock.patch.multiple(
                 main, watch_games=in_a_game, read_root_prop=props, external_display=lambda: False, g22_panel_nits=lambda: 1000.0,
                 zerocopy_planes_cmd=planes_cmd or without, original_color_props=lambda output_hdr=False: {}, DECK_PANEL="oled",
                 KMS_START_ATTEMPTS=1, ScreenGrabber=FakeGrabber, SETTINGS_DIR=self.temp.name, _zerocopy_ok=None):
             output = asyncio.run(scenario())
-        self.assertRegex(os.path.basename(output), r"^Recording_\d{8}-\d{6}_kms_replay\.mp4$")
-        self.assertEqual(self.composite, [False] if planes_cmd else [True, False])
+        self.assertRegex(os.path.basename(output), r"^Recording_\d{8}-\d{6}_%s_replay\.mp4$" % ("kms" if planes_cmd else "pw"))
+        self.assertEqual(self.composite, [False])
         self.assertEqual(os.listdir(main.REPLAY_DIR), [])
         probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-show_entries",
                                            "stream=codec_name,r_frame_rate,duration", output],
@@ -3342,7 +4151,7 @@ class Recording(unittest.TestCase):
 
     def test_hdr_recording_without_copies(self):
         with self.assertLogs(main.log, "INFO") as logs:
-            used, calls, output = self.hdr_recording(seconds=3)
+            used, calls, output = self.hdr_recording(planes_cmd=self.fake_hdr_game()[0], seconds=3)
         self.assertTrue(used)
         self.assertEqual(calls, [])
         self.assertTrue(any("deck without copies" in line for line in logs.output), logs.output)
@@ -3374,8 +4183,8 @@ class Recording(unittest.TestCase):
             self.assertIn(line, probe)
 
     def test_hdr_games_are_recorded_in_hdr(self):
-        """As chosen: HDR10 from the planes, whatever codec is; converted, in that codec, where
-        those cannot be read; and an SDR game as before."""
+        """As chosen: HDR10 from the planes, whatever codec is; SDR as gamescope makes it, in that
+        codec, where those cannot be read; and an SDR game as before."""
         def told(path):
             return subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
                                    "stream=pix_fmt,color_transfer,r_frame_rate", "-of", "csv=p=0", path],
@@ -3446,18 +4255,18 @@ class Recording(unittest.TestCase):
                 self.assertNotIn(None, codes)
                 self.assertEqual(started_at, 0.0)
 
-    def test_hdr_planes_fall_back_to_the_composited_screen(self):
+    def test_hdr_planes_fall_back_to_pipewire(self):
         with self.assertLogs(main.log, "INFO") as logs:
-            used, calls, _ = self.hdr_recording(seconds=1)
-        self.assertTrue(used)  # still without copies, as before the planes were read
-        self.assertEqual(calls, [])
-        self.assertEqual(self.composite, [True, False])
-        self.assertTrue(any("falling back to the composited screen" in line for line in logs.output), logs.output)
-        self.assertFalse(any("from the planes\n" in line or line.endswith("from the planes") for line in logs.output), logs.output)
-        self.assertEqual(self.logged(logs), {"way": "composited", "reason": {"code": "no_screen", "detail": ""}})
+            used, calls, output = self.hdr_recording(seconds=1)
+        self.assertEqual((used, calls, self.streams), (True, [], [(WIDTH, HEIGHT)]))  # still without copies
+        self.assertRegex(output, r"_pw\.mp4$")
+        self.assertEqual(self.composite, [False])  # never forced
+        self.assertTrue(any("falling back to PipeWire" in line for line in logs.output), logs.output)
+        self.assertTrue(any(line.endswith(" gamescope without copies in place of kms") for line in logs.output), logs.output)
+        self.assertEqual(self.logged(logs), {"way": "pipewire", "reason": {"code": "no_screen", "detail": ""}})
 
     def test_a_first_picture_of_another_kind_is_told_as_its_format(self):
-        """The log view's reason for the composited screen: the picture's format, not an empty screen."""
+        """The log view's reason for PipeWire: the picture's format, not an empty screen."""
         said = ("import sys; sys.path.insert(0, %r); import zerocopy; "
                 "zerocopy.log('warning', 'zerocopy: a buffer of another kind (NV12): "
                 "recording gamescope\\'s composited picture from here'); "
@@ -3466,40 +4275,18 @@ class Recording(unittest.TestCase):
         with self.assertLogs(main.log, "INFO") as logs:
             used, _, _ = self.hdr_recording(planes_cmd=lambda *_: [sys.executable, "-c", said], seconds=1)
         self.assertTrue(used)
-        self.assertEqual(self.logged(logs), {"way": "composited", "reason": {"code": "format", "detail": ""}})
+        self.assertEqual(self.logged(logs), {"way": "pipewire", "reason": {"code": "format", "detail": ""}})
         self.assertEqual(main._planes_unreadable, {})  # tried again next time
 
-    def test_failed_start_falls_back_to_ffmpeg(self):
+    def test_what_does_not_start_twice_goes_through_gstreamer(self):
+        """The log view tells the first failure."""
         async def failing(*args):
             raise RuntimeError("zerocopy: EGL did not take the buffer")
 
-        with self.assertLogs(main.log, "INFO") as logs:
-            used, calls, _ = self.hdr_recording(start_zerocopy=failing, seconds=1)
-        self.assertFalse(used)
-        # The ffmpeg path as with zerocopy off: red and blue checked again.
-        self.assertEqual([mode for mode, _ in calls], ["deck"])
-        self.assertTrue(any("falling back to ffmpeg" in line for line in logs.output), logs.output)
-        self.assertEqual(self.logged(logs), {"way": "ffmpeg_hdr", "reason": {"code": "buffers", "detail": ""}})
-
-    def test_without_ffmpegs_hdr_filters_the_sdr_path_records(self):
-        """Where libplacebo does not take FFmpeg's Vulkan device (FFmpeg 9 with
-        libplacebo 7.360), the ffmpeg HDR path is not tried: neither after zerocopy.py
-        fails nor with the off file, and no 10-bit retry is offered."""
-        async def failing(*args):
-            raise RuntimeError("zerocopy: EGL did not take the buffer")
-
-        async def unused(*args):
-            raise AssertionError("zerocopy started with the off file")
-
-        for off, start, reason in ((False, failing, "buffers"), (True, unused, "off")):
-            main._hdr_filters_ok = False
-            with self.subTest(off=off), self.assertLogs(main.log, "INFO") as logs:
-                used, calls, _ = self.hdr_recording(start_zerocopy=start, seconds=1, off=off)
-            self.assertFalse(used)
-            self.assertEqual(calls, [])
-            self.assertIsNone(main._rgb10_order)
-            self.assertFalse(main.snapshot()["hdr_rgb10_failed"])
-            self.assertEqual(self.logged(logs), {"way": "ffmpeg", "reason": {"code": reason, "detail": ""}})
+        with self.assertLogs(main.log, "INFO") as logs, unittest.mock.patch.object(main, "start_zerocopy_pw", failing):
+            used, calls, _ = self.hdr_recording(seconds=1)
+        self.assertEqual((used, calls, self.composite), (False, [(WIDTH, HEIGHT)], [False]))
+        self.assertEqual(self.logged(logs), {"way": "gst", "reason": {"code": "no_screen", "detail": ""}})
 
     def logged(self, logs):
         """What the log view says of how a recording was made instead."""
@@ -3544,10 +4331,9 @@ class Recording(unittest.TestCase):
             main.state.prefs.update(original_colors=colors, max_height=self.max_height, video_codec=self.video_codec)
             await main.start_recording()
             self.assertEqual(main.state.status, "recording", main.state.error_detail)
-            # Put back after a crash even when nothing forced composition yet: zerocopy.py may.
-            self.assertTrue(os.path.exists(main.RESTORE_FILE))
-            self.assertEqual(os.path.exists(os.path.join(main.state.work_dir, main.FULL_RANGE_MARK)),
-                             not main.state.zerocopy)
+            # Put back after a crash even when nothing forced composition yet: zerocopy.py may,
+            # reading the planes. With PipeWire there is nothing to put back.
+            self.assertEqual(os.path.exists(main.RESTORE_FILE), main.state.planes)
             await asyncio.sleep(seconds)
             used = main.state.zerocopy
             self.size = main.state.size, main.state.kbps
@@ -3584,39 +4370,40 @@ class Recording(unittest.TestCase):
         for line in ("codec_name=h264", "codec_name=aac", "r_frame_rate=60/1", "color_range=tv", "color_space=bt709"):
             self.assertIn(line, probe)
 
+    def test_a_game_turned_hdr_reaches_the_plugin(self):
+        """Told by zerocopy.py over the socket, of a game that was SDR as the recording began."""
+        for child, times in (("fake_planes_main", 0), ("fake_hdr_main", 1)):
+            told = []
+            with self.subTest(child), unittest.mock.patch.object(main.ProcessLog, "game_is_hdr", lambda log: told.append(log)):
+                self.assertTrue(self.sdr_recording(seconds=0.5, child=child)[0])
+                self.assertEqual(len(told), times)
+
     def test_recordings_no_taller_than_set(self):
-        """Each way of recording: KMS from the planes and through ffmpeg, PipeWire and GStreamer."""
+        """Each way of recording: KMS, PipeWire in its place and by itself, and GStreamer."""
         self.max_height = 720
         fallback = [sys.executable, "-c", "import sys; sys.exit('[error] zerocopy: no')"]
 
         async def screen():
             return WIDTH, HEIGHT
 
-        def synthetic(output, kbps, fps=60, size=None):
-            sizes.append(size)
-            return recorder.synthetic_video(output, kbps, fps)
-
         def size_of(path):
             return subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
                                    "stream=width,height", "-of", "csv=p=0", path], capture_output=True, text=True,
                                   check=True).stdout.strip()
-        sizes = []
-        with unittest.mock.patch.object(main, "display_size", screen), \
-                unittest.mock.patch.object(main, "kms_cmd", synthetic):
+        small, kbps = (1152, 720), main.bitrate_for(main.DEFAULT_PRESET, 720)
+        with unittest.mock.patch.object(main, "display_size", screen):
             used, output = self.sdr_recording(seconds=1)
-            self.assertEqual((used, size_of(output), sizes), (True, "1152,720", []))
-            self.assertFalse(self.sdr_recording(command=lambda *_: fallback, seconds=1)[0])
-            self.assertEqual(sizes, [(1152, 720)])
+            self.assertEqual((used, size_of(output), self.streams), (True, "1152,720", []))
+            used, output = self.sdr_recording(command=lambda *_: fallback, seconds=1)
+            self.assertEqual((used, size_of(output), self.streams), (True, "1152,720", [small]))
             used, _, output, _ = self.pipewire_recording(seconds=1.5)
             self.assertEqual((used, size_of(output)), (True, "1152,720"))
             used, sources, output, _ = self.pipewire_recording(command=lambda *_: fallback, seconds=1.5)
-            self.assertEqual((used, sources, size_of(output)), (False, [(1152, 720)], "1152,720"))
-            # HDR through the composited screen too, but not through ffmpeg's HDR filters.
-            main_kbps = main.bitrate_for(main.DEFAULT_PRESET, 720)
-            used, _, output = self.hdr_recording(seconds=1)
-            self.assertEqual((used, size_of(output), self.size), (True, "1152,720", ((1152, 720), main_kbps)))
-            used, _, _ = self.hdr_recording(seconds=1, off=True)
-            self.assertEqual((used, self.size[0]), (False, (WIDTH, HEIGHT)))
+            self.assertEqual((used, sources, size_of(output)), (False, [small], "1152,720"))
+            used, _, output = self.hdr_recording(planes_cmd=self.fake_hdr_game()[0], seconds=1)
+            self.assertEqual((used, size_of(output), self.size), (True, "1152,720", (small, kbps)))
+            used, _, output = self.hdr_recording(seconds=1, off=True)
+            self.assertEqual((used, size_of(output), self.size), (False, "1152,720", (small, kbps)))
 
     @staticmethod
     def video_of(output):
@@ -3625,8 +4412,8 @@ class Recording(unittest.TestCase):
                               capture_output=True, text=True, check=True).stdout.strip().rstrip(",")  # HDR10's side data
 
     def test_hevc_recordings(self):
-        """HEVC as chosen, KMS and PipeWire without copies, tagged for every player; any way
-        through ffmpeg or GStreamer goes over to H.264, and its bitrate."""
+        """HEVC as chosen, KMS, PipeWire in its place and by itself, tagged for every player;
+        through GStreamer H.264, and its bitrate."""
         self.video_codec = "hevc"
         failing = [sys.executable, "-c", "import sys; sys.exit('[error] zerocopy: no')"]
         hevc, h264 = (main.bitrate_for(main.DEFAULT_PRESET, HEIGHT, codec=codec) for codec in ("hevc", "h264"))
@@ -3651,6 +4438,10 @@ class Recording(unittest.TestCase):
             self.assertEqual((used, self.video_of(output), self.size[1]), (True, "hevc,hvc1", hevc))
             with self.assertLogs(main.log, "INFO") as logs:
                 used, output = self.sdr_recording(command=lambda *_: failing, seconds=1)
+            self.assertEqual((used, self.video_of(output), self.size[1]), (True, "hevc,hvc1", hevc))
+            self.assertEqual(recorded(logs), (True, "recording", WIDTH, True))
+            with self.assertLogs(main.log, "INFO") as logs, unittest.mock.patch.object(main, "zerocopy_pw_cmd", lambda *_: failing):
+                used, output = self.sdr_recording(command=lambda *_: failing, seconds=1)
             self.assertEqual((used, self.video_of(output), self.size[1]), (False, "h264,avc1", h264))
             self.assertEqual(recorded(logs), (False, "recording", WIDTH, True))
             used, _, output, _ = self.pipewire_recording(command=lambda *_: failing, seconds=1.5)
@@ -3674,6 +4465,7 @@ class Recording(unittest.TestCase):
         async def write(name, value):
             values[name] = value
             written.append((name, value))
+            return True
         for name, fake in (("read_root_prop", read), ("write_root_prop", write),
                            ("original_color_props", lambda output_hdr=False: {main.MURA_DISABLED_PROP: "1"})):
             patch = unittest.mock.patch.object(main, name, fake)
@@ -3783,7 +4575,8 @@ class Recording(unittest.TestCase):
         self.assertEqual(kinds, ["game-hdr", "screen-hdr", "screen-sdr"])
         self.assertNotIn("--hdr", self.commands[0])
 
-    def test_composited_fallback_has_original_colors_throughout(self):
+    def test_the_colors_are_the_users_again_for_pipewire(self):
+        """Those set for KMS go before it is tried; it has the game's own without."""
         mura = {main.MURA_DISABLED_PROP: "0"}
         written = self.panel(mura)
         self.keep_panel = True
@@ -3791,22 +4584,25 @@ class Recording(unittest.TestCase):
         failing = [sys.executable, "-c", "import sys; sys.exit('[error] zerocopy: nothing on the screen')"]
         real = main.start_capture
 
-        async def capture(*args):
-            seen.append((main.state.zerocopy, mura[main.MURA_DISABLED_PROP]))
-            return await real(*args)
-        with unittest.mock.patch.object(main, "start_capture", capture):
-            used, _ = self.sdr_recording(command=lambda *_: failing, seconds=1, colors="auto")
-        self.assertFalse(used)
-        self.assertEqual(seen, [(True, "0"), (False, "1")])
-        self.assertEqual(written[-1], (main.MURA_DISABLED_PROP, "0"))
+        async def capture(method, *args):
+            seen.append((method, mura[main.MURA_DISABLED_PROP], os.path.exists(main.RESTORE_FILE)))
+            return await real(method, *args)
+        for colors, kms in (("always", "1"), ("auto", "0")):
+            with self.subTest(colors), unittest.mock.patch.object(main, "start_capture", capture):
+                seen.clear()
+                written.clear()
+                used, _ = self.sdr_recording(command=lambda *_: failing, seconds=1, colors=colors)
+                self.assertTrue(used)
+                self.assertEqual(seen, [("kms", kms, True), ("pw", "0", False)])
+                self.assertEqual([value for _, value in written], ["1", "0"] if colors == "always" else [])
 
-    def test_sdr_falls_back_to_a_composited_screen(self):
+    def test_sdr_falls_back_to_pipewire(self):
         failing = [sys.executable, "-c", "import sys; sys.exit('[error] zerocopy: nothing on the screen')"]
         with self.assertLogs(main.log, "WARNING") as logs:
-            used, _ = self.sdr_recording(command=lambda *_: failing, seconds=1)
-        self.assertFalse(used)
-        self.assertEqual(self.composite, [True, False])
-        self.assertTrue(any("falling back to ffmpeg" in line for line in logs.output), logs.output)
+            used, output = self.sdr_recording(command=lambda *_: failing, seconds=1)
+        self.assertEqual((used, self.composite, self.sources), (True, [False], []))
+        self.assertRegex(output, r"_pw\.mp4$")
+        self.assertTrue(any("falling back to PipeWire" in line for line in logs.output), logs.output)
 
     def test_a_driver_that_cannot_give_the_planes_is_not_asked_again(self):
         """Its failure is kept: the next recording goes at once the way the first fell back to,
@@ -3819,23 +4615,18 @@ class Recording(unittest.TestCase):
                 main._planes_unreadable.clear()
                 failing = [sys.executable, "-c", f"import sys; sys.exit('[error] zerocopy: the driver {error}')"]
                 self.assertTrue(main.planes_usable())
-                used, _ = self.sdr_recording(command=lambda *_: failing, seconds=1)
-                self.assertFalse(used)
+                used, output = self.sdr_recording(command=lambda *_: failing, seconds=1)
+                self.assertTrue(used)
+                self.assertRegex(output, r"_pw\.mp4$")
                 self.assertFalse(main.planes_usable())
+                self.composite.clear()
                 with self.assertLogs(main.log, "INFO") as logs:
-                    used, _ = self.sdr_recording(command=unused, seconds=1)
-                self.assertFalse(used)  # ffmpeg, as after the failure
+                    used, output = self.sdr_recording(command=unused, seconds=1)
+                self.assertTrue(used)
+                self.assertRegex(output, r"_pw\.mp4$")
+                self.assertEqual(self.composite, [])  # the screen is not touched at all
                 self.assertTrue(any("planes skipped" in line for line in logs.output), logs.output)
-                self.assertEqual(self.logged(logs), {"way": "ffmpeg", "reason": {"code": "driver", "detail": ""}})
-        failing = [sys.executable, "-c", "import sys; sys.exit('[error] zerocopy: the driver does not list its planes')"]
-        main._planes_unreadable.clear()
-        used, calls, _ = self.hdr_recording(planes_cmd=lambda *_: failing, seconds=1)
-        self.assertTrue(used)
-        with self.assertLogs(main.log, "INFO") as logs:
-            used, calls, _ = self.hdr_recording(planes_cmd=unused, seconds=1)
-        self.assertTrue(used)  # the composited screen, still without copies
-        self.assertEqual(calls, [])
-        self.assertEqual(self.logged(logs), {"way": "composited", "reason": {"code": "driver", "detail": ""}})
+                self.assertEqual(self.logged(logs), {"way": "pipewire", "reason": {"code": "driver", "detail": ""}})
         # Another GPU's display is still read.
         self.assertFalse(main.planes_usable())
         with unittest.mock.patch.object(main, "display_devices", lambda: ("/dev/dri/card9", "/dev/dri/renderD137")):
@@ -3843,21 +4634,13 @@ class Recording(unittest.TestCase):
 
     def test_a_passing_failure_to_read_the_planes_is_tried_again(self):
         failing = [sys.executable, "-c", "import sys; sys.exit('[error] zerocopy: nothing on the screen')"]
-        used, _ = self.sdr_recording(command=lambda *_: failing, seconds=1)
-        self.assertFalse(used)
+        _, output = self.sdr_recording(command=lambda *_: failing, seconds=1)
+        self.assertRegex(output, r"_pw\.mp4$")
         self.assertEqual(main._planes_unreadable, {})
         self.assertTrue(main.planes_usable())
-        used, _ = self.sdr_recording(seconds=1)
-        self.assertTrue(used)
+        _, output = self.sdr_recording(seconds=1)
+        self.assertRegex(output, r"_kms\.mp4$")
         self.assertTrue(self.commands)
-
-    def test_sdr_with_the_off_file_is_composited(self):
-        def unused(*_):
-            raise AssertionError("the planes were read")
-
-        used, _ = self.sdr_recording(command=unused, seconds=1, off=True)
-        self.assertFalse(used)
-        self.assertEqual(self.composite, [True, False])
 
     def pipewire_recording(self, command=None, seconds=2.5, off=False, child="fake_pipewire_main", mic="", errors=("",),
                            meanwhile=None):
@@ -3865,15 +4648,11 @@ class Recording(unittest.TestCase):
         self.sounds: ffmpeg's sound captures started. mic: the microphone's device, a track of
         its own. errors: what the panel is told, at the end. meanwhile: awaited as it records,
         in place of seconds."""
-        sources, seen = [], []
+        seen = []
         self.sounds = []
-        names = ("zerocopy_pw_cmd", "pw_source_cmd", "SETTINGS_DIR", "read_starts", "audio_cmd", "default_source")
+        self.sources.clear()
+        names = ("zerocopy_pw_cmd", "SETTINGS_DIR", "read_starts", "audio_cmd", "default_source")
         originals = {name: getattr(main, name) for name in names}
-
-        def fake_stream(output, width, height, kbps, fps, node):
-            arguments = originals["zerocopy_pw_cmd"](output, width, height, kbps, fps, node)[len(main.ZEROCOPY_RUN):]
-            return [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(ROOT)!r}); "
-                    "import tests.test_zerocopy as t; t.%s()" % child, *arguments]
 
         async def microphone():
             return mic
@@ -3883,12 +4662,6 @@ class Recording(unittest.TestCase):
             # Says when it starts in the real time, as the pulse input does.
             return main.capture_base() + ["-use_wallclock_as_timestamps", "1", "-re", "-f", "lavfi", "-i", "sine"] \
                 + main.audio_args() + [output]
-
-        def source(width, height, fps=60):
-            sources.append((width, height))
-            return ["gst-launch-1.0", "-e", "-q", "videotestsrc", "is-live=true", "do-timestamp=true", "!",
-                    "videoconvert", "!", f"video/x-raw,format=NV12,width={width},height={height},framerate={fps}/1",
-                    "!", "fdsink", "fd=1"]
 
         async def scenario():
             main.state = main.State()
@@ -3904,7 +4677,7 @@ class Recording(unittest.TestCase):
             return used, main.state.last_file
 
         main.default_source = microphone
-        main.zerocopy_pw_cmd, main.pw_source_cmd, main.audio_cmd = command or fake_stream, source, sound
+        main.zerocopy_pw_cmd, main.audio_cmd = command or self.fake_stream(child), sound
         main.read_starts = lambda folder: seen.append(originals["read_starts"](folder)) or seen[-1]
         main.SETTINGS_DIR = self.temp.name
         main._zerocopy_ok = None
@@ -3915,7 +4688,7 @@ class Recording(unittest.TestCase):
         finally:
             for name, value in originals.items():
                 setattr(main, name, value)
-        return used, sources, output, seen[-1]
+        return used, list(self.sources), output, seen[-1]
 
     def test_pipewire_recording_without_copies(self):
         with self.assertLogs(main.log, "INFO") as logs:
@@ -4072,16 +4845,16 @@ class Recording(unittest.TestCase):
         self.assertFalse(used)
         self.assertEqual(len(sources), 1)
 
-    def test_off_file_records_through_ffmpeg(self):
+    def test_off_file_records_kms_through_gstreamer_too(self):
         async def unused(*args):
             raise AssertionError("zerocopy started with the off file")
 
-        with self.assertLogs(main.log, "INFO") as logs:
-            used, calls, _ = self.hdr_recording(start_zerocopy=unused, seconds=1, off=True)
-        self.assertFalse(used)
-        self.assertEqual([mode for mode, _ in calls], ["deck"])
+        with self.assertLogs(main.log, "INFO") as logs, unittest.mock.patch.object(main, "start_zerocopy_pw", unused):
+            used, calls, output = self.hdr_recording(start_zerocopy=unused, seconds=1, off=True)
+        self.assertEqual((used, calls, self.composite), (False, [(WIDTH, HEIGHT)], []))
+        self.assertRegex(output, r"_pw\.mp4$")
         self.assertFalse(any("falling back" in line for line in logs.output), logs.output)
-        self.assertEqual(self.logged(logs), {"way": "ffmpeg_hdr", "reason": {"code": "off", "detail": ""}})
+        self.assertEqual(self.logged(logs), {"way": "gst", "reason": {"code": "off", "detail": ""}})
 
 
 if __name__ == "__main__":

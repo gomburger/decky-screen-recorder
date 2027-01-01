@@ -39,6 +39,16 @@ test("a recording a sleep ended raises one toast, saved and why", async () => {
     assert.deepEqual(toasts, [{ title: text["toast.saved"], body: text["err.slept"] }]);
 });
 
+test("a recording FAT32 could not hold raises one toast, saved and where, its toast off or not", async () => {
+    for (const error of ["file_limit", "saved_elsewhere"]) for (const saved_toast of [true, false]) {
+        toasts.length = 0;
+        await poll({ saved_toast, finished: state.finished + 1, last_file: "/v/a.mp4", error, error_count: state.error_count + 1 });
+        await poll({});
+        assert.deepEqual(toasts, [{ title: text["toast.saved"], body: text[`err.${error}`] }]);
+    }
+    await poll({ saved_toast: true });
+});
+
 test("a recording saved as asked goes untold with its toast off, but not a sleep's or a failure", async () => {
     await poll({ saved_toast: false, finished: state.finished + 1, last_file: "/v/a.mp4" });
     await poll({});

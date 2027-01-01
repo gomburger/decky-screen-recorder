@@ -4,7 +4,7 @@ import { toaster } from "@decky/api";
 import { Focusable, Navigation } from "@decky/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { eventsHeard, getState, saveReplay, stopRecording } from "./backend";
-import { basename } from "./pure";
+import { SAVED_NOTES, basename } from "./pure";
 import { DOT, DottedIcon, LineIcon, NEW_COLOR, REPLAY_ICON, h, shutter, t } from "./shared";
 import { holdMenuBlur, holdSystemButtons, playRecordingSound, takeSteamFocus } from "./steam-internals";
 
@@ -141,6 +141,7 @@ let seenEnded: number | null = null;
 let seenShortcutStarts: number | null = null;
 let seenReplayRequests: number | null = null;
 let seenReplaysSaved: number | null = null;
+let seenScreenshots: number | null = null;
 
 // The replay goes on for hours, and tells of itself with events: it is asked about only
 // while a clip is saved, or where there are no events.
@@ -189,13 +190,17 @@ function observe(s: any, quiet: boolean) {
     // One that had waited for its drive is no clip of clips, and is told just now.
     const saved = seenFinished !== null ? Math.max(s.finished - seenFinished - (clips || Number(elsewhere)), 0) : 0;
     if (replayFailed && !elsewhere) toast(t("toast.replay.failed"), t(`err.${s.error}`));
+    // A screenshot of an HDR game, at any time as well: "late" or "failed".
+    const shot = s.screenshot;
+    if (seenScreenshots !== null && shot?.count > seenScreenshots) toast(t(`toast.shot.${shot.what}`), t(`toast.shot.${shot.what}.note`));
+    seenScreenshots = shot?.count ?? null;
     const failed = newError && !replayFailed;
     if (!quiet) {
         // The stop sound has just said it.
-        // A sleep's recording is saved as any other, with why it ended instead of its name.
-        const slept = failed && s.error === "slept";
-        if (saved && (slept || told)) toast(t("toast.saved"), slept ? t("err.slept") : basename(s.last_file), sounds.stop);
-        if (failed && !(slept && saved)) toast(t("toast.failed"), t(`err.${s.error}`));
+        // One a sleep ended is saved as any other, with that instead of its name (SAVED_NOTES).
+        const noted = failed && SAVED_NOTES.includes(s.error);
+        if (saved && (noted || told)) toast(t("toast.saved"), noted ? t(`err.${s.error}`) : basename(s.last_file), sounds.stop);
+        if (failed && !(noted && saved)) toast(t("toast.failed"), t(`err.${s.error}`));
     }
     notifyHeader(s);
     seenFinished = s.finished;

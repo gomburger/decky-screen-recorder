@@ -3,10 +3,10 @@
 
 import { definePlugin } from "@decky/api";
 import manifest from "@decky/manifest";
-import { listenState } from "./backend";
+import { achievementReached, listenState, screenshotStarted, screenshotWritten } from "./backend";
 import { App } from "./panel";
 import { h } from "./shared";
-import { addHeaderIcon, closePluginPage, freeSystemButtons, holdMenuBlur, loadRecordingSounds, unwatchDisplaySettings, watchDisplaySettings } from "./steam-internals";
+import { addHeaderIcon, closePluginPage, freeSystemButtons, holdMenuBlur, loadRecordingSounds, steamScreenshots, unwatchDisplaySettings, watchAchievements, watchDisplaySettings, watchScreenshots } from "./steam-internals";
 import { removeViewers, tidyViewers } from "./viewer";
 import { HeaderIcon, PluginListIcon, busy, checkRecording, notifyHeader, stateTold, stopWatching, watchRecording } from "./watch";
 
@@ -20,6 +20,12 @@ var index = definePlugin(() => {
     watchDisplaySettings();
     loadRecordingSounds();
     tidyViewers(true);
+    // The backend adds its own of an HDR game's, in Steam's folder and by Steam's name.
+    const stopScreenshots = watchScreenshots(
+        () => { screenshotStarted(steamScreenshots().folder).catch(() => {}); },
+        (name) => { screenshotWritten(steamScreenshots().folder, name).catch(() => {}); });
+    // Always: whether a replay is saved of it is the backend's to say.
+    const stopAchievements = watchAchievements(() => { achievementReached().catch(() => {}); });
     const removeHeaderIcon = addHeaderIcon(h(HeaderIcon, { key: "screen-recorder" }));
     return {
         name: manifest.name,
@@ -28,6 +34,8 @@ var index = definePlugin(() => {
         onDismount() {
             stopListening();
             stopWatching();
+            stopScreenshots();
+            stopAchievements();
             removeHeaderIcon();
             notifyHeader(null);  // gone from the header before that is drawn again
             holdMenuBlur(false);

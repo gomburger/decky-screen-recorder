@@ -98,7 +98,7 @@ function AlbumCard({ item, baseUrl, columns, infos, selecting, selected, onOpen,
     // player, which shows them with the title.
     const onLoad = () => fetch(`${baseUrl}meta/${name}`).then((r) => r.json())
         .then((known) => { infos[item.name] = known; setInfo(known); }).catch(() => {});
-    const [date, method] = recordingName(item).split(" · ");
+    const [date, ...made] = recordingName(item).split(" · ");
     return h(Focusable, {
         className: selected ? "sr-card sr-selected" : "sr-card",
         "data-name": item.name,
@@ -121,7 +121,7 @@ function AlbumCard({ item, baseUrl, columns, infos, selecting, selected, onOpen,
             selecting ? h("div", { className: "sr-check" }, selected ? "✓" : "") : null,
             duration ? h("div", { className: "sr-duration" }, durationLabel(duration)) : null),
         h("div", { className: "sr-caption" }, date || item.name, h("br"),
-            h("span", null, [method, sizeLabel(item.size)].filter(Boolean).join(" · "))));
+            h("span", null, [...made, sizeLabel(item.size)].join(" · "))));
 }
 
 // A capture left on a drive that was pulled out (the backend's leftover_captures):
@@ -248,8 +248,8 @@ function RecordingsModal({ data, at, playing, closeModal }: any) {
             setRecovering(next.recovering ?? []);
         }).catch(() => {});
     }, [state?.status, state?.finished]);
-    // A move takes recordings out of the save folder: the list follows each one.
-    const moved = transfer?.mode === "move" ? `${transfer.id}:${transfer.done}:${transfer.running}` : "";
+    // A move takes recordings out of the save folder, a cut adds one: the list follows each.
+    const moved = ["move", "trim"].includes(transfer?.mode) ? `${transfer.id}:${transfer.done}:${transfer.running}` : "";
     useEffect(() => {
         if (!moved) return;
         listRecordings().then((next: any) => {

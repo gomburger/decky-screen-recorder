@@ -1,6 +1,7 @@
-// libplacebo user shader for KMS captures of an external HDR10 display.
-// libplacebo hands over PQ values already converted to BT.709 primaries (its
-// output is set to PQ, BT.709, full range, clipped). This turns them into gamma
+// For KMS captures of an external HDR10 display and of an HDR game's own picture; in the
+// form of libplacebo's user shaders, which zerocopy.py draws with by itself (color_shader).
+// It hands over PQ values already converted to BT.709 primaries, clipped (conversion).
+// This turns them into gamma
 // 2.2 SDR with white at white_nits; brighter values up to peak_nits roll off with
 // the BT.2390 curve (in PQ) on the brightest channel, so hues and saturation stay.
 // The plugin writes a copy per recording: for an HDR game peak_nits is the game's
@@ -14,7 +15,10 @@
 
 const float peak_nits = 480.0;
 const float white_nits = 480.0;
-// From the BT.2020 libplacebo hands over to the game's own RGB, for SDR content
+// Where the roll-off begins, as far as the curve allows it (BT.2390's knee offset, 0.5 to
+// 1.0). As high as here it begins as late as it can, so most of a scene keeps its brightness.
+const float knee_nits = 10000.0;
+// From the BT.2020 handed over to the game's own RGB, for SDR content
 // gamescope put on a narrow-gamut display's primaries (sdr_gamut_matrix; then the
 // input stays BT.2020 instead of being clipped to BT.709). Columns, as GLSL's mat3.
 const mat3 gamut = mat3(1.0);
@@ -54,7 +58,7 @@ float roll_off(float nits) {
     float source = pq_from_nits(peak_nits);
     float e = pq_from_nits(nits) / source;
     float target = pq_from_nits(white_nits) / source;
-    float knee = 1.5 * target - 0.5;
+    float knee = max(2.0 * target - 1.0, min(1.5 * target - 0.5, pq_from_nits(knee_nits) / source));
     if (e > knee) {
         float t = (min(e, 1.0) - knee) / (1.0 - knee);
         float t2 = t * t;

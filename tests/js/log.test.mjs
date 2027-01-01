@@ -26,6 +26,7 @@ const said = (entry, running) => { const { state, lines, problem } = describe(en
 test("how a recording went", () => {
     assert.deepEqual(said(recording()), ["Saved", [], false]);
     assert.deepEqual(said(recording({ problems: [problem("slept")] })), ["Saved", [STRINGS.en["err.slept"]], false]);
+    assert.deepEqual(said(recording({ problems: [problem("file_limit")] })), ["Saved", [STRINGS.en["err.file_limit"]], false]);
     assert.deepEqual(said(recording({ problems: [problem("mic_stopped")] })), ["Saved with a problem", [STRINGS.en["err.mic_stopped"]], true]);
     assert.deepEqual(said(recording({ result: "failed", problems: [problem("save_failed", { code: "space", detail: "" })] })),
         ["Not saved", [STRINGS.en["err.save_failed"], "Reason: There was no free space left"], true]);
@@ -48,7 +49,9 @@ test("what else went wrong", () => {
     assert.deepEqual(said(entry("start", { code: "output_missing", reason: { code: "", detail: "" } }))[1], [STRINGS.en["err.output_missing"]]);
     assert.deepEqual(said(entry("recovered", { file: "a" }))[2], false);
     assert.deepEqual(said(entry("recover_failed"))[2], true);
-    assert.deepEqual(said(entry("transfer", { file: "a" }))[1], ["Could not be copied or moved"]);
+    assert.deepEqual(said(entry("transfer", { file: "a" }))[1], ["Could not be copied, moved or trimmed"]);
+    assert.deepEqual(said(entry("problem", { code: "shot_failed", detail: "", reason: { code: "space", detail: "" } })),
+        ["Problem", ["The HDR screenshot was not saved", "Reason: There was no free space left"], true]);
     assert.deepEqual(said(entry("problem", { code: "", detail: "new" }))[1], ["An unexpected error occurred", "Details: new"]);
     assert.deepEqual(said(entry("problem", { code: "remount_failed", detail: "" }))[1], [STRINGS.en["err.remount_failed"]]);
 });
@@ -56,6 +59,11 @@ test("what else went wrong", () => {
 test("the replay's clips, and why it was turned off", () => {
     const entry = (kind, values) => ({ time: "2026-12-23 14:20:05", kind, ...values });
     assert.deepEqual(said(entry("replay", { file: "a_replay.mp4" })), ["Saved", [], false]);
+    // Saved elsewhere than chosen is saved, and no problem.
+    assert.deepEqual(said(entry("replay", { file: "a_replay.mp4", problems: [problem("replay_elsewhere")] })), ["Saved", [STRINGS.en["err.replay_elsewhere"]], false]);
+    assert.deepEqual(said(entry("recovered", { file: "a_recovered.mp4", problems: [problem("saved_elsewhere")] })),
+        ["Recovered", [STRINGS.en["log.recovered.note"], STRINGS.en["err.saved_elsewhere"]], false]);
+    assert.deepEqual(said(recording({ problems: [problem("saved_elsewhere")] })), ["Saved", [STRINGS.en["err.saved_elsewhere"]], false]);
     assert.deepEqual(said(entry("problem", { code: "replay_stopped", detail: "", reason: { code: "space", detail: "" } })),
         ["Problem", [STRINGS.en["err.replay_stopped"], "Reason: There was no free space left"], true]);
     assert.deepEqual(said(entry("problem", { code: "replay_waits", detail: "", reason: { code: "", detail: "" } }))[1], [STRINGS.en["err.replay_waits"]]);
@@ -68,7 +76,7 @@ test("all the backend may say has its words", () => {
     const reasons = [...part("LOG_REASONS = (", "\n)").matchAll(/, "([a-z_]+)"\)/g)].map((match) => match[1]);
     assert.ok(reasons.length > 10);
     const codes = names(part("RECORDING_CODES = (", "# The start of an error")).concat("mic_missing");
-    const ways = ["gst", "ffmpeg", "ffmpeg_hdr", "composited", "switched"];
+    const ways = ["pipewire", "kms", "gst", "ffmpeg", "ffmpeg_hdr", "composited", "switched"];
     const keys = [...reasons.concat("format").map((code) => `log.reason.${code}`), ...codes.map((code) => `err.${code}`), ...ways.map((way) => `log.way.${way}`)];
     for (const strings of Object.values(STRINGS)) {
         for (const key of keys) assert.ok(strings[key], key);

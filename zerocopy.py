@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Capture without copies. KMS, the user's side: the screen's framebuffer, handed
-over by the plugin (root) as a DMA-BUF and only read here, is drawn by OpenGL ES
-through the plugin's HDR shader straight into VAAPI surfaces, which libavcodec's
+"""Capture without copies. KMS, the user's side: the screen's framebuffers, handed
+over by the plugin (root) as DMA-BUFs and only read here, are drawn by OpenGL ES
+through the plugin's HDR shaders straight into VAAPI surfaces, which libavcodec's
 h264_vaapi (or hevc_vaapi, --video-codec) encodes, at a constant frame rate, into a
 Matroska file (--output) that libavformat writes as the plugin's ffmpeg captures write
 theirs.
@@ -15,20 +15,17 @@ picture of such a game or, on an HDR display, of anything. --video-codec hdr10 r
 HDR10 instead (HEVC in 10 bits, BT.2020, PQ): an HDR game's picture as it is, and SDR
 put in it with its white at SDR_WHITE_NITS.
 PipeWire (--pipewire WxH): the same from gamescope's stream, its frames taken as
-DMA-BUFs through GStreamer (PyGObject), without the plugin or root.
+DMA-BUFs through libpipewire (Stream), without the plugin or root.
 
-The plugin's ffmpeg path for KMS HDR, kept for when this cannot start, copies every
-frame through the CPU (vaapi download, Vulkan upload for libplacebo); this one never
-maps a frame. There is no compiler on SteamOS, so it is Python and ctypes:
-libEGL, libGLESv2, libgbm, libva and FFmpeg's libavcodec/libavutil/libavformat.
+No frame is copied through the CPU. There is no compiler on SteamOS, so it is Python and ctypes:
+libEGL, libGLESv2, libgbm, libva, libpipewire and FFmpeg's libavcodec/libavutil/libavformat.
 FFmpeg's structures are reached by offset, from FFmpeg 8.1 and 9.0 headers (MAJORS;
 FFmpeg keeps public layouts within a major version), and checked against fields its
 options and functions set (check()). Another major: exit EXIT_UNSUPPORTED, and the
-plugin records the old way.
+plugin records through GStreamer.
 
-Protocol on --socket-fd (SOCK_SEQPACKET): send FRAME_REQUEST, get FRAME_REPLY with
-one fd per buffer plane (SCM_RIGHTS), or ok 0 and none. With --planes send
-PLANES_REQUEST, get PLANES_COUNT and that many PLANE_REPLYs, with all their fds.
+Protocol on --socket-fd (SOCK_SEQPACKET), with --planes: send PLANES_REQUEST, get
+PLANES_COUNT and that many PLANE_REPLYs, with one fd per buffer plane (SCM_RIGHTS).
 COMPOSITED and APART tell the plugin what gamescope does, and GAME_IS_HDR that an HDR
 game's picture has come where there was none before, without an answer.
 SCREEN_CHANGED and the new mode (SCREEN_MODE), once the screen is another one (a
@@ -36,7 +33,8 @@ monitor plugged in or out, or HDR turned on or off for it), gets the shaders for
 
 stderr speaks like the plugin's ffmpeg captures (ProcessLog): "[info] ... start:
 <real time>" for the first frame, "frame=N" as frames are encoded, "[error] ..."
-on failure. SIGINT or SIGTERM ends it, after the frames so far are written.
+on failure, and before that "progress=end", as nothing more is recorded: ending the file
+can take a slow card long (say_over). SIGINT or SIGTERM ends it, after the frames so far are written.
 
 --sound and --mic record the game's sound and the microphone too, each into a Matroska
 file of its own (sound.py, in threads), from before the video's first frame to after its
@@ -51,24 +49,34 @@ SECONDS, as many of them as BYTES hold, are kept in files without names in DIR, 
 (Replay). --output's, --sound's and --mic's PATHs are then names in the folder of each
 save. Asked for on stdin too: {"save": FOLDER} writes what is kept into FOLDER, there
 already, with the tracks' start times (STARTS_FILE), and is answered on stderr with
-"saved" or "not saved" and JSON, FOLDER locked (flock) until then; {"keep": DIR, "bytes":
-BYTES} keeps what comes from then on in DIR; {"forget": TIME} lets go of what is kept from
-before TIME (real, in seconds), as of another game, while the recording goes on.
+"saved" or "not saved" and JSON, FOLDER locked (flock) until then, and what is kept begins
+anew. With "back": SECONDS as well it is only the last SECONDS, from the keyframe before
+them up to now, and all that is kept stays. {"keep": DIR, "bytes": BYTES} keeps what comes
+from then on in DIR; {"forget": TIME} lets go of what is kept from before TIME (real, in
+seconds), as of another game, while the recording goes on.
 {"record": FOLDER} has a recording made of it as well, in FOLDER, there already, from the
 next keyframe on (Recorded): the files of a capture without --replay, with STARTS_FILE. It
 is answered with "recording" and JSON at its first frame; {"record": null} ends it, and
 "recorded" and JSON tell that its files are whole, or what ended it before.
 
+--view all|game: with --planes, what the replay shows of the screen (View): all of it, or the
+game without what gamescope and Steam put over it. Asked for on stdin as well: {"view":
+"all"}, "game", also as another game comes in front, or "hold" for the game's last picture
+while none is. With --pipewire it is "all" or the game's number (StreamView), whatever is in
+front. A recording made of the replay has all of the screen, and so has the replay then.
+
+--picture AVIF WxH PNG: one HDR10 picture converted to SDR through --shader-fd, for the
+HDR screenshots; nothing is recorded.
+
 --size WxH: the video's size, the picture scaled into it; else it is the screen's.
 
 usage: zerocopy.py --check
-       zerocopy.py --output PATH --socket-fd N [--shader-fd N] --in-mode {0,1,2} --kbps K [--fps F]
-                   [--size WxH] [--render-node PATH]
+       zerocopy.py --picture AVIF WxH PNG --shader-fd N [--render-node PATH]
        zerocopy.py --output PATH --socket-fd N --planes CARD --kbps K [--fps F] [--size WxH]
                    [--render-node PATH] [--hook KIND FD IN_MODE]... [--hdr]
        zerocopy.py --output PATH --pipewire WxH --kbps K [--fps F] [--render-node PATH]
        each with [--video-codec {h264,hevc,hdr10}] [--hdr-peak NITS] [--sound DEVICE PATH] [--mic DEVICE PATH [--mic-mono]] [--audio-codec {aac,opus}] [--audio-kbps K]
-                 [--replay SECONDS BYTES DIR]
+                 [--replay SECONDS BYTES DIR [--view {all,game,APP}]]
 """
 import argparse
 import array
@@ -90,11 +98,6 @@ import threading
 import time
 
 RENDER_NODE = "/dev/dri/renderD128"
-FRAME_REQUEST = b"n"
-# ok, fb id, width, height, DRM fourcc, modifier, buffer planes, offsets[4],
-# pitches[4], display planes with a framebuffer.
-FRAME_REPLY = struct.Struct("<IIIIIQI4I4II")
-MAX_PLANES = 4
 PLANES_REQUEST = b"p"
 # Said to the plugin without an answer: gamescope composites the screen into one
 # picture from here on, or shows its planes apart again.
@@ -115,7 +118,7 @@ EXIT_UNSUPPORTED = 3
 NO_SOUND = "zerocopy: no sound here: "
 # The plugin kills this STOP_TIMEOUT_SEC (10) after asking it to end.
 SOUND_STOP_SEC = 3
-# Without a framebuffer for this long, capture has failed (kmsgrab ends at once).
+# Without a picture for this long, capture has failed.
 NO_FRAME_LIMIT_SEC = 1.0
 # Longer while the screen changes to another one. A monitor unplugged and plugged in,
 # four changes: a plane was lit all along, refreshes could not be waited for during
@@ -124,12 +127,16 @@ SCREEN_CHANGE_LIMIT_SEC = 5.0
 # How often the screen's output is looked at for HDR turned on or off, which keeps
 # the mode. gamescope tells it on its own X property 37-52 ms before (2026-12-17).
 OUTPUT_CHECK_SEC = 0.05
+# After gamescope tells of the game in front, Steam's picture is on its plane for about a
+# frame more, and then both blend into each other, composited, for 0.22 s (2026-12-30).
+VIEW_SETTLE_SEC = 0.1
+VIEW_FADE_SEC = 0.4
+VIEW_LIMIT_SEC = 0.5  # for all of the screen to be in the video, before a recording of it
 PROGRESS_EVERY_SEC = 0.5
 SURFACES = 8
-# Screen keeps textures for this many framebuffers, the least recently drawn
-# going first: gamescope cycles through 3 (Deck OLED, 2026-12-12), and one that
-# makes new ones of the same size would otherwise pin the old ones in memory until
-# the capture ends.
+# Stream keeps textures for this many of the stream's buffers, the least recently drawn
+# going first: gamescope cycles through a few, and one that makes new ones would
+# otherwise pin the old ones in memory until the capture ends.
 TEXTURES = 8
 
 # gamescope sends a frame only when the app in front draws one, so a paused app
@@ -162,13 +169,12 @@ EARLY, LATE = 0.6, 0.6
 # it went on, minutes of it, and the sound was off (2026-12-24). So a picture is drawn
 # once and encoded for all the frames due.
 
-# What libplacebo does before the plugin's shader runs (HDR_INPUT_FILTER and
-# HDR_PQ_INPUT_FILTER, then a BT.709 output): BT.2020 to BT.709 primaries in linear
-# light, from gamma 2.2 (IN_GAMMA22, Deck OLED) or PQ (IN_PQ). IN_NONE: the shader
+# What a picture goes through before the plugin's shader: BT.2020 to BT.709 primaries in
+# linear light, from gamma 2.2 (IN_GAMMA22, Deck OLED) or PQ (IN_PQ). IN_NONE: the shader
 # reads the buffer as it is, and its own gamut matrix maps the primaries (Deck
-# OLED's panel primaries, or a narrow display's SDR from BT.2020). Colors outside BT.709 are clipped, as libplacebo
-# does there (gamut_mode=clip on both paths). IN_SCRGB: an HDR game's half floats,
-# BT.709 already, linear, 1.0 for 80 nits; for a shader that takes PQ.
+# OLED's panel primaries, or a narrow display's SDR from BT.2020). Colors outside BT.709
+# are clipped. IN_SCRGB: an HDR game's half floats, BT.709 already, linear, 1.0 for 80
+# nits; for a shader that takes PQ.
 IN_NONE, IN_GAMMA22, IN_PQ, IN_SCRGB = 0, 1, 2, 3
 # BT.709 RGB from BT.2020 RGB, D65 (main.xyz_from_rgb; tests check it).
 TO_709 = ((1.6604910021084347, -0.5876411387885496, -0.07284986331988484),
@@ -198,6 +204,15 @@ def say(text):
 
 def log(level, text):
     say(f"[{level}] {text}")
+
+
+def say_over():
+    """Nothing more is recorded, told before the file is closed: a FAT card's holds that up
+    until all of it is written (12 s, 2027-01-01), and it looked like a recording meanwhile."""
+    try:
+        say("progress=end")
+    except OSError:
+        pass  # the plugin was killed
 
 
 # ---- OpenGL ES on a GBM device, with DMA-BUF images ----
@@ -283,6 +298,16 @@ class Gles:
             gl.glTexParameteri(GL_TEXTURE_2D, name, 0x812F)
         return texture.value
 
+    def pixels(self, width, height, pixels):
+        """A texture of 8-bit RGBA."""
+        gl, texture = self.gl, C.c_uint()
+        gl.glGenTextures(1, C.byref(texture))
+        gl.glBindTexture(GL_TEXTURE_2D, texture)
+        gl.glTexImage2D(GL_TEXTURE_2D, 0, 0x8058, width, height, 0, 0x1908, 0x1401, pixels)  # RGBA8
+        for name in (0x2802, 0x2803):  # wrap: clamp to edge
+            gl.glTexParameteri(GL_TEXTURE_2D, name, 0x812F)
+        return texture.value
+
     def delete_texture(self, texture):
         self.gl.glDeleteTextures(1, C.byref(C.c_uint(texture)))
 
@@ -343,8 +368,7 @@ def mat3_glsl(rows):
 
 
 def conversion(in_mode):
-    """GLSL to_hook(): a color of the buffer as the plugin's shader expects it, what
-    libplacebo does before it on the ffmpeg path."""
+    """GLSL to_hook(): a color of the buffer as the plugin's shader expects it (IN_*)."""
     return f"""const int IN_MODE = {int(in_mode)};
 const mat3 TO_709 = {mat3_glsl(TO_709)};
 vec3 pq_eotf(vec3 e) {{
@@ -378,14 +402,15 @@ SCALED = """vec4 scaled(sampler2D t, vec2 uv, vec2 step) {
 """
 
 
-def fragment_shaders(hook, in_mode, fitted=False):
-    """(Y, UV) fragment shaders around a libplacebo hook's text. fitted: the picture
-    scaled into the place given (x, y, width, height), black around it; otherwise
-    it is taken pixel for pixel."""
+def color_shader(hook, in_mode, fitted=False):
+    """What the fragment shaders around a libplacebo hook's text begin with: color_at(),
+    the converted picture, and frag, to put it in. fitted: the picture scaled into the
+    place given (x, y, width, height), black around it; otherwise it is taken pixel for
+    pixel."""
     fetch = ("""vec2 uv = (vec2(at) + 0.5 - place.xy) / place.zw;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec4(0.0, 0.0, 0.0, 1.0);
     vec4 c = scaled(src, uv, 1.0 / place.zw);""" if fitted else "vec4 c = texelFetch(src, at, 0);")
-    common = f"""#version 300 es
+    return f"""#version 300 es
 precision highp float;
 uniform sampler2D src;
 uniform vec4 place;
@@ -400,6 +425,11 @@ const vec3 KY = vec3(0.2126, 0.7152, 0.0722);
 vec3 color_at(ivec2 at) {{ hook_at = at; return clamp(hook().rgb, 0.0, 1.0); }}
 out vec4 frag;
 """
+
+
+def fragment_shaders(hook, in_mode, fitted=False):
+    """(Y, UV) fragment shaders of a video's frame (color_shader)."""
+    common = color_shader(hook, in_mode, fitted)
     luma = common + """
 void main() {
     vec3 c = color_at(ivec2(gl_FragCoord.xy));
@@ -1106,15 +1136,16 @@ class Lock:
 
 class Save:
     """What was asked for in folder: groups, from the first on, up to end in the video's
-    ticks. That is the keyframe after asked, once there is one. The folder is locked until
-    it is written."""
+    ticks. That is the keyframe after asked, once there is one, or asked itself where the
+    replay goes on with what it has (Replay.save). The folder is locked until it is
+    written."""
 
     def __init__(self, folder, groups, asked):
         self.folder, self.groups, self.asked, self.end = folder, groups, asked, None
         self.lock = Lock(folder)
 
     def hold(self, groups):
-        self.groups += [group for group in groups if group not in self.groups]
+        self.groups += [group for group in groups if group not in self.groups and group.first >= self.groups[0].first]
 
 
 class Recorded:
@@ -1242,6 +1273,8 @@ class Recorded:
         with self.lock:
             self.over = True
         self.write_starts()
+        if self.error or replay.over():  # by itself, told before its files are closed (say_over)
+            self.tell("info", "ending", {"folder": self.folder})
         for name in list(self.held):
             self.hold(name, None)
         for muxer, _ in self.files.values():
@@ -1316,8 +1349,9 @@ def give_back_memory():
 class Replay:
     """The last seconds of a recording, encoded, up to limit bytes: whole groups, from a
     keyframe on, so up to 2 s more than asked for. A save takes what is there, and it
-    begins anew with the frame after it. A thread writes the groups, as Muxer's does, and
-    another one the saves, one after another, while the recording goes on."""
+    begins anew with the frame after it, unless only the last of it was asked for. A thread
+    writes the groups, as Muxer's does, and another one the saves, one after another, while
+    the recording goes on."""
 
     def __init__(self, seconds, limit, folder):
         keep_little_memory()
@@ -1453,16 +1487,22 @@ class Replay:
                 self.size -= dropped[-1].size
             self.changed.notify_all()
 
-    def save(self, folder):
-        """Ask for what is kept now in folder, and begin anew."""
+    def save(self, folder, back=None):
+        """Ask for what is kept now in folder, and begin anew; with back for that many of
+        the last seconds, and go on with all there is."""
         with self.lock:
             video = self.tracks.get("video")
             save = Save(folder, list(self.groups) if self.forgotten is None else [], video.given if video else 0)
             self.saves.append(save)
             if save.groups:
-                self.uncut.append(save)
                 self.open.append(save)
-                video.key_wanted = True
+                if back is None:
+                    self.uncut.append(save)
+                    video.key_wanted = True
+                else:
+                    save.end = video.given
+                    while len(save.groups) > 1 and save.end - save.groups[1].first >= back * video.rate:
+                        save.groups.pop(0)
             self.changed.notify_all()
 
     def record(self, folder):
@@ -1634,7 +1674,7 @@ class Replay:
     def asked(self, command):
         """Do what a line on stdin asks (listen)."""
         if "save" in command:
-            self.save(os.fspath(command["save"]))
+            self.save(os.fspath(command["save"]), command.get("back"))
         elif "record" in command:
             self.record(None if command["record"] is None else os.fspath(command["record"]))
         elif "forget" in command:
@@ -1651,51 +1691,6 @@ class Replay:
             threads = self.threads + [recording.thread for recording in self.recordings]
         for thread in threads:
             thread.join()
-
-
-# ---- The framebuffers, from the plugin ----
-
-class Screen:
-    """Framebuffers asked for on a socket, each made a texture once (by fb id and
-    the DMA-BUF's inode, as gamescope cycles through a few), up to TEXTURES."""
-
-    def __init__(self, gles, sock):
-        self.gles, self.sock = gles, sock
-        self.textures = {}
-        self.format = None
-
-    def grab(self):
-        """The framebuffer's texture, or None if there is none now."""
-        self.sock.send(FRAME_REQUEST)
-        message, fds, _, _ = socket.recv_fds(self.sock, FRAME_REPLY.size, MAX_PLANES)
-        try:
-            if not message:
-                raise RuntimeError("the plugin closed the screen socket")
-            reply = FRAME_REPLY.unpack(message)
-            ok, fb_id, width, height, format_, modifier, planes = reply[:7]
-            if not ok or len(fds) != planes or not planes:
-                return None
-            shape = (width, height, format_, modifier)
-            if self.format is None:
-                self.format = shape
-            elif shape != self.format:
-                # As kmsgrab: "framebuffer format changed" ends the capture.
-                raise RuntimeError("the screen's framebuffer format changed")
-            key = (fb_id, os.fstat(fds[0]).st_ino)
-            texture = self.textures.pop(key, None)
-            if texture is None:
-                image = self.gles.image(fds, format_, width, height, reply[7:7 + planes], reply[11:11 + planes],
-                                        modifier)
-                texture = self.gles.texture(image)
-                self.gles.destroy_image(self.gles.display, image)
-                while len(self.textures) >= TEXTURES:
-                    # The dict keeps the order they were last drawn in.
-                    self.gles.delete_texture(self.textures.pop(next(iter(self.textures))))
-            self.textures[key] = texture
-            return texture
-        finally:
-            for fd in fds:
-                os.close(fd)
 
 
 # ---- The screen's KMS planes ----
@@ -2150,7 +2145,7 @@ SCRGB_FORMATS = {fourcc("XB4H"), fourcc("AB4H")}
 
 class Planes:
     """The screen's planes as layers for Compositor. Their buffers come from the
-    plugin, each made a texture once (as Screen does) and then found by the fb id a
+    plugin, each made a texture once and then found by the fb id a
     plane shows. hdr: the game is HDR as the recording begins, for a picture of
     gamescope's own before any of the game's. use: given the shaders for another
     screen (Compositor.use). frame: the video's size, else the first screen's; the
@@ -2345,6 +2340,54 @@ class Planes:
         return layers[:MAX_LAYERS], lit[game]
 
 
+VIEWS = ("all", "game", "hold")
+HELD = object()  # in place of a picture: the last one goes on
+
+
+class View:
+    """What the video shows of the screen: a replay can be of the game alone. listen's thread
+    sets it, and record_planes asks."""
+
+    def __init__(self, what="all"):
+        self.asked = what, float("-inf")  # one of VIEWS, and since when a game is back in front
+        self.recorded = False   # a recording is made of it too: all of the screen
+        self.whole = threading.Event()  # that is in the video by now
+
+    def show(self, what):
+        if what not in VIEWS:
+            raise ValueError(f"no such view: {what}")
+        # From all of the screen the game goes on as it is: only one that was not there comes back.
+        back = what == "game" and self.asked[0] != "all"
+        self.asked = what, time.monotonic() if back else float("-inf")
+
+    def record(self, on):
+        """Before a recording begins, so that its first frame has all of the screen; and after
+        its end."""
+        self.whole.clear()
+        self.recorded = on
+        if on and self.asked[0] != "all":
+            self.whole.wait(VIEW_LIMIT_SEC)
+
+    def now(self):
+        """Changes with what is to be shown."""
+        return self.recorded, self.asked
+
+    def of(self, picture, now):
+        """What is shown of Planes.picture's: as much of it, or HELD. The game is what is on the
+        primary plane; what else there is cannot be told apart, so a window of its own goes too.
+        Where gamescope composites (a mouse cursor), there is nothing to leave out."""
+        what, back = self.asked
+        if picture is None or self.recorded or what == "all":
+            return picture
+        if what == "hold" or now - back < VIEW_SETTLE_SEC:
+            return HELD
+        layers, game = picture
+        own = [layer for layer in layers if layer[2].primary]
+        if any(layer[2].composited for layer in own):
+            return HELD if now - back < VIEW_FADE_SEC else picture
+        return own, game
+
+
 class Rate:
     """Whether the game's pictures come well faster than the recording's frames. One
     too early for the next frame is then left unread: another comes in time."""
@@ -2360,18 +2403,28 @@ class Rate:
                 and (len(self.times) - 1) / (self.times[-1] - self.times[0]) > self.limit)
 
 
-def record_planes(display, planes, compositor, encoder, fps, stop):
+def record_planes(display, planes, compositor, encoder, fps, stop, view=None):
     """The screen's planes as video from encoder until stop has something in it. Each
     new picture of the game is read at the refresh that shows it, before the game
     gets the buffer back, and waits as a drawn surface for its frame (Pacer). What
     moves over a still game is read again for every frame, or for all that are due."""
-    def read():
-        picture = planes.picture(time.monotonic())
-        return picture and (encoder.prepare(lambda target: compositor.draw(picture[0], target)), picture[1])
+    view = view or View()
 
+    def draw(layers):
+        return encoder.prepare(lambda target: compositor.draw(layers, target))
+
+    def read():
+        now = time.monotonic()
+        picture = view.of(planes.picture(now), now)
+        return picture if picture is None or picture is HELD else (draw(picture[0]), picture[1])
+
+    drawn_as = view.now()
     first = read()
+    if first is HELD:
+        first = draw([]), None  # black: there is no last one
+    of_all = False  # the last picture is of all of the screen, no game's to go on with
     if first is None:
-        # The plugin starts again on the composited screen either way; the log says why.
+        # The plugin goes over to PipeWire either way; the log says why.
         if planes.forced:
             raise RuntimeError(f"the screen's first picture cannot be read: {planes.forced}")
         raise RuntimeError("nothing on the screen")
@@ -2383,13 +2436,21 @@ def record_planes(display, planes, compositor, encoder, fps, stop):
         last, seen_at = shown, pacer.start
         while not stop:
             now = time.monotonic()
+            if view.now() != drawn_as and encoder.frames_sent:
+                # What waits for its frame was drawn as it is no longer to be shown.
+                drawn_as, shown = view.now(), None
+                if held is not None:
+                    encoder.discard(held)
+                    held = None
             game = planes.game()
             if game and game != last:
                 last = game
                 rate.note(now)
             if game and game != shown and not (rate.above() and (now - pacer.start) * fps < pacer.frames - EARLY):
                 newer = read()
-                if newer is not None:
+                if newer is HELD:
+                    shown = game  # until its next picture
+                elif newer is not None:
                     if held is not None:
                         encoder.discard(held)
                     held, shown = newer
@@ -2399,7 +2460,14 @@ def record_planes(display, planes, compositor, encoder, fps, stop):
             due = pacer.due(now)
             if due and held is None:
                 again = read()
-                if again is not None:
+                if again is HELD and of_all:
+                    held = draw([])
+                    seen_at = now
+                elif again is HELD:
+                    encoder.again(due)
+                    progress.frame(encoder.frames_sent, now)
+                    seen_at, due = now, 0
+                elif again is not None:
                     held, shown = again
                     seen_at = now
                 else:
@@ -2412,6 +2480,9 @@ def record_planes(display, planes, compositor, encoder, fps, stop):
                 frame, held = held, None
                 encoder.send(frame, due)
                 progress.frame(encoder.frames_sent, now)
+                of_all = drawn_as[0] or drawn_as[1][0] == "all"
+                if drawn_as[0]:
+                    view.whole.set()
             try:
                 display.wait()
             except OSError:  # a signal, or the display between two modes
@@ -2433,41 +2504,240 @@ def buffer_fits(size, width, height, offset, pitch):
     return row <= pitch < row + 256 and offset + pitch * (height - 1) + row <= size
 
 
-class Stream:
-    """The stream's frames as textures, through GStreamer. Each frame is held
-    until the next is taken: gamescope may draw into its buffer again after."""
+# libpipewire's own structures and constants (its ABI is stable within libpipewire-0.3),
+# as far as they are used here.
+class PwChunk(C.Structure):
+    _fields_ = [("offset", C.c_uint32), ("size", C.c_uint32), ("stride", C.c_int32), ("flags", C.c_int32)]
 
-    def __init__(self, gles):
-        self.gles, self.textures, self.held = gles, {}, None
+
+class PwData(C.Structure):
+    _fields_ = [("type", C.c_uint32), ("flags", C.c_uint32), ("fd", C.c_int64), ("mapoffset", C.c_uint32),
+                ("maxsize", C.c_uint32), ("data", C.c_void_p), ("chunk", C.POINTER(PwChunk))]
+
+
+class SpaBuffer(C.Structure):
+    _fields_ = [("n_metas", C.c_uint32), ("n_datas", C.c_uint32), ("metas", C.c_void_p), ("datas", C.POINTER(PwData))]
+
+
+class PwBuffer(C.Structure):  # its beginning
+    _fields_ = [("buffer", C.POINTER(SpaBuffer))]
+
+
+class PwStreamEvents(C.Structure):
+    _fields_ = [("version", C.c_uint32), ("destroy", C.c_void_p),
+                ("state_changed", C.CFUNCTYPE(None, C.c_void_p, C.c_int, C.c_int, C.c_char_p)),
+                ("control_info", C.c_void_p), ("io_changed", C.c_void_p),
+                ("param_changed", C.CFUNCTYPE(None, C.c_void_p, C.c_uint32, C.c_void_p)),
+                ("add_buffer", C.c_void_p),
+                ("remove_buffer", C.CFUNCTYPE(None, C.c_void_p, C.c_void_p)),
+                ("process", C.CFUNCTYPE(None, C.c_void_p)),
+                ("drained", C.c_void_p), ("command", C.c_void_p), ("trigger_done", C.c_void_p)]
+
+
+PW_STATE_ERROR, PW_STATE_UNCONNECTED = -1, 0
+PW_AUTOCONNECT = 1
+PW_ANY = 0xffffffff
+SPA_DMABUF = 3
+SPA_CHUNK_CORRUPTED = 1
+# SPA's types, and the parameters' keys.
+SPA_ID, SPA_INT, SPA_LONG, SPA_OBJECT, SPA_CHOICE = 3, 4, 5, 15, 19
+SPA_CHOICE_FLAGS = 4
+SPA_MANDATORY = 1 << 3
+FORMAT_OBJECT, BUFFERS_OBJECT = 0x40003, 0x40004
+ENUM_FORMAT, FORMAT, BUFFERS = 3, 4, 5
+MEDIA_TYPE, MEDIA_SUBTYPE, VIDEO_FORMAT, VIDEO_MODIFIER, VIDEO_SIZE = 1, 2, 0x20001, 0x20002, 0x20003
+BUFFERS_DATA_TYPE = 6
+# gamescope's own (SPA_FORMAT_VIDEO_gamescope_focus_appid): whose windows the stream shows,
+# without what is over them; 0: all of the screen. As Steam's own recording asks for.
+VIDEO_FOCUS_APP = 0x70001
+VIDEO, RAW, BGRX = 2, 1, 8
+
+
+def libpipewire():
+    try:
+        pw = C.CDLL("libpipewire-0.3.so.0")
+        pointer, number, text = C.c_void_p, C.c_uint32, C.c_char_p
+        for name, result, arguments in (
+                ("pw_init", None, [pointer, pointer]), ("pw_thread_loop_new", pointer, [text, pointer]),
+                ("pw_thread_loop_get_loop", pointer, [pointer]), ("pw_thread_loop_start", C.c_int, [pointer]),
+                ("pw_thread_loop_stop", None, [pointer]), ("pw_thread_loop_destroy", None, [pointer]),
+                ("pw_thread_loop_lock", None, [pointer]), ("pw_thread_loop_unlock", None, [pointer]),
+                ("pw_properties_new_string", pointer, [text]),
+                ("pw_stream_new_simple", pointer, [pointer, text, pointer, pointer, pointer]),
+                ("pw_stream_connect", C.c_int, [pointer, C.c_int, number, C.c_int, pointer, number]),
+                ("pw_stream_update_params", C.c_int, [pointer, pointer, number]),
+                ("pw_stream_dequeue_buffer", pointer, [pointer]), ("pw_stream_queue_buffer", C.c_int, [pointer, pointer]),
+                ("pw_stream_destroy", None, [pointer])):
+            function = getattr(pw, name)
+            function.restype, function.argtypes = result, arguments
+    except (OSError, AttributeError) as error:
+        raise RuntimeError(f"no libpipewire: {error}") from error
+    pw.pw_init(None, None)
+    return pw
+
+
+def pod(kind, body):
+    """A value as SPA has it: its size and type, and itself in whole 8 bytes."""
+    return struct.pack("=II", len(body), kind) + body + bytes(-len(body) % 8)
+
+
+def pod_object(kind, param, *properties):
+    """properties: (key, flags, pod)."""
+    return pod(SPA_OBJECT, struct.pack("=II", kind, param) + b"".join(
+        struct.pack("=II", key, flags) + value for key, flags, value in properties))
+
+
+def pod_properties(address):
+    """{key: value's body} of the object there; of a choice, its first value, which is the one it stands for."""
+    size, _ = struct.unpack("=II", C.string_at(address, 8))
+    body, at, found = C.string_at(address + 8, size), 8, {}
+    while at + 16 <= size:
+        key, _, length, kind = struct.unpack_from("=IIII", body, at)
+        value = body[at + 16:at + 16 + length]
+        if kind == SPA_CHOICE:  # its kind, flags, and the size and type of each of its values
+            value = value[16:16 + struct.unpack_from("=I", value, 8)[0]]
+        found[key] = value
+        at += 16 + length + -length % 8
+    return found
+
+
+def stream_format(app):
+    """What gamescope's stream is asked for: XR24, linear, which is all it offers in DMA-BUFs."""
+    def ids(value):
+        return pod(SPA_ID, struct.pack("=I", value))
+    return pod_object(FORMAT_OBJECT, ENUM_FORMAT, (MEDIA_TYPE, 0, ids(VIDEO)), (MEDIA_SUBTYPE, 0, ids(RAW)),
+                      (VIDEO_FORMAT, 0, ids(BGRX)), (VIDEO_MODIFIER, SPA_MANDATORY, pod(SPA_LONG, struct.pack("=q", 0))),
+                      (VIDEO_FOCUS_APP, 0, pod(SPA_LONG, struct.pack("=q", app))))
+
+
+def stream_buffers():
+    """In DMA-BUFs only."""
+    kinds = 1 << SPA_DMABUF
+    return pod_object(BUFFERS_OBJECT, BUFFERS, (BUFFERS_DATA_TYPE, 0, pod(
+        SPA_CHOICE, struct.pack("=IIIIii", SPA_CHOICE_FLAGS, 0, 4, SPA_INT, kinds, kinds))))
+
+
+class Stream:
+    """The stream's frames as textures, through libpipewire. Each frame is held until the
+    next is taken: gamescope may draw into its buffer again after.
+
+    app: the game to show alone, 0 for all of the screen (focus). The stream is one for all
+    who take it: a later one gets what the first asked for, and all get what the last to
+    change it did. So it is not changed where another, as Steam's own recording, was there
+    first or is seen to have changed it (shared).
+
+    libpipewire calls in from its own thread, its loop locked. It is locked here as well
+    for what belongs to the stream, and ready is never waited for with it."""
+
+    def __init__(self, gles, app=0):
+        self.gles, self.textures = gles, {}
         self.misfits = 0  # frames in a row that did not fit their buffers
+        self.size, self.app, self.asked, self.shared = None, None, app, False
+        self.passing = set()  # the apps before, until the one asked for is there
+        self.newest = self.held = None  # buffers of the stream's
+        self.error, self.ready = "", threading.Condition()
+        self.pw = pw = libpipewire()
+        self.events = PwStreamEvents(version=2)
+        for name in ("state_changed", "param_changed", "remove_buffer", "process"):
+            setattr(self.events, name, dict(PwStreamEvents._fields_)[name](getattr(self, name)))
+        self.loop = pw.pw_thread_loop_new(b"screen-recorder", None)
+        # Not to another source, a camera say, where gamescope's is not there or goes.
+        self.stream = self.loop and pw.pw_stream_new_simple(
+            pw.pw_thread_loop_get_loop(self.loop), b"screen-recorder", pw.pw_properties_new_string(
+                b"media.type=Video media.category=Capture media.role=Screen target.object=gamescope "
+                b"node.dont-reconnect=true node.dont-fallback=true"), C.byref(self.events), None)
+        if not self.stream or pw.pw_stream_connect(
+                self.stream, 0, PW_ANY, PW_AUTOCONNECT, *self.params(stream_format(app))) < 0 or pw.pw_thread_loop_start(self.loop) < 0:
+            raise RuntimeError("PipeWire cannot be connected to")
+
+    def params(self, *pods):
+        """As libpipewire takes them, which copies them."""
+        self.pods = [C.create_string_buffer(each, len(each)) for each in pods]
+        return (C.c_void_p * len(pods))(*map(C.addressof, self.pods)), len(pods)
+
+    def state_changed(self, _, before, state, error):
+        if state == PW_STATE_ERROR or state == PW_STATE_UNCONNECTED and before != PW_STATE_UNCONNECTED:
+            with self.ready:
+                self.error = self.error or (f"PipeWire: {error.decode(errors='replace')}" if error else "the PipeWire stream ended")
+                self.ready.notify()
+
+    def param_changed(self, _, param, value):
+        if param != FORMAT or not value:
+            return
+        told = pod_properties(value)
+        if told.get(VIDEO_FORMAT) != struct.pack("=I", BGRX) or VIDEO_MODIFIER not in told:
+            # It is another's, which was there first: no frame of it could be read, or none comes.
+            with self.ready:
+                self.error = self.error or "the PipeWire stream is in another's format"
+                self.ready.notify()
+            return
+        self.size = struct.unpack("=II", told[VIDEO_SIZE])
+        self.app = struct.unpack("=q", told[VIDEO_FOCUS_APP])[0] if VIDEO_FOCUS_APP in told else 0
+        if self.app == self.asked:
+            self.passing.clear()
+        elif self.app not in self.passing and not self.shared:
+            self.shared = True
+            log("warning", f"zerocopy: the stream is another's too, and shows app {self.app} for it")
+        self.pw.pw_stream_update_params(self.stream, *self.params(stream_buffers()))
+
+    def remove_buffer(self, _, buffer):
+        with self.ready:
+            if self.newest == buffer:
+                self.newest = None
+            if self.held == buffer:
+                self.held = None
+
+    def process(self, _):
+        """Keep the newest frame, of what is asked for by now."""
+        while buffer := self.pw.pw_stream_dequeue_buffer(self.stream):
+            unwanted = buffer
+            chunk = C.cast(buffer, C.POINTER(PwBuffer)).contents.buffer.contents.datas[0].chunk.contents
+            if not chunk.flags & SPA_CHUNK_CORRUPTED and (self.shared or self.app == self.asked):
+                with self.ready:
+                    unwanted, self.newest = self.newest, buffer
+                    self.ready.notify()
+            if unwanted:
+                self.pw.pw_stream_queue_buffer(self.stream, unwanted)
+
+    def focus(self, app):
+        """Show app alone from the next frame on: none is pulled any more of what was shown before.
+        gamescope sends one within about 20 ms, also of a still game (2026-12-31)."""
+        if self.shared or app == self.asked:
+            return
+        self.pw.pw_thread_loop_lock(self.loop)
         try:
-            import gi
-            for name in ("Gst", "GstApp", "GstAllocators", "GstVideo"):
-                gi.require_version(name, "1.0")
-            # GstApp gives the sink its methods.
-            from gi.repository import GLib, Gst, GstAllocators, GstApp, GstVideo  # noqa: F401
-        except (ImportError, ValueError) as error:
-            raise RuntimeError(f"no GStreamer for Python: {error}") from error
-        self.gst, self.allocators, self.video = Gst, GstAllocators, GstVideo
-        Gst.init(None)
-        try:
-            self.pipe = Gst.parse_launch(
-                "pipewiresrc target-object=gamescope ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=XR24 "
-                "! appsink name=sink sync=false max-buffers=2 drop=true")
-        except GLib.Error as error:
-            raise RuntimeError(f"GStreamer: {error.message}") from error
-        self.sink, self.bus = self.pipe.get_by_name("sink"), self.pipe.get_bus()
-        self.pipe.set_state(Gst.State.PLAYING)
+            # What was asked for just before may still be told of.
+            self.passing |= {self.app, self.asked}
+            self.asked = app
+            if self.newest:
+                self.pw.pw_stream_queue_buffer(self.stream, self.newest)
+                self.newest = None
+            self.pw.pw_stream_update_params(self.stream, *self.params(stream_format(app)))
+        finally:
+            self.pw.pw_thread_loop_unlock(self.loop)
 
     def pull(self, timeout):
         """The newest frame as (texture, (width, height)), or None if none comes in
         timeout seconds."""
         until = time.monotonic() + timeout
         while True:
-            sample = self.sample(until - time.monotonic())
-            if sample is None:
-                return None
-            picture = self.picture(sample)
+            with self.ready:
+                while not self.newest:
+                    if self.error:
+                        raise RuntimeError(self.error)
+                    left = until - time.monotonic()
+                    if left <= 0 or not self.ready.wait(left):
+                        return None
+            self.pw.pw_thread_loop_lock(self.loop)
+            try:
+                if not self.newest:  # its buffer was just taken back
+                    continue
+                if self.held:
+                    self.pw.pw_stream_queue_buffer(self.stream, self.held)
+                self.held, self.newest = self.newest, None
+                picture = self.picture(C.cast(self.held, C.POINTER(PwBuffer)).contents.buffer.contents.datas[0])
+            finally:
+                self.pw.pw_thread_loop_unlock(self.loop)
             if picture is not None:
                 self.misfits = 0
                 return picture
@@ -2475,42 +2745,44 @@ class Stream:
             if self.misfits > MISFIT_LIMIT:
                 raise RuntimeError("the PipeWire stream's size is not its buffers'")
 
-    def sample(self, timeout):
-        sample = self.sink.try_pull_sample(int(max(timeout, 0) * 1e9))
-        if sample is None:
-            message = self.bus.pop_filtered(self.gst.MessageType.ERROR | self.gst.MessageType.EOS)
-            if message is not None:
-                raise RuntimeError("the PipeWire stream ended" if message.type == self.gst.MessageType.EOS
-                                   else f"PipeWire: {message.parse_error()[0].message}")
-        return sample
-
-    def picture(self, sample):
+    def picture(self, data):
         """The frame as pull returns it, or None when its buffer has another size."""
-        buffer = sample.get_buffer()
-        meta = self.video.buffer_get_video_meta(buffer)
-        memory = buffer.peek_memory(0)
-        if meta is None or not self.allocators.is_dmabuf_memory(memory):
+        if data.type != SPA_DMABUF:
             raise RuntimeError("the PipeWire stream is not in DMA-BUFs")
-        fd = self.allocators.dmabuf_memory_get_fd(memory)
-        if not buffer_fits(os.lseek(fd, 0, os.SEEK_END), meta.width, meta.height, meta.offset[0], meta.stride[0]):
+        fd, (width, height), chunk = data.fd, self.size, data.chunk.contents
+        if not buffer_fits(os.lseek(fd, 0, os.SEEK_END), width, height, chunk.offset, chunk.stride):
             return None
-        key = (os.fstat(fd).st_ino, meta.width, meta.height)
+        key = (os.fstat(fd).st_ino, width, height)
         texture = self.textures.pop(key, None)
         if texture is None:
-            # XR24, linear (modifier 0): all that gamescope offers.
-            image = self.gles.image([fd], fourcc("XR24"), meta.width, meta.height, [meta.offset[0]],
-                                    [meta.stride[0]], 0)
+            image = self.gles.image([fd], fourcc("XR24"), width, height, [chunk.offset], [chunk.stride], 0)
             texture = self.gles.texture(image)
             self.gles.destroy_image(self.gles.display, image)
             while len(self.textures) >= TEXTURES:
                 self.gles.delete_texture(self.textures.pop(next(iter(self.textures))))
         self.textures[key] = texture
-        self.held = sample
-        return texture, (meta.width, meta.height)
+        return texture, (width, height)
 
     def close(self):
-        self.held = None
-        self.pipe.set_state(self.gst.State.NULL)
+        self.pw.pw_thread_loop_lock(self.loop)
+        self.pw.pw_stream_destroy(self.stream)
+        self.pw.pw_thread_loop_unlock(self.loop)
+        self.pw.pw_thread_loop_stop(self.loop)
+        self.pw.pw_thread_loop_destroy(self.loop)
+
+
+class StreamView(View):
+    """View of gamescope's stream, which shows a game alone by its number: also while that is
+    not in front, and without what gamescope composites over it."""
+
+    def show(self, what):
+        if what != "all" and (type(what) is not int or what <= 0):
+            raise ValueError(f"no such view: {what}")
+        self.asked = what, float("-inf")
+
+    def app(self):
+        """For Stream."""
+        return 0 if self.recorded or self.asked[0] == "all" else self.asked[0]
 
 
 class Screenshot:
@@ -2542,13 +2814,7 @@ class Screenshot:
                                  "-pix_fmt", "rgba", "-"], input=data, capture_output=True, timeout=10).stdout
         if len(pixels) != width * height * 4:
             raise RuntimeError("the screenshot could not be read")
-        gl, texture = self.gles.gl, C.c_uint()
-        gl.glGenTextures(1, C.byref(texture))
-        gl.glBindTexture(GL_TEXTURE_2D, texture)
-        gl.glTexImage2D(GL_TEXTURE_2D, 0, 0x8058, width, height, 0, 0x1908, 0x1401, pixels)  # RGBA8
-        for name in (0x2802, 0x2803):  # wrap: clamp to edge
-            gl.glTexParameteri(GL_TEXTURE_2D, name, 0x812F)
-        return texture.value, (width, height)
+        return self.gles.pixels(width, height, pixels), (width, height)
 
     def close(self):
         if self.asked:
@@ -2557,10 +2823,36 @@ class Screenshot:
         shutil.rmtree(self.folder, ignore_errors=True)
 
 
+class Blank:
+    """In a Screenshot's place where that would have more than the game alone: black."""
+
+    def __init__(self, gles, size):
+        self.gles, self.size = gles, size
+
+    def picture(self):
+        return self.gles.pixels(*self.size, bytes(4 * self.size[0] * self.size[1])), self.size
+
+    def close(self):
+        pass
+
+
+def asked_anew(stream):
+    """The picture of an app that the stream is to show alone and sends nothing of, as of a
+    still game it has shown before, to a process that has ended: one comes with the change
+    from all of the screen, which has to be sent first (within 40 ms both, 2026-12-31)."""
+    app = stream.asked
+    stream.focus(0)
+    stream.pull(FIRST_FRAME_SEC)
+    stream.focus(app)
+    return stream.pull(FIRST_FRAME_SEC)
+
+
 def first_picture(stream, screenshot, stop):
-    """The stream's first frame, or a screenshot when it sends none, whichever is
-    there first; None when stopped before. Without either, it goes on waiting."""
+    """The stream's first frame, or a screenshot (or Blank) when it sends none, whichever
+    is there first; None when stopped before. Without either, it goes on waiting."""
     picture = stream.pull(FIRST_FRAME_SEC)
+    if picture is None and stream.asked and not stop:
+        picture = asked_anew(stream)
     shot = None
     try:
         if picture is None and not stop:
@@ -2617,27 +2909,38 @@ class Progress:
             self.reported = now
 
 
-def record_stream(gles, stream, args, stop, screenshot=None):
+def record_stream(gles, stream, args, stop, screenshot=None, view=None):
     """gamescope's stream (Stream) into args.output until stop has something in it."""
     converter = Converter(gles, "", IN_NONE)
     encoder = Encoder(gles, *args.pipewire, args.fps, args.kbps, args.output, args.render_node,
                       args.video_codec)
     try:
-        record_pictures(gles, stream, args, stop, screenshot, converter, encoder)
+        record_pictures(gles, stream, args, stop, screenshot, converter, encoder, view or StreamView())
+    except (RuntimeError, OSError):
+        say_over()
+        raise
     finally:
         encoder.close()
     say(f"frame={encoder.frames_sent}\nprogress=end")
 
 
-def record_pictures(gles, stream, args, stop, screenshot, converter, encoder):
-    picture = first_picture(stream, screenshot or (lambda: Screenshot(gles)), stop)
+def record_pictures(gles, stream, args, stop, screenshot, converter, encoder, view):
+    def in_its_place():
+        return Blank(gles, args.pipewire) if view.app() else Screenshot(gles)
+
+    picture = first_picture(stream, screenshot or in_its_place, stop)
     if picture is not None:
         log("info", f"zerocopy: PipeWire {picture[1][0]}x{picture[1][1]}, recorded at "
             f"{args.pipewire[0]}x{args.pipewire[1]}")
         pacer, progress = Pacer(args.fps, time.monotonic()), Progress()
         encoder.started()
         while not stop:
-            # Not longer, for stop: a signal does not end GStreamer's wait.
+            # The video goes on with its last picture until the first of another view, without
+            # one of the view before that waits for its frame; the first of all is needed.
+            if view.app() != stream.asked:
+                stream.focus(view.app())
+                pacer.new = pacer.new and (stream.shared or not encoder.frames_sent)
+            # Not longer, for stop: a signal does not end the wait.
             newer = stream.pull(min(pacer.wait(time.monotonic()), 0.1))
             if newer is not None:
                 picture, pacer.new = newer, True
@@ -2645,6 +2948,8 @@ def record_pictures(gles, stream, args, stop, screenshot, converter, encoder):
             due = pacer.due(now)
             if due and new:
                 encoder.encode(lambda target: converter.draw(picture[0], target, picture[1]), due)
+                if view.recorded and (stream.shared or not stream.asked):
+                    view.whole.set()
             elif due:
                 encoder.again(due)
             if due:
@@ -2660,12 +2965,12 @@ def stop_signals():
     return stop
 
 
-def run_pipewire(args):
+def run_pipewire(args, view=None):
     stop = stop_signals()
     gles = Gles(args.render_node)
-    stream = Stream(gles)
+    stream = Stream(gles, view.app() if view else 0)
     try:
-        record_stream(gles, stream, args, stop)
+        record_stream(gles, stream, args, stop, view=view)
     finally:
         stream.close()
 
@@ -2683,7 +2988,51 @@ def read_hook(fd):
         return shader.read().decode("utf-8")
 
 
-def run_planes(args):
+def convert_picture(source, size, target, hook, node=RENDER_NODE):
+    """An HDR10 picture (gamescope's AVIF screenshot) as an SDR PNG, through the shader an
+    HDR game is recorded with: the same colors as in the recordings."""
+    def ffmpeg(*command, data=None):
+        done = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *command], input=data, capture_output=True)
+        if done.returncode:
+            raise RuntimeError("ffmpeg: " + (done.stderr.decode("utf-8", "replace").strip()[-200:] or str(done.returncode)))
+        return done.stdout
+
+    width, height = size
+    picture = ffmpeg("-i", source, "-frames:v", "1", "-vf", "format=gbrp10le,format=x2bgr10le", "-f", "rawvideo", "-")
+    if len(picture) != width * height * 4:
+        raise RuntimeError(f"the picture is not {width}x{height}")
+    gles = Gles(node)
+    gl = gles.gl
+
+    def texture(kind, layout, data):
+        name = C.c_uint()
+        gl.glGenTextures(1, C.byref(name))
+        gl.glBindTexture(GL_TEXTURE_2D, name)
+        gl.glTexImage2D(GL_TEXTURE_2D, 0, kind, width, height, 0, 0x1908, layout, data)  # RGBA
+        for side in (0x2801, 0x2800):  # MIN and MAG filters: nearest
+            gl.glTexParameteri(GL_TEXTURE_2D, side, 0x2600)
+        return name.value
+
+    program = gles.program(VERTEX, color_shader(hook or PASS_THROUGH, IN_PQ) + """
+void main() { frag = vec4(color_at(ivec2(gl_FragCoord.xy)), 1.0); }
+""")
+    drawn = gles.framebuffer(texture(0x8058, 0x1401, None))  # RGBA8, UNSIGNED_BYTE
+    texture(0x8059, 0x8368, picture)  # RGB10_A2, UNSIGNED_INT_2_10_10_10_REV; left bound
+    gl.glUseProgram(program)
+    gl.glUniform1i(gl.glGetUniformLocation(program, b"src"), 0)
+    gl.glBindFramebuffer(GL_FRAMEBUFFER, drawn)
+    gl.glViewport(0, 0, width, height)
+    gl.glDrawArrays(4, 0, 3)  # TRIANGLES
+    pixels = C.create_string_buffer(width * height * 4)
+    gl.glReadPixels(0, 0, width, height, 0x1908, 0x1401, pixels)
+    error = gl.glGetError()
+    if error:
+        raise RuntimeError(f"the picture could not be drawn ({error:#x})")
+    ffmpeg("-y", "-f", "rawvideo", "-pixel_format", "rgb0", "-video_size", f"{width}x{height}", "-i", "-", "-frames:v", "1",
+           "-pix_fmt", "rgb24", "-pred", "mixed", "-f", "image2", "-c:v", "png", "-update", "1", target, data=pixels.raw)
+
+
+def run_planes(args, view=None):
     stop = stop_signals()
     hooks = {HOOK_KINDS[kind]: (read_hook(int(fd)), int(in_mode)) for kind, fd, in_mode in args.hook}
     display = Display(args.planes)
@@ -2695,62 +3044,14 @@ def run_planes(args):
         encoder = Encoder(gles, *planes.frame, args.fps, args.kbps, args.output, args.render_node,
                           args.video_codec, args.hdr_peak)
         try:
-            record_planes(display, planes, compositor, encoder, args.fps, stop)
+            record_planes(display, planes, compositor, encoder, args.fps, stop, view)
+        except (RuntimeError, OSError):
+            say_over()
+            raise
         finally:
             encoder.close()
     finally:
         display.close()
-
-
-def run(args):
-    stop = stop_signals()
-    hook = read_hook(args.shader_fd)
-    sock = socket.socket(fileno=args.socket_fd)
-    gles = Gles(args.render_node)
-    screen = Screen(gles, sock)
-    source = screen.grab()
-    if source is None:
-        raise RuntimeError("the screen has no framebuffer")
-    width, height = screen.format[:2]
-    converter = Converter(gles, hook, args.in_mode)
-    encoder = Encoder(gles, *(args.size or (width, height)), args.fps, args.kbps, args.output, args.render_node,
-                      args.video_codec)
-    try:
-        record_screen(screen, source, converter, encoder, args, stop)
-    finally:
-        encoder.close()
-
-
-def record_screen(screen, source, converter, encoder, args, stop):
-    width, height = screen.format[:2]
-    log("info", f"zerocopy: {width}x{height} "
-        f"{screen.format[2].to_bytes(4, 'little').decode('ascii', 'replace')} modifier {screen.format[3]:#x}")
-    started = time.monotonic()
-    encoder.started()
-    last_seen = started
-    progress = Progress()
-    frame = 0
-    while not stop:
-        due = started + frame / args.fps
-        wait = due - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
-            if stop:
-                break
-        grabbed = screen.grab()
-        now = time.monotonic()
-        if grabbed is not None:
-            source, last_seen = grabbed, now
-        elif now - last_seen > NO_FRAME_LIMIT_SEC:
-            raise RuntimeError("the screen has had no framebuffer for a second")
-        # Behind time, this picture is for all the frames due: the rate stays
-        # constant, as fps=<fps> keeps it on the ffmpeg path.
-        behind = max(0, int((now - started) * args.fps) - frame)
-        encoder.encode(lambda target: converter.draw(source, target, (width, height)), 1 + behind)
-        frame += 1 + behind
-        progress.frame(frame, now)
-    encoder.finish()
-    say(f"frame={frame}\nprogress=end")
 
 
 def frame_size(text):
@@ -2830,8 +3131,22 @@ class Sounds:
                 log("warning", f"{name}: did not end in {SOUND_STOP_SEC} s")
 
 
-def listen(sounds, replay):
+def listen(sounds, replay, view=None):
     """Do what is asked for on stdin, in a thread."""
+    def record(command):
+        # As it is with a recording already, should this one be refused.
+        before, on = view.recorded, command["record"] is not None
+        if on:
+            view.record(True)
+        try:
+            replay.asked(command)
+        except BaseException:
+            on = before
+            raise
+        finally:
+            if not on:
+                view.record(False)
+
     def read():
         signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
         # Not sys.stdin: a thread waiting in it crashes Python as it exits.
@@ -2841,6 +3156,10 @@ def listen(sounds, replay):
                     command = json.loads(line)
                     if "mic" in command:
                         sounds.microphone(command["mic"])
+                    elif "view" in command:
+                        view.show(command["view"])
+                    elif "record" in command and view:
+                        record(command)
                     else:
                         replay.asked(command)
                 except (ValueError, TypeError, KeyError, AttributeError, OSError) as error:
@@ -2851,13 +3170,14 @@ def listen(sounds, replay):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--picture", nargs=3, metavar=("AVIF", "WxH", "PNG"),
+                        help="convert one HDR10 picture of that size through --shader-fd, and no more")
     parser.add_argument("--output", metavar="PATH", help="the Matroska file")
     parser.add_argument("--socket-fd", type=int)
     parser.add_argument("--planes", metavar="CARD")
     parser.add_argument("--pipewire", type=frame_size, metavar="WxH")
     parser.add_argument("--size", type=frame_size, metavar="WxH", help="of the video; the screen's without it")
-    parser.add_argument("--shader-fd", type=int)
-    parser.add_argument("--in-mode", type=int, choices=(IN_NONE, IN_GAMMA22, IN_PQ), default=IN_NONE)
+    parser.add_argument("--shader-fd", type=int, help="with --picture: its shader")
     parser.add_argument("--hook", nargs=3, action="append", default=[], metavar=("KIND", "FD", "IN_MODE"),
                         help="with --planes: the shader for a kind of picture (HOOK_KINDS), and its input")
     parser.add_argument("--hdr", action="store_true", help="with --planes: the game is HDR now")
@@ -2875,7 +3195,17 @@ def main():
     parser.add_argument("--audio-kbps", type=int, default=160)
     parser.add_argument("--replay", nargs=3, metavar=("SECONDS", "BYTES", "DIR"),
                         help="keep the last SECONDS in DIR, and write them when asked to on stdin")
+    parser.add_argument("--view", default="all", metavar="{all,game,APP}",
+                        help="with --replay: what is kept of the screen; game with --planes, its number with --pipewire")
     args = parser.parse_args()
+    if args.picture:
+        source, size, target = args.picture
+        try:
+            convert_picture(source, frame_size(size), target, read_hook(args.shader_fd), args.render_node)
+        except (RuntimeError, OSError, ValueError) as error:
+            log("error", f"zerocopy: {error}")
+            sys.exit(1)
+        return
     reason = check()
     if reason:
         log("error", f"zerocopy: {reason}")
@@ -2885,8 +3215,8 @@ def main():
         if reason:
             log("warning", f"{NO_SOUND}{reason}")
         return
-    if args.socket_fd is None and args.pipewire is None:
-        parser.error("--socket-fd or --pipewire is needed")
+    if (args.planes is None or args.socket_fd is None) and args.pipewire is None:
+        parser.error("--planes with --socket-fd, or --pipewire, is needed")
     if args.output is None:
         parser.error("--output is needed")
     if args.video_codec == "hdr10" and not args.planes:
@@ -2903,9 +3233,16 @@ def main():
     else:
         Lock(os.path.dirname(args.output) or ".")  # until this ends
     sounds = Sounds(args, replay)
-    listen(sounds, replay)
+    view = None
+    if replay:
+        view = StreamView() if args.pipewire else View()
+        try:
+            view.show(int(args.view) if args.view.isdigit() else args.view)
+        except ValueError as error:
+            parser.error(str(error))
+    listen(sounds, replay, view)
     try:
-        (run_pipewire if args.pipewire else run_planes if args.planes else run)(args)
+        run_pipewire(args, view) if args.pipewire else run_planes(args, view)
     except (RuntimeError, OSError) as error:
         log("error", f"zerocopy: {error}")
         sys.exit(1)

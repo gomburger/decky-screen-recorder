@@ -9,13 +9,19 @@
 // - LocalizationManager.m_rgLocalesToUse (steamLocale): the browser's language, else English.
 // - settingsStore.m_ClientSettings.gamescope_hdr_enabled (steamHdrEnabled, panel.ts):
 //   the HDR brightness options show with Steam's HDR off too, as before.
-// - LocalizationManager.LocalizeString("#Settings_HDR_Enable") (openHdrSettings):
-//   the display settings open, with focus where Steam puts it.
-// - Navigation.Navigate("/settings/display" and "/settings/gamerecording"), CloseSideMenus
-//   (openHdrSettings, openSteamRecordingSettings, panel.ts, watch.ts, test-pattern.ts):
+// - Navigation.Navigate("/settings/gamerecording"), CloseSideMenus
+//   (openSteamRecordingSettings, panel.ts, watch.ts, test-pattern.ts):
 //   the page does not open, or the Quick Access menu stays open.
 // - settingsStore.m_ClientSettings.gamerecording_background_mode (steamRecordingOff):
 //   STEAM + A is warned about with Steam's own recording off too.
+// - settingsStore.m_ClientSettings.save_uncompressed_screenshots and screenshots_path
+//   (steamScreenshots), and the function that sets one of Steam's settings, found with
+//   DFL.findVar by the SteamClient.Settings.SetSetting in it (setSteamSetting): the
+//   panel does not show the options for screenshots.
+// - SteamClient.GameSessions.RegisterForScreenshotNotification (watchScreenshots): the
+//   choice for HDR games' screenshots does not show, and none are saved.
+// - SteamClient.GameSessions.RegisterForAchievementNotification (watchAchievements): the
+//   toggle for them does not show, and no replay is saved of one.
 // - The store behind Steam's menus' background blur (SetForceSuppressBlur), a variable
 //   inside one of Steam's modules, found with DFL.findVar (holdMenuBlur): the game is
 //   blurred behind the Steam menu on Deck's screen, so gamescope composites meanwhile
@@ -34,6 +40,10 @@
 // - FocusNavController.m_rgGamepadInputSources, and OnSystemButtonPress of the one that
 //   hears STEAM and Quick Access (holdSystemButtons): a recording shortcut with STEAM
 //   in it also opens the Steam menu.
+// - SteamUIStore.RunningApps (shortcutRuns), and the main window's m_history and
+//   Navigation.NavigateBack (runShortcut): a shortcut still running is not waited for, or
+//   the library's page of the HDR player's shortcut is there once it is closed.
+// - Navigation.NavigateToExternalWeb (update.ts): the release's page does not open.
 // - SteamClient.Apps' shortcuts (AddShortcut, SetShortcut..., RegisterForAppDetails, RunGame,
 //   RemoveShortcut), GameSessions.RegisterForAppLifetimeNotifications and appStore
 //   (addShortcut, runShortcut, removeShortcut): an HDR recording is not shown in HDR, which
@@ -44,8 +54,6 @@
 //   shortcut's buttons, and L1 and R1 beside the panel's tabs, show by name.
 //
 // Steam's focus and React internals
-// - FocusNavController's trees and a node's BTakeFocus (focusSettingRow): the settings
-//   page stays at the top; nothing is focused for the user.
 // - The __reactFiber$ key down to the context that holds an element's navigation node,
 //   and its BTakeFocus (takeSteamFocus): a plain browser focus, which Steam follows
 //   only where the browser did not have it there already.
@@ -61,6 +69,9 @@
 //   resized, and the test pattern is drawn in this plugin's own window.
 // - vgp_onok and vgp_oncancel DOM events (guardOpenEcho, dropEchoedBack in focus.ts):
 //   an echoed A may choose in a menu just opened, an echoed B may leave the panel.
+// - What a slider is made of, [role="slider"], .SliderControl, .SliderTrack and .SliderHandle
+//   (STORE_STYLE in replay.ts), and a dropdown's button, [role="combobox"] (MENU_STYLE in
+//   panel.ts): the storage slider has no colors, and dropdowns look as Steam's own.
 // - The vgp_onbuttondown DOM event on the panel (useTab in tabs.ts): L1 and R1 do not
 //   change its tab.
 // - The vgp_ DOM events on a modal's page (holdGamepad): the buttons pressed to choose
@@ -78,6 +89,7 @@
 //   after an update the panel stays as the old version drew it until Back is pressed.
 //
 // @decky/ui props its types do not list
+// - Focusable's onButtonUp (trim.ts): L1 or R1 pressed once goes on to the recording's end.
 // - Focusable's scrollIntoViewWhenChildFocused and fnScrollIntoViewHandler (TopGroup
 //   in focus.ts): Steam's own scrolling, which may leave the status card cut off.
 
@@ -180,6 +192,65 @@ export function steamRecordingOff(): boolean {
     return window.settingsStore?.m_ClientSettings?.gamerecording_background_mode === 0;
 }
 
+// Steam's own options for screenshots that its settings leave out in game mode: whether a
+// copy of each goes to a folder, and that folder ("" where it cannot be read).
+export function steamScreenshots(): { copies: boolean | undefined; folder: string } {
+    const { save_uncompressed_screenshots: copies, screenshots_path: folder } = window.settingsStore?.m_ClientSettings ?? {};
+    return { copies: typeof copies === "boolean" ? copies : undefined, folder: typeof folder === "string" ? folder : "" };
+}
+
+// Steam's (name, value), which its settings pages use; null where there is none. Looked
+// for once: among all that Steam has, that takes some milliseconds.
+let settingSetter: ((name: string, value: any) => Promise<any>) | null | undefined;
+
+function steamSetter() {
+    if (settingSetter === undefined) {
+        try {
+            settingSetter = window.DFL?.findVar?.((value: any) => typeof value === "function" && value.length === 2
+                && Function.prototype.toString.call(value).includes("SteamClient.Settings.SetSetting(")) ?? null;
+        }
+        catch {
+            settingSetter = null;
+        }
+    }
+    return settingSetter;
+}
+
+export const canSetSteamSettings = () => !!steamSetter();
+
+// Resolves once settingsStore has it.
+export async function setSteamSetting(name: "save_uncompressed_screenshots" | "screenshots_path", value: any) {
+    await steamSetter()?.(name, value);
+}
+
+export const screenshotsHeard = () => typeof window.SteamClient?.GameSessions?.RegisterForScreenshotNotification === "function";
+
+// Each screenshot Steam takes, until the function this returns is called: begun as it
+// starts, written once it is saved, with the name its copy in the folder has.
+export function watchScreenshots(begun: () => void, written: (name: string) => void): () => void {
+    if (!screenshotsHeard()) return () => {};
+    const registration = SteamClient.GameSessions.RegisterForScreenshotNotification((told: any) => {
+        if (told?.strOperation === "started") begun();
+        else if (told?.strOperation === "written") {
+            const { strGameID: game, strUrl: url } = told.details ?? {};
+            written(`${game}_${String(url).split("?")[0].split("/").pop()}`);
+        }
+    });
+    return () => registration?.unregister?.();
+}
+
+export const achievementsHeard = () => typeof window.SteamClient?.GameSessions?.RegisterForAchievementNotification === "function";
+
+// Each achievement reached in a game, until the function this returns is called. Steam
+// tells of progress toward one the same way, not achieved yet.
+export function watchAchievements(reached: () => void): () => void {
+    if (!achievementsHeard()) return () => {};
+    const registration = SteamClient.GameSessions.RegisterForAchievementNotification((told: any) => {
+        if (told?.unAppID && told.achievement?.bAchieved) reached();
+    });
+    return () => registration?.unregister?.();
+}
+
 export function openSteamRecordingSettings() {
     Navigation?.CloseSideMenus?.();
     Navigation?.Navigate?.("/settings/gamerecording");
@@ -195,54 +266,6 @@ export function holdGamepad(page: Document): () => void {
     };
     GAMEPAD_EVENTS.forEach((name) => page.addEventListener(name, drop, true));
     return () => GAMEPAD_EVENTS.forEach((name) => page.removeEventListener(name, drop, true));
-}
-
-// Steam's display settings, with gamepad focus on its "Enable HDR" toggle, which
-// sits below the fold. Scrolling alone left focus at the top, so the first d-pad
-// press scrolled back. The focus step uses Steam internals (FocusNavController's
-// trees, a node's BTakeFocus); if the toggle is not found within 2 s, the page
-// just stays open as it is.
-const DISPLAY_SETTINGS_ROUTE = "/settings/display";
-const HDR_FOCUS_WAIT_MS = 2000;
-
-function focusSettingRow(label: string) {
-    const context = window.FocusNavController?.GetActiveContext?.();
-    for (const tree of context?.m_rgGamepadNavigationTrees || []) {
-        const root = tree?.m_Root;
-        const page = root?.m_element?.ownerDocument;
-        const text = page && [...page.querySelectorAll("div")]
-            .find((element) => element.childElementCount === 0 && element.textContent.trim() === label);
-        if (!text) continue;
-        // The deepest node holding the label is the setting's row.
-        let found: any = null;
-        const walk = (node: any, depth: number) => {
-            if (!node || depth > 80) return;
-            if (node.m_element?.contains(text)) found = node;
-            (node.m_rgChildren || []).forEach((child: any) => walk(child, depth + 1));
-        };
-        walk(root, 0);
-        if (found?.BTakeFocus?.()) return true;
-    }
-    return false;
-}
-
-export function openHdrSettings() {
-    Navigation?.CloseSideMenus?.();
-    Navigation?.Navigate?.(DISPLAY_SETTINGS_ROUTE);
-    const label = window.LocalizationManager?.LocalizeString?.("#Settings_HDR_Enable");
-    if (!label || label === "#Settings_HDR_Enable") return;
-    const started = Date.now();
-    const attempt = () => {
-        let done = false;
-        try {
-            done = focusSettingRow(label);
-        } catch (error) {
-            console.warn("Screen Recorder: could not focus the HDR setting", error);
-            return;
-        }
-        if (!done && Date.now() - started < HDR_FOCUS_WAIT_MS) setTimeout(attempt, 100);
-    };
-    setTimeout(attempt, 100);
 }
 
 // Give focus the way the controller would, through the navigation node Steam keeps
@@ -411,10 +434,12 @@ export function fitFilePicker(promise: any) {
 
 // Space kept between the player dialog and Steam's top and bottom bars.
 const PLAYER_GAP = 12;
+// And within the player's dialog above and below, where Steam leaves 24 px: the video has the rest.
+const PLAYER_PADDING = 12;
 // Height of the player's dialog outside its video box, as the player last
-// measured it (153 px at 1500x844). The album takes the player's width from it,
-// so both are as wide even before the player has opened.
-let playerFrame = 153;
+// measured it (95 px on Deck, about 12 more at 1500x844). The album takes the player's width
+// from it, so both are as wide even before the player has opened.
+let playerFrame = 107;
 
 // A short modal (the player's options, the drives, the shortcut's) narrower than Steam's 660 px, until the
 // function it returns puts the width back.
@@ -454,6 +479,8 @@ export function fitPlayerDialog(inner: any, frameOf?: (dialog: any) => number, o
     scroller.style.paddingTop = `${PLAYER_GAP}px`;
     scroller.style.paddingBottom = `${PLAYER_GAP}px`;
     const savedWidth = dialog && dialog !== scroller ? dialog.style.width : null;
+    const savedPadding = savedWidth !== null && frameOf ? [dialog.style.paddingTop, dialog.style.paddingBottom] : null;
+    if (savedPadding) dialog.style.paddingTop = dialog.style.paddingBottom = `${PLAYER_PADDING}px`;
     const view = scroller.ownerDocument.defaultView;
     let height = -1;
     const fit = () => {
@@ -488,6 +515,7 @@ export function fitPlayerDialog(inner: any, frameOf?: (dialog: any) => number, o
             observer?.disconnect();
             [scroller.style.paddingTop, scroller.style.paddingBottom] = saved;
             if (savedWidth !== null) dialog.style.width = savedWidth;
+            if (savedPadding) [dialog.style.paddingTop, dialog.style.paddingBottom] = savedPadding;
         },
     };
 }

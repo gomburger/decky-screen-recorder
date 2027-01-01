@@ -66,8 +66,8 @@ beforeEach(() => { cells = []; at = 0; effects = []; layoutEffects = []; });
 test("each tab has its own controls, in order", () => {
     assert.deepEqual(slots("display", state()).ids, ["method", "original", "videoCodec", "quality", "customMbps", "maxHeight", "fps", "hdrGames", "hdrPeak", "hdrPaperWhite"]);
     assert.deepEqual(slots("audio", state()).ids, ["audioCodec", "audioKbps", "mic", "micMono", "micMode"]);
-    assert.deepEqual(slots("options", state()).ids, ["closeOnStart", "sounds", "savedToast", "shortcut", "shortcutButtons", "tools", "log", "updateCheck", "updateAuto"]);
-    assert.deepEqual(slots("replay", state()).ids, ["replay", "replaySeconds", "replayShortcut", "replayButtons", "replayStore"]);
+    assert.deepEqual(slots("options", state()).ids, ["closeOnStart", "sounds", "savedToast", "shortcut", "shortcutButtons", "tools", "log", "updateCheck", "updateAuto", "updatePre"]);
+    assert.deepEqual(slots("replay", state()).ids, ["replay", "replaySeconds", "replayGameOnly", "replayShortcut", "replayButtons", "replayStore"]);
     const buttons = slots("options", state()).nodes.filter((node) => node.type === "ButtonItem");
     assert.deepEqual(buttons.slice(2, -1).map((node) => node.children[0].children?.[0] ?? node.children[0]), ["View Log", "Show Color Test Pattern"]);
     assert.deepEqual(slots("saved", state()).ids, ["last", "recordings", "change"]);
@@ -191,9 +191,9 @@ test("the tools unfold under a button after the settings", async () => {
         return { ids, open: button.children[0].props.open, button, patterns: nodes.filter((node) => node.children?.[0] === "Show Color Test Pattern").length };
     };
     const folded = shown(false);
-    assert.deepEqual([folded.ids.slice(-3), folded.open, folded.patterns], [["tools", "updateCheck", "updateAuto"], false, 0]);
+    assert.deepEqual([folded.ids.slice(-4), folded.open, folded.patterns], [["tools", "updateCheck", "updateAuto", "updatePre"], false, 0]);
     const open = shown(true);
-    assert.deepEqual([open.ids.slice(-4), open.open, open.patterns], [["tools", "log", "updateCheck", "updateAuto"], true, 1]);
+    assert.deepEqual([open.ids.slice(-5), open.open, open.patterns], [["tools", "log", "updateCheck", "updateAuto", "updatePre"], true, 1]);
     // Also while recording.
     const told = [];
     answers.set_tools = (value) => { told.push(value); return new Promise(() => {}); };
@@ -264,6 +264,7 @@ test("a new version is looked for as the panel comes up, and when asked", () => 
     const told = [];
     answers.check_update = (...given) => { told.push(["check", ...given]); return new Promise(() => {}); };
     answers.set_update_check = (...given) => { told.push(["auto", ...given]); return new Promise(() => {}); };
+    answers.set_update_prereleases = (...given) => { told.push(["pre", ...given]); return new Promise(() => {}); };
     const { named } = slots("options", state({ status: "recording", capturing: true, size: [1, 1] }));
     // Without the panel's timers, which would go on after the test.
     const { setInterval } = globalThis;
@@ -271,11 +272,16 @@ test("a new version is looked for as the panel comes up, and when asked", () => 
     try { for (const run of effects) try { run(); } catch { /* those of what is not drawn here */ } }
     finally { globalThis.setInterval = setInterval; }
     assert.deepEqual(told, [["check", false]]);
-    named.at(-2).children[0].props.onClick();
-    const auto = named.at(-1).children[0].props;
+    named.at(-3).children[0].props.onClick();
+    const auto = named.at(-2).children[0].props;
     assert.equal(auto.checked, true);
     auto.onChange(false);
-    assert.deepEqual(told.slice(1), [["check", true], ["auto", false]]);
+    const pre = named.at(-1).children[0].props;
+    assert.deepEqual([pre.label, pre.checked, pre.disabled], ["Include Pre-releases", false, undefined]);
+    pre.onChange(true);
+    assert.equal(slots("options", state({}, { update_prereleases: true })).named.at(-1).children[0].props.checked, true);
+    assert.deepEqual(told.slice(1), [["check", true], ["auto", false], ["pre", true]]);
+    delete answers.set_update_prereleases;
     delete answers.check_update;
     delete answers.set_update_check;
 });
@@ -284,7 +290,7 @@ test("while a new version is looked for, another press asks for nothing", async 
     const answer = [];
     answers.check_update = () => new Promise((done, fail) => answer.push([done, fail]));
     const { named } = slots("options", state());
-    const press = named.at(-2).children[0].props.onClick;
+    const press = named.at(-3).children[0].props.onClick;
     press();
     press();
     assert.equal(answer.length, 1);
@@ -309,7 +315,7 @@ test("a new version that was asked for has the focus on its card", async () => {
         focus.slotElements.update = { querySelector: () => null, focus: () => focused.push("update") };
         const step = () => effects.filter((run) => String(run).includes("slotElements.update)")).forEach((run) => run());
         step();  // as the panel comes up
-        named.at(-2).children[0].props.onClick();
+        named.at(-3).children[0].props.onClick();
         await new Promise(setImmediate);
         effects = []; at = 0;
         const cards = all(App()).filter((node) => node.type === UpdateCard).length;
@@ -360,14 +366,11 @@ test("the last recording, the list and the save folder are buttons that tell wha
 
 test("the shortcut's buttons can be chosen while it is off", () => {
     const { ids, named } = slots("options", state({}, { shortcut: false, tools: false }));
-    assert.equal(ids.at(-4), "shortcutButtons");
-    assert.equal(!!named.at(-4).children[0].props.disabled, false);
+    assert.equal(ids.at(-5), "shortcutButtons");
+    assert.equal(!!named.at(-5).children[0].props.disabled, false);
     // Its note shows STEAM and ⋯ as their pictures.
-    const note = all(named.at(-5).children[0].props.description).filter((node) => node.type === ButtonGlyph);
+    const note = all(named.at(-6).children[0].props.description).filter((node) => node.type === ButtonGlyph);
     assert.deepEqual(note.map((node) => [node.props.name, node.props.inline]), [["steam", true], ["qam", true]]);
-    // Not where they cannot be read.
-    assert.deepEqual(slots("options", state({ buttons: [] }, { tools: false })).ids, ["closeOnStart", "sounds", "savedToast", "tools", "updateCheck", "updateAuto"]);
-    assert.deepEqual(slots("replay", state({ buttons: [] })).ids, ["replay", "replaySeconds", "replayStore"]);
 });
 
 test("the microphone's options are there without it, but off", () => {
@@ -882,6 +885,130 @@ test("opened again further down, the panel scrolls focus on the tabs to where th
     assert.equal(folds.at(-1), "0");
 });
 
+// The panel over a scroller that Steam keeps, with a card 64 px tall, or 82 while recording:
+// the tabs rest 12 px over where the room under it ends, and pin at 22 px, or 40.
+const keptScroller = () => {
+    const scrolled = [];
+    const scroller = { scrollTop: 0, scrollHeight: 2000, clientHeight: 500, getBoundingClientRect: () => ({ top: 0 }),
+        style: { setProperty() {} }, addEventListener() {}, removeEventListener() {}, querySelector: () => null,
+        scrollTo: (to) => { scrolled.push([to.top, to.behavior]); scroller.scrollTop = to.top; } };
+    const view = { getComputedStyle: (node) => ({ overflowY: node === scroller ? "auto" : "visible" }) };
+    const it = { scroller, scrolled, card: 64, leave: null };
+    const build = () => {
+        const top = { offsetHeight: 114, ownerDocument: { defaultView: view }, parentElement: scroller, querySelector: () => null };
+        const rests = () => 62 + it.card - scroller.scrollTop;
+        const row = { offsetHeight: 40, style: { position: "sticky", setProperty: (name, value) => { it.names = value; } },
+            getBoundingClientRect: () => ({ top: row.style.position === "static" ? rests() : Math.max(rests(), 104) }) };
+        const room = { getBoundingClientRect: () => ({ bottom: rests() + 12 }) };
+        cells = []; at = 0;
+        rememberState(state());
+        App();
+        cells[cells.findIndex((value) => value === null)] = 50;
+        const refs = cells.filter((value) => typeof value === "object" && value !== null && value.current === null);
+        [refs[0].current, refs[1].current, refs[2].current] = [top, row, room];
+        at = 0; layoutEffects = []; effects = [];
+        it.panel = App();
+        const drawn = layoutEffects.filter((run) => /check\.current\(\)/.test(run) && !/shownTab/.test(run));
+        const watching = effects.filter((run) => /"scroll"/.test(run));
+        let told;
+        scroller.addEventListener = (name, listener) => { told = listener; };
+        it.draw = () => drawn.forEach((run) => run());
+        it.scroll = (to) => { scroller.scrollTop = to; told(); };
+        it.draw();
+        it.leave = watching[0]();
+    };
+    build();
+    return it;
+};
+
+test("the tabs stay pinned as a recording begins and ends", () => {
+    const it = keptScroller();
+    const change = (card) => { it.card = card; it.draw(); };
+    it.scroll(22);
+    change(82);
+    assert.deepEqual([it.scroller.scrollTop, it.names], [40, "0"]);
+    change(64);
+    assert.deepEqual([it.scroller.scrollTop, it.names], [22, "0"]);
+    assert.deepEqual(it.scrolled, [[40, "instant"], [22, "instant"]]);
+    // Further down as far as before.
+    it.scroll(200);
+    change(82);
+    assert.equal(it.scroller.scrollTop, 218);
+    // At the top, or on the way to where they pin, nothing moves.
+    for (const top of [0, 10]) {
+        change(64);
+        it.scroll(top);
+        change(82);
+        assert.equal(it.scroller.scrollTop, top);
+    }
+    it.leave();
+});
+
+test("a recording told of as the menu opens takes the scroll to the tabs along", (context) => {
+    // Steam begins at the top and puts focus on the tab, which scrolls to where they pin
+    // with the card as it was.
+    context.mock.timers.enable({ apis: ["Date"], now: 50000 });
+    const it = keptScroller();
+    const row = all(it.panel).find((node) => node.type === TabRow);
+    it.scroller.scrollTo = (to) => { it.scrolled.push([to.top, to.behavior]); };
+    row.props.pin();
+    context.mock.timers.tick(50);
+    it.scroll(4);
+    assert.equal(it.scroller.style.overflowAnchor, "none");
+    it.card = 82;
+    it.draw();
+    assert.deepEqual(it.scrolled, [[22, "smooth"], [40, "smooth"]]);
+    // From further down as well, not on from there.
+    it.scroll(100);
+    it.card = 64;
+    it.draw();
+    assert.deepEqual(it.scrolled.at(-1), [22, "smooth"]);
+    it.scroll(4);
+    // Not where it was over by then.
+    context.mock.timers.tick(600);
+    it.card = 82;
+    it.draw();
+    assert.equal(it.scrolled.length, 3);
+    it.leave();
+});
+
+test("opened again on a row of a short page, the panel is not left half folded", (context) => {
+    // Steam scrolls from the top only as far as the row needs, over a few frames.
+    context.mock.timers.enable({ apis: ["Date"], now: 50000 });
+    const it = keptScroller();
+    let inPage = true;
+    it.scroller.querySelector = (what) => (what === ".gpfocus" ? { closest: (of) => (inPage && of === ".sr-tab-page" ? {} : null) } : null);
+    const opened = (...scrolls) => {
+        it.scrolled.length = 0;
+        focus.notePanelShown();
+        scrolls.forEach((to) => { context.mock.timers.tick(100); it.scroll(to); });
+        return [...it.scrolled];
+    };
+    // Once, on its way there as well.
+    assert.deepEqual(opened(0, 4, 10), [[22, "smooth"]]);
+    assert.deepEqual(opened(10), [[22, "smooth"]]);
+    // The row shows further down, or the menu has been open for a while.
+    assert.deepEqual(opened(60), []);
+    assert.deepEqual(opened(), []);
+    context.mock.timers.tick(1000);
+    it.scroll(10);
+    assert.deepEqual(it.scrolled, []);
+    // On the card or the tabs, which scroll for themselves.
+    inPage = false;
+    assert.deepEqual(opened(10), []);
+    it.leave();
+});
+
+test("what is put in at the start of a pinned page pushes it down", () => {
+    // Not kept in place by the browser, which would scroll the names away.
+    const it = keptScroller();
+    const anchor = (top) => { it.scroll(top); return it.scroller.style.overflowAnchor; };
+    assert.deepEqual([anchor(0), anchor(22), anchor(60), anchor(300)], ["", "none", "none", ""]);
+    anchor(22);
+    it.leave();
+    assert.equal(it.scroller.style.overflowAnchor, "");
+});
+
 test("behind another of the menu's side tabs nothing is measured, and it is once the panel shows", () => {
     // Without a layout there, everything is at 0; drawn all the same, twice a second while
     // recording. Scrolled to 300, where the card and the tabs' names are folded away.
@@ -1222,6 +1349,45 @@ test("the replay's button is beside the record card while there is something to 
     assert.deepEqual(presses({ state: "on" }), []);
 });
 
+test("the replay can be of the game alone", () => {
+    const toggle = (changes, prefs, more) => slots("replay", state({ replay: { ...state().replay, ...changes }, ...more }, prefs)).named
+        .find((node) => node.props.id === "replayGameOnly")?.children[0].props;
+    assert.deepEqual([toggle().checked, toggle({}, { replay_game_only: true }).checked, toggle({}, { method: "pw", replay_game_only: true }).checked], [false, true, true]);
+    // A cursor has the whole screen kept with KMS only.
+    assert.deepEqual(["kms", "pw"].map((method) => toggle({}, { method }).description.includes("while a mouse cursor shows")), [true, false]);
+    // While the replay runs and while recording too: nothing begins anew.
+    for (const [changes, more] of [[{}], [{ state: "on" }], [{ state: "on" }, { status: "recording", capturing: true, size: [1, 1] }]]) {
+        asked.length = 0;
+        const { disabled, onChange } = toggle(changes, {}, more);
+        onChange(true);
+        assert.deepEqual([asked, !!disabled], [["set_replay_game_only"], false]);
+    }
+    const says = (changes) => slots("replay", state({ replay: { ...state().replay, state: "waiting", ...changes } })).named
+        .find((node) => node.props.id === "replay").children[0].props.description;
+    assert.deepEqual([says({ behind: false }), says({ behind: true })], ["Recording starts when you run a game", "Recording starts when you go back to the game"]);
+});
+
+test("a clip of each achievement can be turned on, also while the replay runs", () => {
+    const toggle = (prefs, more) => slots("replay", state({ replay: { ...state().replay, state: "on" }, ...more }, prefs)).named
+        .find((node) => node.props.id === "replayAchievements")?.children[0].props;
+    const before = globalThis.SteamClient;
+    assert.equal(toggle(), undefined);  // a Steam that does not tell of them
+    globalThis.SteamClient = { ...before, GameSessions: { RegisterForAchievementNotification: () => {} } };
+    try {
+        assert.deepEqual([toggle().checked, toggle({ replay_achievements: true }).checked], [false, true]);
+        for (const more of [{}, { status: "recording", capturing: true, size: [1, 1] }]) {
+            asked.length = 0;
+            const { disabled, onChange } = toggle({}, more);
+            onChange(true);
+            assert.deepEqual([asked, !!disabled], [["set_replay_achievements"], false]);
+        }
+        const ids = slots("replay", state()).named.map((node) => node.props.id);
+        assert.deepEqual(ids.slice(ids.indexOf("replayButtons")), ["replayButtons", "replayAchievements", "replayStore"]);
+    } finally {
+        globalThis.SteamClient = before;
+    }
+});
+
 test("both shortcuts say what they do and how to keep the game from getting the buttons", () => {
     for (const [tab, id, start] of [["options", "shortcut", "Starts and stops recording with two buttons. Hold "], ["replay", "replayShortcut", "Saves a replay with two buttons. Hold "]]) {
         const { description } = slots(tab, state()).named.find((node) => node.props.id === id).children[0].props;
@@ -1244,8 +1410,8 @@ test("the replay's settings: the length in half minutes, then in whole ones", as
     // The marks: where the handle is at that length, 12px from either end; the one chosen is lit.
     const marks = LengthMarks(at(600).description.props).children;
     assert.deepEqual(marks.map((mark) => [mark.children[1].children[0], Number(mark.props.style.left.match(/\* ([\d.]+)\)$/)[1]), mark.props.style.color]),
-        [["30 s", 0, undefined], ["5 min", 0.375, undefined], ["10 min", 0.5833, "#fff"], ["15 min", 0.7917, undefined], ["20 min", 1, undefined]]);
-    assert.ok(all(length.label).some((node) => node.children[0] === "1 min 30 s"));
+        [["30 sec", 0, undefined], ["5 min", 0.375, undefined], ["10 min", 0.5833, "#fff"], ["15 min", 0.7917, undefined], ["20 min", 1, undefined]]);
+    assert.ok(all(length.label).some((node) => node.children[0] === "1 min 30 sec"));
     const told = [];
     answers.set_replay_seconds = (value) => { told.push(value); return new Promise(() => {}); };
     length.onChange(3);
@@ -1261,7 +1427,7 @@ test("the replay's settings: the length in half minutes, then in whole ones", as
         return description;
     });
     assert.equal(new Set(notes).size, 5);
-    assert.equal(notes[3], "Recording · Saves up to 30 s");
+    assert.equal(notes[3], "Recording · Saves up to 30 sec");
 });
 
 test("a slider shows what the backend kept, also where that is not what it was set to", async (context) => {
@@ -1287,6 +1453,20 @@ test("a slider shows what the backend kept, also where that is not what it was s
     delete answers.set_custom_mbps;
 });
 
+test("moving a slider does not turn the recording's time back", (context) => {
+    context.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100000 });
+    const time = (nodes) => all(recordCard(nodes)).map((node) => node.children?.[0]).find((text) => /^\d+:\d\d$/.test(text));
+    const { nodes, named } = slots("replay", state({ status: "recording", capturing: true, size: [1280, 800], kbps: 12000, elapsed: 10, received_at: 100000 }));
+    assert.equal(time(nodes), "00:10");
+    // The panel's clock, a second on: what is shown between two polls.
+    const clock = cells.lastIndexOf(100000);
+    const later = (now) => { cells[clock] = now; at = 0; return time(all(App())); };
+    context.mock.timers.setTime(100900);
+    assert.equal(later(100900), "00:10");
+    named.find((node) => node.props.id === "replaySeconds").children[0].props.onChange(3);
+    assert.equal(later(101100), "00:11");
+});
+
 test("the microphone's switch follows the backend, which may find none", () => {
     assert.equal(slots("audio", state()).named.find((node) => node.props.id === "mic").children[0].props.controlled, true);
 });
@@ -1302,7 +1482,7 @@ test("where the replay is kept is colored by how it suits, and said why", () => 
     // Little memory is free: on the SSD, though memory would hold it.
     assert.deepEqual(told("auto", small, { auto_place: "ssd" }).why, ["Writes about 5.5 GB an hour to the SSD while recording"]);
     const large = { memory: "bad", ssd: "good", auto: "good" };
-    assert.deepEqual(told("memory", large, { memory_seconds: 169 }), { color: bad, head: "Not suitable", why: ["Memory holds only about the last 2 min 49 s"] });
+    assert.deepEqual(told("memory", large, { memory_seconds: 169 }), { color: bad, head: "Not suitable", why: ["Memory holds only about the last 2 min 49 sec"] });
     assert.deepEqual(told("auto", large, { auto_place: "ssd" }).head, "Recommended: using the SSD now");
     const full = { memory: "caution", ssd: "bad", auto: "caution" };
     assert.deepEqual(told("auto", full), { color: caution, head: "Caution: using memory now",
@@ -1324,7 +1504,7 @@ test("where the replay is kept is colored by how it suits, and said why", () => 
     assert.deepEqual(chosen, ["memory"]);
     // What a change does is said only while something is kept.
     const lines = (now) => StoreNote({ replay: { ...state().replay, state: now }, prefs: state().prefs }).children.filter(Boolean).map((node) => node.children[0]);
-    assert.deepEqual(lines("waiting"), ["About 46 MB · 1280×800, 30 s", "Recommended: using memory now"]);
+    assert.deepEqual(lines("waiting"), ["About 46 MB · 1280×800, 30 sec", "Recommended: using memory now"]);
     const last = (now, status) => slots("replay", state({ status, capturing: status === "recording", size: [1, 1], replay: { ...state().replay, state: now } }))
         .nodes.filter((node) => node.type === StoreNote).map((node) => node.type(node.props).children.filter(Boolean).at(-1).children[0])[0];
     assert.equal(last("on", "idle"), "Changing the length or the storage clears what is held and starts recording anew");

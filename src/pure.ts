@@ -12,6 +12,10 @@ export function withPendingPrefs(next: any, pendingPrefs: Record<string, any>) {
     return result;
 }
 
+// Errors of a recording saved whole all the same: they say why it ended, or that it is in
+// another folder.
+export const SAVED_NOTES = ["slept", "file_limit", "saved_elsewhere"];
+
 // Korean for a Korean locale, English for every other one.
 export function pickLang(locale: unknown): string {
     return String(locale).toLowerCase().startsWith("ko") ? "ko" : "en";
@@ -45,15 +49,19 @@ export function basename(path: string): string {
 // names: what a clip of the instant replay is called, before its method, and what one of
 // either kind is that was saved later (main.recover_leftovers). short: for one line of
 // the panel, without the seconds, and what a clip was made with or how.
-const LABEL_NAMES = { replay: "Replay", recovered: "Recovered", recoveredReplay: "Recovered Replay" };
+// cut: a part of another one, with its number from the second on. A file saved or copied
+// where its name was taken has a number too (transfer_name in main.py), told in brackets.
+const LABEL_NAMES = { replay: "Replay", recovered: "Recovered", recoveredReplay: "Recovered Replay", cut: "Trimmed" };
 export function recordingLabel(item: any, names = LABEL_NAMES, short = false): string {
     // Recording_20261119-042029_kms.mp4 -> 2026-11-19 04:20:29 · KMS
-    const match = /^Recording_(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})_(.+?)(_replay)?\.mp4$/.exec(item.name);
+    const match = /^Recording_(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})_(.+?)(_replay)?(?:_(\d+))?(?:(_cut)(?:_(\d+))?(?:_(\d+))?)?\.mp4$/.exec(item.name);
     if (!match) return item.name;
-    const [, y, mo, d, hh, mm, ss, kind, clip] = match;
+    const [, y, mo, d, hh, mm, ss, kind, clip, again, isCut, number, cutAgain] = match;
     const method = { kms: "KMS", pw: "PipeWire", recovered: names.recovered, replay_recovered: names.recoveredReplay }[kind] ?? kind;
-    const made = short && (clip || kind === "replay_recovered") ? names.replay : clip ? `${names.replay} ${method}` : method;
-    return `${y}-${mo}-${d} ${hh}:${mm}${short ? "" : `:${ss}`} · ${made}`;
+    const numbered = (name: string, taken?: string) => taken && !short ? `${name} (${taken})` : name;
+    const made = numbered(short && (clip || kind === "replay_recovered") ? names.replay : clip ? `${names.replay} ${method}` : method, again);
+    const cut = isCut ? numbered(`${names.cut}${number ? ` ${number}` : ""}`, cutAgain) : "";
+    return `${y}-${mo}-${d} ${hh}:${mm}${short ? "" : `:${ss}`} · ${!cut ? made : short ? cut : `${made} · ${cut}`}`;
 }
 
 // A length of time as the text for it: which one, and its values.
@@ -90,13 +98,13 @@ export function fittingSize(size: number, width: number, over: number, least: nu
     return Math.max(least, Math.floor(size * (width - over - 1) / width * 4) / 4);
 }
 
-// The line for a copy or move that runs, as a string key and its values; null
+// The line for a copy, move or cut that runs, as a string key and its values; null
 // when none runs. index counts from 1 and stops at total.
 export function transferLine(view: any): { key: string, values: Record<string, number> } | null {
     if (!view?.running) return null;
     const total = view.total ?? 0;
     return {
-        key: `transfer.${view.mode === "move" ? "move" : "copy"}.running`,
+        key: `transfer.${view.mode === "move" || view.mode === "trim" ? view.mode : "copy"}.running`,
         values: { index: Math.min((view.index ?? 0) + 1, total), total, percent: view.percent ?? 0 },
     };
 }
@@ -348,4 +356,64 @@ export function parseNotes(notes: string): NoteBlock[] {
         else blocks.push({ kind: "text", parts });
     }
     return blocks;
+}
+
+// Left and right while a recording, or the part chosen of one, plays.
+export const SEEK_SECONDS = 5;
+
+// ---- Cutting a part out of a recording (trim.ts) ----
+
+// keys: the seconds it can start at, a keyframe each (main.trim_points). It ends at any
+// picture, chosen by half seconds.
+export type CutSide = "start" | "end";
+export interface Cut { start: number, end: number, side: CutSide, keys: number[], duration: number }
+const CUT_STEP_SEC = 0.5;
+// The shortest there is (main.TRIM_LEAST_SEC).
+const CUT_LEAST_SEC = 0.5;
+const CLOSE = 1e-6;
+// Keyframes are not told to the last digit: two seconds on is the next one.
+const KEY_SLACK_SEC = 0.01;
+
+const starts = ({ keys, end }: Cut) => keys.filter((key, i) => !i || key <= end - CUT_LEAST_SEC + CLOSE);
+
+// The side moved by that many seconds, by one step at least: to the next keyframe that far,
+// or the next half second.
+export function moveCut(cut: Cut, by: number): Partial<Cut> {
+    const { start, end, side, duration } = cut;
+    if (side === "start") {
+        const keys = starts(cut);
+        return { start: by > 0 ? keys.find((key) => key > start + CLOSE && key >= start + by - KEY_SLACK_SEC) ?? Math.max(start, keys[keys.length - 1])
+            : keys.filter((key) => key < start - CLOSE && key <= start + by + KEY_SLACK_SEC).pop() ?? keys[0] };
+    }
+    const steps = Math.max(1, Math.round(Math.abs(by) / CUT_STEP_SEC));
+    const place = by > 0 ? Math.floor(end / CUT_STEP_SEC + CLOSE) + steps : Math.ceil(end / CUT_STEP_SEC - CLOSE) - steps;
+    return { end: Math.min(Math.max(place * CUT_STEP_SEC, start + CUT_LEAST_SEC), duration) };
+}
+
+// The side put where it was dragged to, or as near as it can be.
+export function setCut(cut: Cut, seconds: number): Partial<Cut> {
+    if (cut.side === "start") {
+        return { start: starts(cut).reduce((best, key) => Math.abs(key - seconds) < Math.abs(best - seconds) ? key : best) };
+    }
+    const place = seconds > cut.duration - CUT_STEP_SEC / 2 ? cut.duration : Math.round(seconds / CUT_STEP_SEC) * CUT_STEP_SEC;
+    return { end: Math.min(Math.max(place, cut.start + CUT_LEAST_SEC), cut.duration) };
+}
+
+// The side a touch there takes: the nearer one.
+export function cutSide({ start, end }: Cut, seconds: number): CutSide {
+    return Math.abs(seconds - start) <= Math.abs(seconds - end) ? "start" : "end";
+}
+
+// Nothing is cut off: there would only be a second one.
+export function isWhole({ start, end, keys, duration }: Cut): boolean {
+    return start <= keys[0] && end >= duration;
+}
+
+// "1:28.0", to a tenth.
+export function trimTime(seconds: number): string {
+    const tenths = Math.round(seconds * 10);
+    const pad = (value: number) => String(value).padStart(2, "0");
+    const minutes = Math.floor(tenths / 600);
+    const rest = `${pad(Math.floor(tenths / 10) % 60)}.${tenths % 10}`;
+    return minutes >= 60 ? `${Math.floor(minutes / 60)}:${pad(minutes % 60)}:${rest}` : `${minutes}:${rest}`;
 }

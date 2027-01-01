@@ -4,16 +4,16 @@ import { openFilePicker, toaster } from "@decky/api";
 import { DialogButton, Focusable, GamepadButton, ModalRoot, showModal, staticClasses } from "@decky/ui";
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { cancelTransfer, deleteRecording, getState, listDrives, listenState, mountDrive, removableDrives, removeDrive, transferRecordings, viewerUsable } from "./backend";
+import { cancelTransfer, deleteRecording, getState, listDrives, listRecordings, listenState, mountDrive, removableDrives, removeDrive, transferRecordings, viewerUsable } from "./backend";
 import { GuardedConfirmModal, guardOpenEcho, markModalShown } from "./focus";
-import { fittingSize, indexAfterDelete, pixelExactBox, skipPast, transferLine, videoLabel } from "./pure";
+import { SEEK_SECONDS, fittingSize, indexAfterDelete, pixelExactBox, skipPast, transferLine, trimTime, videoLabel } from "./pure";
 import type { Skip } from "./pure";
 import { ButtonGlyph, ERROR_COLOR, FOLDER_PICKER, HdrBadge, LineIcon, MODAL_TITLE, NOTE, WARN_COLOR, h, recordingName, t } from "./shared";
 import { fitFilePicker, fitPlayerDialog, narrowDialog } from "./steam-internals";
+import { TRIM_BAR_HEIGHT, TrimBar, TrimKeys, trimLength, useTrim } from "./trim";
 
 // Recording list and player. The backend serves the files on 127.0.0.1 (Steam's
 // pages cannot open local files); Steam's browser engine plays the H.264/AAC MP4s.
-const SEEK_SECONDS = 5;
 // HTMLMediaElement's MediaError.MEDIA_ERR_DECODE.
 const MEDIA_ERR_DECODE = 3;
 
@@ -25,6 +25,19 @@ export function confirmDelete(item: any, onDeleted: (items: any) => void) {
         strDescription: t("delete.body", { name: item.name }),
         strOKButtonText: t("delete"),
         onOK: () => deleteRecording(item.name).then((result: any) => onDeleted(result?.items)).catch(() => {}),
+    }));
+}
+
+// Asks before the part chosen of a recording is saved: as another file, not in its place.
+function confirmTrim(trim: any, save: () => void) {
+    guardOpenEcho();
+    showModal(h(GuardedConfirmModal, {
+        strTitle: t("trim.save.title"),
+        strDescription: h("div", null,
+            h("div", { style: { fontVariantNumeric: "tabular-nums" } }, `${trimTime(trim.start)} – ${trimTime(trim.end)} (${trimLength(trim)})`),
+            h("div", null, t("trim.save.body"))),
+        strOKButtonText: t("trim.save"),
+        onOK: save,
     }));
 }
 
@@ -214,15 +227,19 @@ function TransferModal({ closeModal }: any) {
             h(DialogButton, { style: PLAYER_BUTTON, onClick: () => closeModal?.() }, job.running ? t("transfer.hide") : t("ok"))));
 }
 
-// Watch in HDR, copy, move or delete the recording the player shows: a screen, copy as two sheets, move as
-// an arrow into a folder, delete as a bin.
+// Watch in HDR, trim, copy, move or delete the recording the player shows: a screen, brackets
+// around a play sign, copy as two sheets, move as an arrow into a folder, delete as a bin.
 const OPTIONS_WIDTH = 280;
 const OPTION_ICONS: Record<string, any[]> = {
     watch_hdr: [["rect", { x: 2.5, y: 4, width: 19, height: 13, rx: 2 }], ["path", { d: "M8 20.5h8" }], ["path", { d: "M10.3 7.8v5.4l4.5-2.7z", fill: "currentColor", strokeWidth: 1 }]],
+    // Not scissors: over copy and move they are for taking the file out of here.
+    trim: [["path", { d: "M7.5 4.5H4v15h3.5M16.5 4.5H20v15h-3.5" }], ["path", { d: "M9.8 8.2v7.6l6-3.8z", fill: "currentColor", stroke: "none" }]],
     copy: [["rect", { x: 8.5, y: 8.5, width: 12.5, height: 12.5, rx: 2 }], ["path", { d: "M15.5 8.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8.5a2 2 0 0 0 2 2h3.5" }]],
     move: [["path", { d: "M3 6.5a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" }], ["path", { d: "M8.5 13.5h7M12.5 10.5l3 3-3 3" }]],
     delete: [["path", { d: "M4 7h16M9.5 7V4.5h5V7M6 7l1 12.2A2 2 0 0 0 9 21h6a2 2 0 0 0 2-1.8L18 7M10 11v6M14 11v6" }]],
 };
+// Between what is seen or made of the recording and what is done with its file.
+const OPTIONS_LINE = { height: "1px", background: "rgba(255, 255, 255, 0.13)", marginBottom: "8px" };
 const ICON_LABEL = { display: "flex", alignItems: "center", justifyContent: "center", gap: "9px" };
 
 // What opens it: the menu sign on a badge as high as the HDR one beside it. A unit is a pixel of
@@ -246,8 +263,8 @@ function OptionsModal({ onChoose, canWatch, canDelete, busy, closeModal }: any) 
     return h(ModalRoot, { closeModal },
         h("div", { ref: title, className: staticClasses.Title, style: MODAL_TITLE }, t("options")),
         h(Focusable, { "flow-children": "column" },
-            canWatch ? button("watch_hdr") : null, button("copy", busy), button("move", busy), canDelete ? button("delete") : null),
-        busy ? h("div", { style: NOTE }, t("err.transfer_busy")) : null);
+            canWatch ? button("watch_hdr") : null, button("trim", busy), h("div", { style: OPTIONS_LINE }), button("copy", busy), button("move", busy), canDelete ? button("delete") : null),
+        busy ? h("div", { style: NOTE }, t("transfer.busy")) : null);
 }
 
 // With state events the job's progress comes twice a second; without them, or
@@ -316,6 +333,7 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
     const video = useRef<any>(null);
     const holder = useRef<any>(null);
     const slot = useRef<any>(null);
+    const trimBar = useRef<any>(null);
     const fullSlot = useRef<any>(null);
     // One video element for both the modal and the full window: it lives in this
     // box, and the box moves between the two. A new element for each place had to
@@ -353,12 +371,13 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
         }
     }, [index, items]);
     // The date in the title's size; the method goes with the size and frame rate.
-    const [date, method] = recordingName(item).split(" · ");
+    const [date, ...made] = recordingName(item).split(" · ");
     const step = (by: number) => {
         const next = index + by;
         if (next < 0 || next >= items.length) return;
         setFailed(false);
         setSkipped(false);
+        setNotice("");
         lastSkip.current = null;
         video.current?.pause();
         setIndex(next);
@@ -410,7 +429,10 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
         setSkipped(true);
         element.addEventListener("loadedmetadata", () => {
             element.currentTime = skip.target;
-            element.play().catch(() => {});
+            const { trim } = latest.current;
+            // Loaded anew it plays by itself (autoPlay), also where a part is being chosen.
+            if (trim && !trim.playing) element.pause();
+            else element.play().catch(() => {});
         }, { once: true });
         element.load();
     };
@@ -442,7 +464,8 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
         ref: video,
         src: url,
         autoPlay: true,
-        controls: true,
+        // Not while a part is chosen: its bar is the one under the video.
+        controls: !trim,
         // The file is already on the device; Download only copied it to ~/Downloads.
         // Picture-in-picture has no window to float in on game mode, and the
         // fullscreen button is replaced by Y (full window).
@@ -452,6 +475,7 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
         onLoadedMetadata: sizeKnown,
         onLoadedData: frameReady,
         onError: onVideoError,
+        onSeeked: seekOn,
         style: { background: "#000", display: "block", ...placeVideo(url) },
     })];
     // Steam's window, not this plugin's context. Known from the second render
@@ -469,6 +493,7 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
             }
             setFailed(false);
             setSkipped(false);
+            setNotice("");
             lastSkip.current = null;
             // Nothing of the deleted one kept on top while the next one loads.
             setShown(null);
@@ -483,8 +508,25 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
         if (isHdr && onWatch) viewerUsable().then((can: any) => setUsable(can === true)).catch(() => setUsable(false));
     }, [isHdr]);
     const canWatch = isHdr && !!usable && !!onWatch;
+    const transferState = useTransferState();
+    const transfer = transferState?.transfer;
+    // The part cut out of it, once it is saved, in the list as it is then.
+    const showCut = (name: string) => listRecordings().then((data: any) => {
+        const found = data?.items?.findIndex((other: any) => other.name === name) ?? -1;
+        if (found < 0) return;
+        setFailed(false);
+        setSkipped(false);
+        setNotice("");
+        lastSkip.current = null;
+        setItems(data.items);
+        setIndex(found);
+    });
+    const { trim, begin, props: trimming, seekOn, press, head, percent } = useTrim(video, holder, transfer, confirmTrim, showCut);
+    // As it is now, for what comes later than the drawing it was asked for in.
+    const latest = useRef<any>(null);
+    latest.current = { name: item.name, full, trim };
     // HDR is told by the badge under the video, and here only where there is none.
-    const infoText = [method, videoLabel({ ...infos[item.name], hdr: isHdr && (!onWatch || usable === false) })].filter(Boolean).join(" · ");
+    const infoText = [...made, videoLabel({ ...infos[item.name], hdr: isHdr && (!onWatch || usable === false) })].filter(Boolean).join(" · ");
     const titleLine = useRef<any>(null);
     const infoPart = useRef<any>(null);
     useLayoutEffect(() => {
@@ -492,7 +534,7 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
         if (!line || !info) return;
         info.style.fontSize = `${INFO_SIZE}px`;
         info.style.fontSize = `${fittingSize(INFO_SIZE, info.offsetWidth, line.scrollWidth - line.clientWidth, INFO_LEAST_SIZE)}px`;
-    }, [date, infoText, index, items.length, boxMax]);
+    }, [date, infoText, index, items.length, boxMax, !trim]);
     const watch = () => {
         const element = video.current;
         element?.pause();
@@ -502,8 +544,6 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
     };
     // Copy or move this recording. A move that went through closes the player,
     // as its file has left the save folder; the list behind it follows.
-    const transferState = useTransferState();
-    const transfer = transferState?.transfer;
     const [notice, setNotice] = useState("");
     const [movingJob, setMovingJob] = useState<any>(null);
     const options = () => {
@@ -513,8 +553,12 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
             canWatch,
             canDelete: !!onDelete,
             busy: !!transfer?.running,
-            onChoose: (action: string) => (action === "watch_hdr" ? watch() : action === "delete" ? remove() : startTransfer(action as "copy" | "move")),
+            onChoose: (action: string) => (action === "watch_hdr" ? watch() : action === "trim" ? startTrim() : action === "delete" ? remove() : startTransfer(action as "copy" | "move")),
         }));
+    };
+    const startTrim = () => {
+        setNotice("");
+        begin(item, () => latest.current.name === item.name && !latest.current.full).then((problem) => problem && setNotice(t(problem)));
     };
     const startTransfer = (mode: "copy" | "move") => {
         setNotice("");
@@ -534,7 +578,7 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
     // past the scroller, which then moved it on each focus change and touch drag.
     useLayoutEffect(() => {
         const show = (box: number) => { if (box > 0) setBoxMax(box); };
-        const fit = fitPlayerDialog(holder.current, (dialog: any) => dialog.offsetHeight - slot.current.offsetHeight + 1, show);
+        const fit = fitPlayerDialog(holder.current, (dialog: any) => dialog.offsetHeight - slot.current.offsetHeight - (trimBar.current?.offsetHeight ?? 0) + 1, show);
         show(fit?.box ?? 0);
         return fit?.restore;
     }, []);
@@ -562,10 +606,10 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
         });
     }, [box]);
     // A picture that is pressed itself, as Steam's badge: no button around it, but room for a
-    // finger, beyond the row's end too.
+    // finger, beyond the row's ends too, and what is above and below it.
     const mark = (label: string, press: () => void, picture: any) => h(Focusable, {
         className: `sr-mark sr-mark-${label}`, role: "button", "aria-label": t(label), noFocusRing: true,
-        style: { padding: "8px", margin: "0 -8px", cursor: "pointer" },
+        style: { padding: "8px", margin: "-8px", cursor: "pointer" },
         onActivate: press, onClick: press, onOKActionDescription: t(label),
         // L1 and R1 step from here too, as from the video.
         onButtonDown,
@@ -575,12 +619,13 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
         // date, method, size, frame rate and counter (606 px) did not fit its 573 px.
         // Longer ones get smaller, and end in an ellipsis where that is not enough. No line
         // height of their own: smaller, they made the line higher and the video less so.
-        h("div", { className: staticClasses.Title, style: { ...MODAL_TITLE, marginBottom: "6px", display: "flex", alignItems: "center", gap: "12px", fontSize: "20px" } },
-            h("span", { ref: titleLine, style: { flex: "1 1 auto", minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, date,
-                infoText ? h("span", { ref: infoPart, style: { color: "#8b929a", fontSize: `${INFO_SIZE}px`, lineHeight: 0 } }, ` · ${infoText}`) : null),
+        h("div", { className: staticClasses.Title, style: { ...MODAL_TITLE, paddingTop: 0, marginBottom: "6px", display: "flex", alignItems: "center", gap: "12px", fontSize: "20px" } },
+            h("span", { ref: titleLine, style: { flex: "1 1 auto", minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, trim ? t("trim") : date,
+                trim ? h("span", { style: { color: "#8b929a", fontSize: `${INFO_SIZE}px`, lineHeight: 0, ...(trim.error ? { color: ERROR_COLOR } : null) } }, ` · ${trim.error ? t(trim.error) : date}`)
+                : infoText ? h("span", { ref: infoPart, style: { color: "#8b929a", fontSize: `${INFO_SIZE}px`, lineHeight: 0 } }, ` · ${infoText}`) : null),
             h("span", { style: { color: "#8b929a", flex: "0 0 auto", fontVariantNumeric: "tabular-nums" } },
-                `${index + 1} / ${items.length}`)),
-        h(Focusable, {
+                trim ? trimLength(trim) : `${index + 1} / ${items.length}`)),
+        h(Focusable, trim ? { ...trimming, noFocusRing: true } : {
             onActivate: toggle,
             onGamepadDirection: onDirection,
             onButtonDown,
@@ -600,7 +645,7 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
             h("div", { ref: slot, style: {
                 width: "100%",
                 aspectRatio: `${screenWidth} / ${screenHeight}`,
-                maxHeight: boxMax ? `${boxMax}px` : `calc(100vh - ${PLAYER_CHROME}px)`,
+                maxHeight: `calc(${boxMax ? `${boxMax}px` : `100vh - ${PLAYER_CHROME}px`} - ${trim ? TRIM_BAR_HEIGHT : 0}px)`,
                 background: "#000",
             } }))),
         box ? createPortal(renderVideo(), box) : null,
@@ -609,13 +654,16 @@ export function PlayerModal({ items: given, index: startIndex, baseUrl, infos: s
             ref: fullSlot,
             style: { position: "fixed", inset: 0, zIndex: 10000, background: "#000", display: full ? "block" : "none" },
         }), page.body) : null,
-        h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", marginTop: "8px" } },
-            h("div", { style: notice ? { ...NOTE, color: ERROR_COLOR } : NOTE },
+        trim ? h("div", { ref: trimBar }, h(TrimBar, { trim, put: press.put, head })) : null,
+        h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", minHeight: "24px", marginTop: "8px" } },
+            trim ? h("div", { style: NOTE }, h(TrimKeys, { trim, press, percent })) : h("div", { style: notice ? { ...NOTE, color: ERROR_COLOR } : NOTE },
                 notice || (failed || skipped ? t(failed ? "player.error" : "player.skipped") : h(PlayerKeys))),
             // Hidden but kept while full: removing it shortened the modal, which
             // moved the video up and down while Steam's focus ring stayed where it
             // was. Up and down are blocked while full, so focus cannot reach it.
-            h(Focusable, { "flow-children": "row", style: { display: "flex", alignItems: "center", gap: "16px", flex: "0 0 auto", visibility: full ? "hidden" : "visible" } },
+            // While a part is chosen its keys take that room: in Korean they filled all but
+            // 6 px of what an HDR recording's two marks left (2026-12-31).
+            h(Focusable, { "flow-children": "row", style: { display: trim ? "none" : "flex", alignItems: "center", gap: "16px", flex: "0 0 auto", visibility: full ? "hidden" : "visible" } },
                 h("style", null, MARK_STYLE),
                 canWatch ? mark("watch_hdr", watch, h(HdrBadge)) : null,
                 // The sign alone: with "Options" beside it, the hint wrapped onto a second

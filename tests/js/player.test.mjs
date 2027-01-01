@@ -62,6 +62,31 @@ test("L1 and R1 step with the options button focused too", () => {
     assert.equal(draw().counter, "1 / 3");
 });
 
+test("what went wrong with one recording is not told of the next", async () => {
+    const items = recordings(3);
+    const opened = [];
+    let deleted = null;
+    globalThis.DFL.showModal = (node) => opened.push(node);
+    answers.get_state = async () => ({});
+    answers.trim_points = async () => null;
+    const draw = player({ items, index: 0, onDelete: (_, done) => { deleted = done; } });
+    const told = () => { at = 0; return all(PlayerModal({ baseUrl: "/", items, index: 0 })).some((node) => node.children?.[0] === "This recording cannot be trimmed"); };
+    const fail = async () => {
+        draw().video.onMenuButton();
+        opened.pop().props.onChoose("trim");
+        await new Promise(setImmediate);
+        assert.ok(told());
+    };
+    await fail();
+    draw().video.onButtonDown({ detail: { button: GamepadButton.BUMPER_RIGHT } });
+    assert.ok(!told());
+    await fail();
+    draw().video.onSecondaryButton();
+    deleted();
+    assert.ok(!told());
+    delete answers.trim_points;
+});
+
 test("the player stays open on the next recording when one is deleted", () => {
     const items = recordings(3);
     let asked = null, closed = 0;

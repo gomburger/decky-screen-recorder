@@ -7,7 +7,7 @@ export const findSP = use("findSP");
 export const getReactRoot = use("getReactRoot");
 export const showModal = use("showModal");
 export const Navigation = new Proxy({}, { get: (_, key) => globalThis.DFL.Navigation?.[key] });
-export const GamepadButton = { BUMPER_LEFT: 5, BUMPER_RIGHT: 6 };
+export const GamepadButton = { BUMPER_LEFT: 5, BUMPER_RIGHT: 6, DIR_LEFT: 11, DIR_RIGHT: 12 };
 export const NavEntryPositionPreferences = { MAINTAIN_X: 2, PREFERRED_CHILD: 4 };
 export const staticClasses = {};
 

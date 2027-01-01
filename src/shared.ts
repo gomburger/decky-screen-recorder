@@ -41,7 +41,7 @@ export function replayLength(seconds: number): string {
 
 // A recording's date and how it was made (recordingLabel), in words.
 export function recordingName(item: any, short = false): string {
-    return recordingLabel(item, { replay: t("replay.clip"), recovered: t("log.recovered"), recoveredReplay: t("replay.clip.recovered") }, short);
+    return recordingLabel(item, { replay: t("replay.clip"), recovered: t("log.recovered"), recoveredReplay: t("replay.clip.recovered"), cut: t("trim.made") }, short);
 }
 
 // The Quick Access title class casts a dark 12 px shadow (for the panel header);
@@ -62,6 +62,9 @@ export function LineIcon({ shapes, size = 20 }: any) {
     return h("svg", { viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", style: { flex: "none", overflow: "visible" } },
         shapes.map(([shape, props]: any, key: number) => h(shape, { key, ...props })));
 }
+
+// A turn back, to how it was.
+export const RESET_SHAPES = [["path", { d: "M4 4v5h5" }], ["path", { d: "M4.6 9A8 8 0 1 1 4 13.5" }]];
 
 // Steam's HDR badge, as its quick settings draw it (2026-12-27).
 const HDR_BADGE = {
@@ -119,7 +122,7 @@ export function ButtonGlyph({ name, height = 20, inline = false }: any) {
     }, h("img", { src: url, alt: "", style: { display: "none" }, onError: () => setMissing(true) }));
 }
 
-// A note's text with {steam} and {qam} in it drawn with those buttons' pictures.
+// A note's text with {steam}, {qam} and other buttons in it drawn with their pictures.
 export function glyphText(text: string) {
-    return h("span", null, ...text.split(/\{(steam|qam)\}/).map((part, at) => (at % 2 ? h(ButtonGlyph, { name: part, height: 16, inline: true }) : part)));
+    return h("span", null, ...text.split(/\{(\w+)\}/).map((part, at) => (at % 2 ? h(ButtonGlyph, { name: part, height: 16, inline: true }) : part)));
 }

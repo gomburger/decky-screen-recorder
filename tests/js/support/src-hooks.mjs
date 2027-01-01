@@ -2,6 +2,7 @@
 // the modules as the bundler does, by names without .ts, with stand-ins for
 // @decky/api, which needs Decky's loader in the page, and for @decky/ui, react and
 // react-dom, which the build reads from the globals Decky and Steam put in the page.
+// The panel speaks English here, whatever the system's language is.
 
 import { existsSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -13,6 +14,8 @@ const FAKES = {
     "react": new URL("./fake-react.mjs", import.meta.url).href,
     "react-dom": new URL("./fake-react-dom.mjs", import.meta.url).href,
 };
+
+Object.defineProperty(globalThis, "navigator", { value: { language: "en-US" }, configurable: true, writable: true });
 
 registerHooks({
     resolve(specifier, context, nextResolve) {

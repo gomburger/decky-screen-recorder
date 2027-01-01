@@ -24,7 +24,9 @@ const CARD_CSS = `.sr-update-open { display: flex !important; align-items: cente
 export function UpdateCard({ s }: any) {
     return h("div", { style: { margin: "4px 0 10px", padding: "10px 12px", borderRadius: "4px", background: "rgba(26, 159, 255, 0.14)" } },
         h("style", null, CARD_CSS),
-        h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "8px", fontSize: "14px", lineHeight: "20px", fontWeight: 600, color: "#ffffff" } },
+        // The two under each other where they are too long for a line, a pre-release's, and
+        // not broken at its "-".
+        h("div", { style: { display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "baseline", columnGap: "8px", whiteSpace: "nowrap", fontSize: "14px", lineHeight: "20px", fontWeight: 600, color: "#ffffff" } },
             t("update.new", { version: s.update.version }),
             h("span", { style: { ...NOTE, fontWeight: 400 } }, t("update.current", { version: s.update.installed }))),
         s.update.error ? h("div", { style: { ...NOTE, marginTop: "2px", color: ERROR_COLOR } }, t("update.failed")) : null,

@@ -60,6 +60,11 @@ beforeEach(() => {
     window.DeckyBackend = { call: async (...given) => { calls.push(given); } };
 });
 
+test("a version is not broken at its hyphen", () => {
+    const line = all(UpdateCard({ s: { update: { installed: "1.3.0-beta.1", version: "1.3.0-beta.2", error: "" } } })).find((node) => node.children?.[0] === "New Version 1.3.0-beta.2");
+    assert.deepEqual([line.props.style.whiteSpace, line.props.style.flexWrap], ["nowrap", "wrap"]);
+});
+
 test("the card tells the version, and opens its notes", async () => {
     const card = (s) => all(UpdateCard({ s }));
     assert.match(text(card(state())), /New Version 1\.2\.1.*Current: 1\.2\.0/);
@@ -228,7 +233,7 @@ test("the window opens where Steam has no such stick", (t) => {
 });
 
 test("it cannot be updated over a recording, and says what goes with it", () => {
-    for (const [s, said, disabled] of [[state({ busy: true }), "after the recording ends", true], [state({ busy: true }, { transfer: { running: true } }), "copy or move ends", true],
+    for (const [s, said, disabled] of [[state({ busy: true }), "after the recording ends", true], [state({ busy: true }, { transfer: { running: true } }), "copy, move or trim ends", true],
         [state({}, { replay: { state: "on" } }), "clears the replay being recorded", false]]) {
         const window = open(s);
         assert.match(window.said(), new RegExp(said));

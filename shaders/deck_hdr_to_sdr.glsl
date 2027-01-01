@@ -1,6 +1,7 @@
-// libplacebo user shader for KMS captures of Deck OLED's own panel in HDR.
+// For KMS captures of Deck OLED's own panel in HDR; in the form of libplacebo's user
+// shaders, which zerocopy.py draws with by itself (color_shader).
 // The panel runs HDR as gamma 2.2 up to 1000 nits (gamescope's display profile,
-// valve.steamdeck.oled.lua), in the panel's own primaries. libplacebo hands over
+// valve.steamdeck.oled.lua), in the panel's own primaries. It hands over
 // gamma 2.2 values, where 1.0 is the panel's 1000 nits: in the panel's RGB, which
 // gamut below takes to BT.709, or already converted to BT.709 (gamut left as is). This makes
 // SDR with white at white_nits, but instead of clipping everything brighter it
@@ -17,6 +18,9 @@
 const float panel_nits = 1000.0;
 const float peak_nits = 1000.0;
 const float white_nits = 304.5;
+// Where the roll-off begins, as far as the curve allows it (BT.2390's knee offset, 0.5 to
+// 1.0). As high as here it begins as late as it can, so most of a scene keeps its brightness.
+const float knee_nits = 10000.0;
 // Linear BT.709 RGB from the panel's own (panel_gamut_matrix, its EDID primaries
 // and white). Columns, as GLSL's mat3. Colors outside BT.709 are clipped.
 const mat3 gamut = mat3(1.0);
@@ -42,7 +46,7 @@ float roll_off(float nits) {
     float source = pq_from_nits(peak_nits);
     float e = pq_from_nits(nits) / source;
     float target = pq_from_nits(white_nits) / source;
-    float knee = 1.5 * target - 0.5;
+    float knee = max(2.0 * target - 1.0, min(1.5 * target - 0.5, pq_from_nits(knee_nits) / source));
     if (e > knee) {
         float t = (min(e, 1.0) - knee) / (1.0 - knee);
         float t2 = t * t;

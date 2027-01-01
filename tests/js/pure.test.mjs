@@ -118,6 +118,18 @@ test("times, rates, sizes and names are written as shown", () => {
     assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_replay_recovered.mp4" }, names), "2026-11-19 04:20:29 · 복구된 리플레이");
     assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_replay_recovered.mp4" }, names, true), "2026-11-19 04:20 · 리플레이");
     assert.equal(pure.recordingLabel({ name: "Recording_20261119-042029_pw.mp4" }, names, true), "2026-11-19 04:20 · PipeWire");
+    // A part cut out of one, and the second out of the same.
+    const cut = { ...names, cut: "자름" };
+    for (const [name, long, short] of [["kms_cut", "KMS · 자름", "자름"], ["kms_cut_2", "KMS · 자름 2", "자름 2"], ["pw_replay_cut", "리플레이 PipeWire · 자름", "자름"], ["replay_recovered_cut", "복구된 리플레이 · 자름", "자름"]]) {
+        assert.equal(pure.recordingLabel({ name: `Recording_20261119-042029_${name}.mp4` }, cut), `2026-11-19 04:20:29 · ${long}`);
+        assert.equal(pure.recordingLabel({ name: `Recording_20261119-042029_${name}.mp4` }, cut, true), `2026-11-19 04:20 · ${short}`);
+    }
+    // One whose name was taken: a number of its own, but in the panel's one line.
+    for (const [name, long, short] of [["kms_2", "KMS (2)", "KMS"], ["pw_replay_13", "리플레이 PipeWire (13)", "리플레이"], ["recovered_2", "복구됨 (2)", "복구됨"],
+        ["replay_recovered_2", "복구된 리플레이 (2)", "리플레이"], ["kms_replay_2_cut_3", "리플레이 KMS (2) · 자름 3", "자름 3"], ["kms_cut_2_2", "KMS · 자름 2 (2)", "자름 2"]]) {
+        assert.equal(pure.recordingLabel({ name: `Recording_20261119-042029_${name}.mp4` }, cut), `2026-11-19 04:20:29 · ${long}`);
+        assert.equal(pure.recordingLabel({ name: `Recording_20261119-042029_${name}.mp4` }, cut, true), `2026-11-19 04:20 · ${short}`);
+    }
 });
 
 test("a running copy or move reads as a line; none runs, none shows", () => {
@@ -257,4 +269,50 @@ test("pictures come only from this plugin's releases", () => {
     assert.deepEqual(images(`${at}v1.3.0/docs/release-1.3.0-ko.png`), [[`${at}v1.3.0/docs/release-1.3.0-ko.png`, "Summary"]]);
     for (const url of [`${at}main/a.png`, `${at}v1.3.0/../../../other/a.png`, `${at}v1.3.0/a.png?b`, "http://raw.githubusercontent.com/gomburger/decky-screen-recorder/v1/a.png",
         "https://raw.githubusercontent.com/other/decky-screen-recorder/v1.3.0/a.png", "https://a.b/c.png", "javascript:a"]) assert.deepEqual(images(url), [], url);
+});
+
+// Keyframes every 2 s, as main.trim_points tells them, of 10.3 s.
+const cutOf = (more) => ({ keys: [0, 2, 4, 6, 8, 10], duration: 10.3, start: 0, end: 10.3, side: "start", ...more });
+
+test("the start moves from keyframe to keyframe, short of the end", () => {
+    assert.deepEqual(pure.moveCut(cutOf(), 0.001), { start: 2 });
+    assert.deepEqual(pure.moveCut(cutOf({ start: 4 }), -0.001), { start: 2 });
+    assert.deepEqual(pure.moveCut(cutOf(), -0.001), { start: 0 });
+    // Further at once, held down.
+    assert.deepEqual(pure.moveCut(cutOf(), 5), { start: 6 });
+    assert.deepEqual(pure.moveCut(cutOf({ start: 8 }), -5), { start: 2 });
+    // At least half a second is left, so 10 s is no start here, and 4 s neither.
+    assert.deepEqual(pure.moveCut(cutOf({ start: 8 }), 0.001), { start: 8 });
+    assert.deepEqual(pure.moveCut(cutOf({ start: 2, end: 4.4 }), 60), { start: 2 });
+    assert.deepEqual(pure.moveCut(cutOf({ start: 2, end: 4.5 }), 60), { start: 4 });
+});
+
+test("the end moves by half seconds, to the very end and not past the start", () => {
+    const end = (more) => cutOf({ side: "end", ...more });
+    assert.deepEqual(pure.moveCut(end(), -0.001), { end: 10 });
+    assert.deepEqual(pure.moveCut(end({ end: 10 }), -0.001), { end: 9.5 });
+    assert.deepEqual(pure.moveCut(end({ end: 10 }), 0.001), { end: 10.3 });
+    assert.deepEqual(pure.moveCut(end({ end: 9 }), -3), { end: 6 });
+    assert.deepEqual(pure.moveCut(end({ start: 8, end: 9 }), -3), { end: 8.5 });
+});
+
+test("a handle dragged goes to the nearest place there is", () => {
+    assert.deepEqual(pure.setCut(cutOf(), 4.9), { start: 4 });
+    assert.deepEqual(pure.setCut(cutOf(), 5.1), { start: 6 });
+    assert.deepEqual(pure.setCut(cutOf(), 99), { start: 8 });
+    assert.deepEqual(pure.setCut(cutOf(), -1), { start: 0 });
+    assert.deepEqual(pure.setCut(cutOf({ side: "end" }), 6.7), { end: 6.5 });
+    assert.deepEqual(pure.setCut(cutOf({ side: "end" }), 10.2), { end: 10.3 });
+    assert.deepEqual(pure.setCut(cutOf({ side: "end", start: 4 }), 1), { end: 4.5 });
+    // The nearer one is taken, also where both are at the same end.
+    assert.deepEqual([3, 7, 0, 10.3].map((at) => pure.cutSide(cutOf({ start: 2, end: 8 }), at)), ["start", "end", "start", "end"]);
+});
+
+test("a cut's times are told to a tenth", () => {
+    assert.deepEqual([0, 9.96, 88, 3599.96, 3725.5].map(pure.trimTime), ["0:00.0", "0:10.0", "1:28.0", "1:00:00.0", "1:02:05.5"]);
+    assert.ok(pure.isWhole(cutOf()) && !pure.isWhole(cutOf({ start: 2 })) && !pure.isWhole(cutOf({ end: 10 })));
+});
+
+test("the line of a cut under way", () => {
+    assert.deepEqual(pure.transferLine({ running: true, mode: "trim", index: 0, total: 1, percent: 40 }), { key: "transfer.trim.running", values: { index: 1, total: 1, percent: 40 } });
 });

@@ -8,6 +8,7 @@ interface Window {
     DFL?: any;  // @decky/ui, for what its types here do not list yet
     FocusNavController?: any;
     LocalizationManager?: any;
+    SteamClient?: any;  // as above, where it may be gone
     SteamUIStore?: any;
     appStore?: any;
     collectionStore?: any;

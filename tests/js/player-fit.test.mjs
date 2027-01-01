@@ -95,6 +95,21 @@ test("once put back, a resize is no longer heard", () => {
     assert.deepEqual([scroller.style.paddingTop, scroller.style.paddingBottom], [undefined, undefined]);
 });
 
+test("the player's dialog gives its padding to the video, the list keeps Steam's", () => {
+    const { dialog, inner } = page(492);
+    Object.assign(dialog.style, { paddingTop: "", paddingBottom: "" });
+    const padding = () => [dialog.style.paddingTop, dialog.style.paddingBottom];
+    let measured;
+    const fit = fitPlayerDialog(inner, () => { measured = padding(); return 95; }, () => {});
+    // Before it is measured.
+    assert.deepEqual([measured, padding()], [["12px", "12px"], ["12px", "12px"]]);
+    fit.restore();
+    assert.deepEqual(padding(), ["", ""]);
+    const list = fitPlayerDialog(inner);
+    assert.deepEqual(padding(), ["", ""]);
+    list.restore();
+});
+
 test("the release notes make their window as tall as the player's", () => {
     const { scroller, dialog, inner, resize, observers } = page(534);
     scroller.style = { paddingTop: "24px", paddingBottom: "24px" };
